@@ -44,6 +44,6 @@ rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}
 - NEVER decide an open question.
 - NEVER ask the user a question.
 
-**Contact the manager with one `ringleader send {{manager}}` for a question or a block.** Send one message and stop. If `ringleader send` exits nonzero, retry it once. If it still fails, stop.
+**Contact the manager with one `{{message-manager}}` for a question or a block.** Send one message and stop. If the send exits nonzero, retry it once. If it still fails, stop.
 
 **When you finish, send no chat message.** The controller reads rmap.

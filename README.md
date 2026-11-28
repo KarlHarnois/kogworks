@@ -1,6 +1,6 @@
 # Kogworks
 
-Kogworks synthesizes a factory file for a repository. Its controller advances the roadmap of that repository through rmap, ringleader and GitHub.
+Kogworks synthesizes a factory file for a repository. Its controller advances the roadmap of that repository through rmap, a session runner and GitHub. The factory names its runner with `:runner`; `ringleader` is the only runner today, and a role's `:agent` is the runner's name for an agent.
 
 ## Install
 
