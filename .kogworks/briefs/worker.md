@@ -9,12 +9,9 @@
 
 ## Start
 
-1. If the `coordinating-through-rmap` skill is available, invoke it.
-2. If the `coordinating-through-rmap` skill is unavailable, follow the rmap commands in this brief.
-3. Read the description and acceptance criteria with `rmap item show {{item}}`.
-4. Invoke the `{{skill}}` skill.
-5. Invoke the `writing-knave` skill.
-6. Read `AGENTS.md` and `.agents/skills/writing-knave/SKILL.md`.
+1. Read the description and acceptance criteria with `rmap item show {{item}}`.
+2. Invoke the `{{skill}}` skill.
+3. Read `AGENTS.md`.
 
 ## Rulings
 

@@ -10,12 +10,8 @@
 ## Start
 
 1. Invoke the `{{skill}}` skill first.
-2. If the `coordinating-through-rmap` skill is available, invoke it.
-3. If the `coordinating-through-rmap` skill is unavailable, follow the rmap commands in this brief.
-4. Read the description and acceptance criteria with `rmap item show {{item}}`.
-5. Invoke the `writing-knave` skill.
-6. Invoke the `writing-clean-code` skill.
-7. Read `AGENTS.md` and `.agents/skills/writing-knave/SKILL.md`.
+2. Read the description and acceptance criteria with `rmap item show {{item}}`.
+3. Read `AGENTS.md`.
 
 ## Review
 
@@ -25,7 +21,7 @@ The worktree is already at the pull request head.
 2. Read every changed line with `git diff origin/{{base}}...HEAD`.
 3. Use the gate in `AGENTS.md` as the review standard.
 4. Review the behavior against the acceptance criteria.
-5. Review the design with the `{{skill}}` skill, the `writing-clean-code` principles, and the `writing-knave` design principles.
+5. Review the design with the `{{skill}}` skill.
 6. Check that command-line work uses `knave-commandant`.
 7. Record one criterion verdict for each acceptance criterion.
 
