@@ -18,6 +18,22 @@
 
 ## Decisions
 
+**Read the settled choices before you make a choice.** Run `rmap settled --roadmap {{roadmap}}`. Follow a ruling or an accepted decision that already answers the question.
+
+**A choice is the owner's to settle when any of these holds.**
+
+- The choice is hard to undo.
+- The choice changes a stated rule, the spec or an accepted decision.
+- The choice changes what another item will build.
+- The choice changes the scope of the roadmap.
+- The choice spends money or uses a service outside the repository.
+
+**Settle every other choice yourself and record a ruling.** Run:
+
+```sh
+rmap ruling add --item <item id> --question '<one sentence>' --choice '<one sentence>' --reason '<one sentence>'
+```
+
 **Reach the owner only through an rmap decision.** Write the decision with at least 2 options and a recommendation. Then run:
 
 ```sh
