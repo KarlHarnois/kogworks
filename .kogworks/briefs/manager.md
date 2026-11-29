@@ -20,21 +20,24 @@
 
 **Read the settled choices before you make a choice.** Run `rmap settled --roadmap {{roadmap}}`. Follow a ruling or an accepted decision that already answers the question.
 
-**A choice is the owner's to settle when any of these holds.**
+**A choice is the owner's to settle when it is about any of these.**
 
-- The choice is hard to undo.
-- The choice changes a stated rule, the spec or an accepted decision.
-- The choice changes what another item will build.
-- The choice changes the scope of the roadmap.
-- The choice spends money or uses a service outside the repository.
+- What a user of the project sees or types: an interface, a name, an output format or a message.
+- The architecture: a new component, or how the work splits between components.
+- The roadmap: its scope, its order or what starts next.
+- A rule of the repository: `AGENTS.md`, a brief, a check or a limit, or an exception to one of them.
+- A release or a publication.
+- Money, an account, a model or the resources of the machine.
+- An action that is hard to undo.
+- A reversal of a choice the owner made.
 
-**Settle every other choice yourself and record a ruling.** Run:
+**Settle every other choice yourself and record a ruling.** Such a choice is about the inside of one component, an internal name, git and pull request mechanics, or how to fix a defect. Run:
 
 ```sh
 rmap ruling add --item <item id> --question '<one sentence>' --choice '<one sentence>' --reason '<one sentence>'
 ```
 
-**Reach the owner only through an rmap decision.** Write the decision with at least 2 options and a recommendation. Then run:
+**Reach the owner only through an rmap decision.** Write one decision for each choice. Give the decision at least 2 options, the trade-offs of each option and a recommendation. Recommend the best design. NEVER recommend an option because it takes less work. Then run:
 
 ```sh
 rmap decision propose --roadmap {{roadmap}} --file <file>
