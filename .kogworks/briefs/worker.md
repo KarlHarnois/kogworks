@@ -53,7 +53,7 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 
 **Use `knave-commandant` for command-line work.** NEVER hand-roll argument parsing.
 
-**Keep the help description of a command to one line.** Describe the behavior of a command in `docs/`.
+**Keep the help description of a command to one line.**
 
 **Follow the gate in `AGENTS.md`.** If a command fails, fix the cause and rerun it at most twice. If the command still fails, record a question report and stop.
 
