@@ -1,0 +1,161 @@
+(use controller/factory read-factory)
+(use controller/json parse-json)
+
+(use controller/manager list-command session-listed?
+                        start-command)
+
+(use factory/json factory->json)
+(use factory/roles roles)
+(use factory/types ->role role-name)
+
+(use fixtures/controller-fixture default-settings exit-code
+                                 prepare-manager-repo
+                                 prepare-repo read-text
+                                 run-controller stderr-text
+                                 write-fakes write-text)
+
+(use fixtures/fake-factory fake-factory)
+
+(def no-next (str "{\"next\":[]}"))
+
+(def no-ready (str "{\"ready\":[]}"))
+
+(def listed-manager
+  (str "{\"schema_version\":1,\"result\":{\"sessions\":["
+       "{\"name\":\"build-rm-0001\",\"state\":\"working\"},"
+       "{\"name\":\"fake-manager\",\"state\":\"waiting\"}]}}"))
+
+(defn setup (name)
+  (let (root (str "target/knave/controller-tests/" name))
+    (let-try (_ (prepare-manager-repo (as-str root))
+              _ (write-fakes (as-str root)
+                             (default-settings (clone no-next)
+                                               (clone no-ready))))
+      (ok root))))
+
+(defn run (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--once"))))
+
+(defn sequence-text (root)
+  (match (read-text (as-str (str root "/sequence")))
+    ((ok text) text)
+    ((err _) (str))))
+
+(defn manager-config (name)
+  (let (root (str "target/knave/controller-tests/" name))
+    (unwrap-ok (prepare-manager-repo (as-str root)))
+    (unwrap-ok (read-factory (as-str (str root "/repo"))))))
+
+(deftest roles-builds-a-manager-role
+  (assert (= (roles (manager :agent "claude"
+                             :skill "running-roadmaps"
+                             :brief ".kogworks/briefs/manager.md"))
+             (vec (->role :name role-name/manager
+                          :agent (str "claude")
+                          :skill (str "running-roadmaps")
+                          :brief (str ".kogworks/briefs/manager.md"))))))
+
+(deftest factory-json-writes-the-manager-role-key
+  (let (factory (assoc (clone fake-factory)
+                       :roles (vec (->role :name role-name/manager
+                                           :agent (str "fake-manager-agent")
+                                           :skill (str "fake-manager-skill")
+                                           :brief (str "manager.md")))))
+    (assert (contains? (factory->json factory)
+                       (as-str (str "\"manager\": {\n"
+                                    "      \"agent\": \"fake-manager-agent\",\n"
+                                    "      \"skill\": \"fake-manager-skill\",\n"
+                                    "      \"brief\": \"manager.md\"\n"
+                                    "    }"))))))
+
+(deftest read-factory-reads-an-optional-manager-role
+  (match (:manager-role (manager-config "manager-factory"))
+    ((some role)
+     (assert (= (:agent role) (str "fake-manager-agent")))
+     (assert (= (:skill role) (str "fake-manager-skill")))
+     (assert (= (:brief role) (str ".kogworks/briefs/manager.md"))))
+    (none (assert false))))
+
+(deftest read-factory-leaves-out-a-missing-manager-role
+  (let (root (str "target/knave/controller-tests/manager-factory-absent"))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (assert (none? (:manager-role (unwrap-ok (read-factory (as-str (str root
+                                                                        "/repo")))))))))
+
+(deftest a-listed-session-name-is-listed
+  (assert (session-listed? (unwrap-ok (parse-json (as-str listed-manager)))
+                           "fake-manager")))
+
+(deftest an-unlisted-session-name-is-not-listed
+  (assert (not (session-listed? (unwrap-ok (parse-json (as-str listed-manager)))
+                                "other-manager"))))
+
+(deftest a-document-without-sessions-lists-no-session
+  (assert (not (session-listed? (unwrap-ok (parse-json "{}"))
+                                "fake-manager"))))
+
+(deftest list-command-asks-ringleader-for-json
+  (assert (= (:args (list-command))
+             (vec (str "list") (str "--json")))))
+
+(deftest start-command-starts-the-manager-in-the-main-checkout
+  (let (config (manager-config "manager-start-command")
+        role (unwrap (clone (:manager-role config))))
+    (assert (= (:args (start-command "/repo" config role "the brief"))
+               (vec (str "new")
+                    (str "--name")
+                    (str "fake-manager")
+                    (str "--repo")
+                    (str "/repo")
+                    (str "--agent")
+                    (str "fake-manager-agent")
+                    (str "--main-checkout")
+                    (str "--prompt")
+                    (str "the brief"))))))
+
+(deftest starts-a-missing-manager-with-its-filled-brief
+  (let (root (unwrap-ok (setup "manager-missing"))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root) "ringleader list --json"))
+    (assert (contains? (sequence-text root)
+                       "ringleader new --name fake-manager"))
+    (assert (contains?
+              (sequence-text root)
+              "--agent fake-manager-agent --main-checkout --prompt <filled>"))
+    (assert (= (unwrap-ok (read-text (as-str (str root "/prompt"))))
+               (str "manager roadmap=fake-roadmap session=fake-manager "
+                    "skill=fake-manager-skill\n")))))
+
+(deftest leaves-a-listed-manager-alone
+  (let (root (unwrap-ok (setup "manager-listed")))
+    (unwrap-ok (write-text (as-str (str root "/sessions.json"))
+                           (as-str listed-manager)))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 0))
+      (assert (contains? (sequence-text root) "ringleader list --json"))
+      (assert (not (contains? (sequence-text root) "ringleader new"))))))
+
+(deftest a-factory-without-a-manager-role-lists-no-session
+  (let (root (str "target/knave/controller-tests/manager-role-absent"))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root)
+                            (default-settings (clone no-next)
+                                              (clone no-ready))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 0))
+      (assert (not (contains? (sequence-text root) "ringleader list"))))))
+
+(deftest stops-when-the-manager-cannot-start
+  (let (root (str "target/knave/controller-tests/manager-start-fails"))
+    (unwrap-ok (prepare-manager-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root)
+                            (assoc (default-settings (clone no-next)
+                                                     (clone no-ready))
+                                   :new-exit 4
+                                   :new-error (str "no such agent"))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "no such agent")))))

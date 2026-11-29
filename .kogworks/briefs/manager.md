@@ -6,8 +6,11 @@
 
 ## Start
 
-1. Read `AGENTS.md`.
-2. List your actions with `rmap next --roadmap {{roadmap}} --taken-by manager`.
+1. Invoke the `{{skill}}` skill.
+2. Read `AGENTS.md`.
+3. List your actions with `rmap next --roadmap {{roadmap}} --taken-by manager`.
+
+**If the `{{skill}}` skill and this brief disagree, follow this brief.**
 
 ## Work
 
@@ -30,7 +33,14 @@
 - An action that is hard to undo.
 - A reversal of a choice the owner made.
 
-**Settle every other choice yourself and record a ruling.** Such a choice is about the inside of one component, an internal name, git and pull request mechanics, or how to fix a defect. Run:
+**Settle every other choice yourself and record a ruling.** Such a choice is about any of these.
+
+- The inside of one component.
+- An internal name.
+- Git and pull request mechanics.
+- How to fix a defect.
+
+**Record the ruling with one sentence for the question, one for the choice and one for the reason.** Run:
 
 ```sh
 rmap ruling add --item <item id> --question '<one sentence>' --choice '<one sentence>' --reason '<one sentence>'

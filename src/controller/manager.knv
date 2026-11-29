@@ -1,0 +1,116 @@
+(module
+  "Starts the manager session when the factory names a manager role and no session has the manager's name.")
+
+(use controller/brief ->manager-values fill-brief
+                      manager-brief)
+
+(use controller/failure ->action-failure controller-error)
+(use controller/factory factory-config role)
+
+(use controller/json json json-array json-error->message
+                     json-field json-text parse-json)
+
+(use controller/process ->command command command-detail
+                        execute join-path successful?)
+
+(export ensure-manager list-command session-listed?
+        start-command)
+
+(def start-action (str "start manager"))
+
+(def no-item (str "-"))
+
+(defn ensure-manager (repo config)
+  (match (:manager-role config)
+    (none (ok (do)))
+    ((some role) (start-when-missing repo config role))))
+
+(defn session-listed? (document name)
+  (any? (listed-sessions document)
+    (fn (session) (named? session name))))
+
+(defn list-command ()
+  (->command :program (str "ringleader")
+             :args (vec (str "list") (str "--json"))
+             :label (str "ringleader list --json")))
+
+(defn start-command (repo config role prompt)
+  (let (session (:manager config)
+        agent (:agent role))
+    (->command :program (str "ringleader")
+               :args (vec (str "new")
+                          (str "--name")
+                          (clone session)
+                          (str "--repo")
+                          (str repo)
+                          (str "--agent")
+                          (clone agent)
+                          (str "--main-checkout")
+                          (str "--prompt")
+                          (str prompt))
+               :label (str "ringleader new --name " session
+                           " --repo " repo " --agent " agent
+                           " --main-checkout --prompt <filled brief>"))))
+
+(type start-when-missing
+  (fn ((ref str)
+       (ref factory-config)
+       (ref role))
+    (result unit controller-error)))
+
+(defn start-when-missing (repo config role)
+  (let-try (document (read-sessions repo))
+    (if (session-listed? document (as-str (:manager config)))
+      (ok (do))
+      (start-manager repo config role))))
+
+(defn read-sessions (repo)
+  (let (command (list-command)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (sessions-from-output command (:stdout outcome))
+      (err (command-failed command
+                           (:code outcome)
+                           (command-detail outcome))))))
+
+(defn sessions-from-output (command text)
+  (map-err (parse-json (as-str text))
+    (fn (failure)
+      (command-failed command 0
+                      (str "invalid JSON: " (json-error->message failure))))))
+
+(defn listed-sessions (document)
+  (-> (json-field document "result")
+      (then-some (fn (result) (json-field result "sessions")))
+      (then-some (fn (sessions) (json-array sessions)))
+      (unwrap-or (vec))))
+
+(defn named? (session name)
+  (= (then-some (json-field session "name")
+       (fn (found) (json-text found)))
+     (some (str name))))
+
+(defn start-manager (repo config role)
+  (let-try (prompt (fill-manager-brief repo config role))
+    (let (command (start-command repo config role (as-str prompt))
+          outcome (execute repo command))
+      (if (successful? outcome)
+        (ok (do))
+        (err (command-failed command
+                             (:code outcome)
+                             (command-detail outcome)))))))
+
+(defn fill-manager-brief (repo config role)
+  (let (path (join-path repo (as-str (:brief role)))
+        values (->manager-values :roadmap (clone (:roadmap config))
+                                 :session (clone (:manager config))
+                                 :skill (clone (:skill role))))
+    (fill-brief (as-str path) (manager-brief values))))
+
+(defn command-failed (command code detail)
+  (controller-error/command-failed (->action-failure
+                                     :action (clone start-action)
+                                     :item (clone no-item)
+                                     :command (clone (:label command))
+                                     :code code
+                                     :detail detail)))
