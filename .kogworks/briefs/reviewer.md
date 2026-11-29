@@ -10,9 +10,8 @@
 ## Start
 
 1. Invoke the `{{skill}}` skill first.
-2. Invoke the `coordinating-through-rmap` skill.
-3. Read the description and acceptance criteria with `rmap item show {{item}}`.
-4. Read `AGENTS.md`.
+2. Read the description and acceptance criteria with `rmap item show {{item}}`.
+3. Read `AGENTS.md`.
 
 ## Review
 

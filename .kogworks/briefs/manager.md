@@ -6,9 +6,8 @@
 
 ## Start
 
-1. Invoke the `coordinating-through-rmap` skill.
-2. Read `AGENTS.md`.
-3. List your actions with `rmap next --roadmap {{roadmap}} --taken-by manager`.
+1. Read `AGENTS.md`.
+2. List your actions with `rmap next --roadmap {{roadmap}} --taken-by manager`.
 
 ## Work
 
