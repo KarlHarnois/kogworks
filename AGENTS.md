@@ -23,6 +23,6 @@ knave task ledelint
 knave test
 ```
 
-`knave check`, `knave fmt` and `knave lint` do not reach `.kogworks` on their own. `kogworks check .kogworks` runs `knave check`, `knave lint` and `knave fmt --check` on `.kogworks/factory.knv`. `kogworks check .kogworks` then evaluates the factory and fails when the committed `.kogworks/factory.json` is stale. It changes no file in `.kogworks`.
+`knave check`, `knave fmt` and `knave lint` do not reach `.kogworks` on their own. `kogworks check .kogworks` runs `knave check` and `knave fmt --check` on `.kogworks/factory.knv`. `kogworks check .kogworks` then evaluates the factory and fails when the committed `.kogworks/factory.json` is stale. It changes no file in `.kogworks`.
 
 **After `knave build`, `knave task sync-readme-help` rewrites the Usage section of `README.md` from `kogworks --help`.** If the task changes `README.md`, commit `README.md` with your change. NEVER edit the Usage section by hand: the `Kogworks` workflow fails when the section differs from the help output.
