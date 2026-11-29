@@ -27,12 +27,12 @@
           doCheck = false;
         };
 
-        knaveCommandantRevision = "811d6dc4558cfdabd10d895e26d3087df1ad03e5";
+        knaveCommandantRevision = "3f0a85e3a7b5d3ab4d8953cffdfedb01555832bf";
 
         knaveCommandantSource = pkgs.fetchgit {
           url = "https://github.com/KarlHarnois/knave-commandant";
           rev = knaveCommandantRevision;
-          hash = "sha256-j6jLuOnUHJ0/ppIP2EvMuu+5Dxeti2S+5hjpa+rsB14=";
+          hash = "sha256-2a+i8+SduUvjk5ilymMi9PrHu8xgVdiETDZp6pvMyHY=";
         };
 
         ledelintRevision = "67d735e0d9c632fc04508b53d4c42dcd1102e95b";
