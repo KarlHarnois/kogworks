@@ -1,5 +1,5 @@
 (module
-  "Turns a session runner request into a ringleader command, and reads the output of the agent list.")
+  "Turns a session runner request into a ringleader command, and reads the output of the agent list and of the session list.")
 
 (use controller/json json-array json-error->message
                      json-field json-text parse-json)
@@ -7,14 +7,16 @@
 (use code string value-eq)
 (use controller/process ->command command)
 
-(use controller/runner ->send-request ->start-request
+(use controller/runner ->main-checkout-request
+                       ->send-request ->start-request
                        runner-error runner-request
                        send-request start-request)
 
 (export agents-from-output command-for known-runner-name?
         known-runner-names-text message-command
         runner-error->message runner-name? runner-names
-        runner-names->text send-command start-command)
+        runner-names->text send-command sessions-from-output
+        start-command)
 
 (def runner-names (vec "ringleader"))
 
@@ -31,14 +33,24 @@
 (defn command-for (request)
   (match request
     ((start start) (start-command start))
+    ((start-in-main-checkout start)
+     (ok (main-checkout-command start)))
     ((send send) (ok (send-command send)))
-    ((list-agents _) (ok (agents-command)))))
+    ((list-agents _) (ok (agents-command)))
+    ((list-sessions _) (ok (sessions-command)))))
 
 (defn agents-from-output (text)
   (match (parse-json text)
     ((ok document) (agents-from-document document))
     ((err failure)
      (err (runner-error/invalid-agents-output (json-error->message failure))))))
+
+(defn sessions-from-output (text)
+  (match (parse-json text)
+    ((ok document) (ok (session-names document)))
+    ((err failure)
+     (err (runner-error/invalid-sessions-output (json-error->message
+                                                  failure))))))
 
 (defn message-command (session)
   (str "ringleader send " session))
@@ -61,7 +73,9 @@
           branch
           "` differ; ringleader starts a session on a branch named after the session"))
     ((invalid-agents-output reason)
-     (str "cannot read the agent list: " reason))))
+     (str "cannot read the agent list: " reason))
+    ((invalid-sessions-output reason)
+     (str "invalid JSON: " reason))))
 
 (type send-command
   (fn ((ref send-request)) command))
@@ -90,6 +104,30 @@
                         (str "list")
                         (str "--json"))
              :label (str "ringleader agent list --json")))
+
+(defn sessions-command ()
+  (->command :program (str "ringleader")
+             :args (vec (str "list") (str "--json"))
+             :label (str "ringleader list --json")))
+
+(defn main-checkout-command (request)
+  (let (session (:session request)
+        repo (:repo request)
+        agent (:agent request))
+    (->command :program (str "ringleader")
+               :args (vec (str "new")
+                          (str "--name")
+                          (clone session)
+                          (str "--repo")
+                          (clone repo)
+                          (str "--agent")
+                          (clone agent)
+                          (str "--main-checkout")
+                          (str "--prompt")
+                          (clone (:prompt request)))
+               :label (str "ringleader new --name " session
+                           " --repo " repo " --agent " agent
+                           " --main-checkout --prompt <filled brief>"))))
 
 (type start-command-for
   (fn ((ref start-request)) command))
@@ -173,3 +211,29 @@
 
 (defn invalid-agents (reason)
   (runner-error/invalid-agents-output (str reason)))
+
+(defn session-names (document)
+  (named-sessions (listed-sessions document) 0 (vec)))
+
+(defn listed-sessions (document)
+  (-> (json-field document "result")
+      (then-some (fn (result) (json-field result "sessions")))
+      (then-some (fn (sessions) (json-array sessions)))
+      (unwrap-or (vec))))
+
+(defn named-sessions (sessions index names)
+  (if (>= index (len sessions))
+    names
+    (named-sessions sessions
+                    (inc index)
+                    (with-session-name names
+                                       (session-name (at sessions index))))))
+
+(defn with-session-name (names name)
+  (match name
+    ((some text) (do (push! names text) names))
+    (none names)))
+
+(defn session-name (session)
+  (then-some (json-field session "name")
+    (fn (name) (json-text name))))
