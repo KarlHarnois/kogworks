@@ -30,7 +30,6 @@
                       start-merge)
 
 (use controller/merge-check check-merges merge-pass)
-(use controller/merge-stop sweep-merges)
 (use controller/merge-commands next-command)
 
 (use controller/merge-target merge-event merge-outcome
@@ -92,9 +91,7 @@
 
 (defenum pass-outcome
   dispatched
-  (armed string)
-  merged
-  handed-back
+  merge-started
   idle)
 
 (defstruct controller-settings
@@ -237,12 +234,7 @@
       ((err failure)
        (err (->failed-run :report (start-failure config
                                                  (controller-error/item-list-failed
-                                                   failure
-                                                   (sweep-merges
-                                                     repo
-                                                     (:merge-wait settings)
-                                                     (:roadmap config)
-                                                     (vec))))
+                                                   failure))
                           :progress (empty-progress)))))))
 
 (type start-controller-with
@@ -385,17 +377,16 @@
     (result pass-progress failure-report)))
 
 (defn run-pass-steps (repo config settings state)
-  (let-try (_ (stop-if-signalled repo config settings)
-            merged (checked-step repo config settings
-                                 (pass-merges repo config settings))
-            lines (checked-step repo config settings (pass-next repo config))
+  (let-try (_ (stop-if-signalled config)
+            merged (checked-step config (pass-merges repo config settings))
+            lines (checked-step config (pass-next repo config))
             watch (checked-step
-                    repo config settings
+                    config
                     (pass-sessions repo config settings (:watch state) lines)))
-    (checked-action repo config settings
-                    (run-pass-from repo config settings
-                                   (:notices state)
-                                   lines merged watch))))
+    (checked-step config
+                  (run-pass-from repo config settings
+                                 (:notices state)
+                                 lines merged watch))))
 
 (type pass-sessions
   (fn ((ref str)
@@ -445,41 +436,18 @@
   (whole-seconds (elapsed (:started settings))))
 
 (type stop-if-signalled
-  (fn ((ref str)
-       (ref factory-config)
-       (ref controller-settings))
+  (fn ((ref factory-config))
     (result unit failure-report)))
 
-(defn stop-if-signalled (repo config settings)
-  (stop-if-signalled-after repo config settings (vec)))
-
-(defn checked-step (repo config settings step)
-  (stop-on-signal repo config settings step (vec)))
-
-(defn checked-action (repo config settings progress)
-  (let (armed (armed-ids progress))
-    (stop-on-signal repo config settings progress armed)))
-
-(defn stop-on-signal (repo config settings step armed)
-  (match (stop-if-signalled-after repo config settings armed)
-    ((err failure) (err failure))
-    ((ok _) step)))
-
-(defn stop-if-signalled-after (repo config settings armed)
+(defn stop-if-signalled (config)
   (match (read-stop-signal)
-    ((some signal)
-     (err (signal-failure repo config settings signal armed)))
+    ((some signal) (err (signal-failure config signal)))
     (none (ok (do)))))
 
-(defn armed-ids (progress)
-  (match progress
-    ((ok found) (outcome-armed-ids (:outcome found)))
-    ((err _) (vec))))
-
-(defn outcome-armed-ids (outcome)
-  (match outcome
-    ((pass-outcome/armed item) (vec (clone item)))
-    (_ (vec))))
+(defn checked-step (config step)
+  (match (stop-if-signalled config)
+    ((err failure) (err failure))
+    ((ok _) step)))
 
 (defn pass-merges (repo config settings)
   (map-err (check-merges repo config
@@ -515,14 +483,9 @@
                     (first-controller-action-skipping lines (:skip-ids merged)))
                   sent watch)))
 
-(defn signal-failure (repo config settings signal armed)
+(defn signal-failure (config signal)
   (->failure-report :manager (configured-manager config)
-                    :error (controller-error/signal-stopped
-                             signal
-                             (sweep-merges repo
-                                           (:merge-wait settings)
-                                           (:roadmap config)
-                                           armed))))
+                    :error (controller-error/signal-stopped signal)))
 
 (defn notice-route-of (repo config settings)
   (->notice-route :repo (str repo)
@@ -565,7 +528,7 @@
 
 (defn start-merge-report (repo config manager settings action)
   (match (:design-reviewer config)
-    (none (merge-report repo config manager settings action))
+    (none (merge-report repo manager settings action))
     ((some role)
      (design-gated-merge repo config manager settings action
                          role))))
@@ -583,30 +546,24 @@
   (match (design-review-gate repo config (:item action) role)
     ((err failure)
      (err (->failure-report :manager manager :error failure)))
-    ((ok none)
-     (merge-report repo config manager settings action))
+    ((ok none) (merge-report repo manager settings action))
     ((ok (some started))
      (started-review-progress (:item action)
                               started review-mode/design))))
 
-(defn merge-report (repo config manager settings action)
-  (match (start-merge repo config
-                      (:merge-wait settings)
-                      (:item action))
+(defn merge-report (repo manager settings action)
+  (match (start-merge repo (:merge-wait settings) (:item action))
     ((ok started)
-     (ok (->action-progress :outcome (started-outcome (:item action)
-                                                      (:outcome started))
+     (ok (->action-progress :outcome (started-outcome (:outcome started))
                             :items (vec (merge-log-item (clone (:item action))
                                                         (:target started))))))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))))
 
-(defn started-outcome (item outcome)
+(defn started-outcome (outcome)
   (match outcome
-    (merge-outcome/merged pass-outcome/merged)
-    (merge-outcome/armed (pass-outcome/armed (clone item)))
-    (merge-outcome/waiting pass-outcome/idle)
-    (merge-outcome/handed-back pass-outcome/handed-back)))
+    (merge-outcome/started pass-outcome/merge-started)
+    (merge-outcome/waiting pass-outcome/idle)))
 
 (defn start-review-report (repo config manager action mode)
   (match (start-review repo config (:item action) mode)
