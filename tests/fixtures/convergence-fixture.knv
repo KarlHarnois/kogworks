@@ -1,0 +1,239 @@
+(module
+  "Builds a repository and stateful fakes of rmap, the session runner, gh and git that serve real rmap output for each stage of one item, runs the controller against them, and reads the state they hold.")
+
+(use factory/json factory->json)
+(use factory/types ->role role-name)
+
+(use fixtures/controller-fixture exit-code make-dir
+                                 read-text reset-dir
+                                 run-controller write-script
+                                 write-text)
+
+(use fixtures/fake-factory fake-factory)
+
+(export ->world cap-state final-state pass-end prepare-world
+        pull-request-state read-commands read-final-state
+        read-violations review-roles run-pass set-stop-after
+        world)
+
+(def fixtures-dir (str "tests/fixtures/convergence"))
+
+(def briefs-dir (str ".kogworks/briefs"))
+
+(def fake-programs
+  (vec "stop-point" "rmap" "ringleader" "gh" "git"))
+
+(def stopped-code -1)
+
+(def far-seconds (str "2000000000"))
+
+(def agent (str "claude-personal"))
+
+(def absolute-path
+  (rust "std::fs::canonicalize({0}).map(|path| path.to_string_lossy().into_owned()).map_err(|error| error.to_string())"
+    (fn ((ref str)) (result string string))))
+
+(def file-names
+  (rust "{{
+    let mut names: Vec<String> = std::fs::read_dir({0})
+      .map_err(|error| error.to_string())?
+      .filter_map(|entry| entry.ok())
+      .map(|entry| entry.file_name().to_string_lossy().into_owned())
+      .collect();
+    names.sort();
+    Ok::<Vec<String>, String>(names)
+  }}"
+    (fn ((ref str))
+      (result (vec string) string))))
+
+(defstruct world
+  :stage string
+  :cap cap-state
+  :runner (vec string)
+  :pull-request pull-request-state
+  :roles review-roles)
+
+(defenum review-roles
+  behavior-only
+  with-design)
+
+(defenum cap-state
+  uncapped
+  capped)
+
+(defenum pull-request-state
+  clean
+  conflicting
+  merged)
+
+(defstruct final-state
+  :stage string
+  :cap string
+  :runner (vec string)
+  :pull-request string)
+
+(defenum pass-end
+  stopped
+  (exited int))
+
+(defn prepare-world (root world)
+  (let-try (_ (reset-dir (as-str root))
+            _ (make-dir (as-str (repo-path root briefs-dir)))
+            _ (make-dir (as-str (state-path root "runner")))
+            _ (make-dir (as-str (str root "/bin")))
+            _ (write-repo root world)
+            _ (write-programs root))
+    (write-state root world)))
+
+(defn set-stop-after (root count)
+  (write-text (as-str (state-path root "stop-after"))
+              (as-str (str count))))
+
+(defn run-pass (root)
+  (let-try (output (run-controller (as-str (str root "/bin"))
+                                   (as-str (str root "/repo"))
+                                   (pass-args)))
+    (ok (code->pass-end (exit-code output)))))
+
+(defn read-commands (root)
+  (map-ok (read-text (as-str (state-path root "commands")))
+    (fn (text)
+      (collect (map (lines (as-str text)) str)))))
+
+(defn read-violations (root)
+  (match (read-text (as-str (state-path root "violations")))
+    ((ok text) (collect (map (lines (as-str text)) str)))
+    ((err _) (vec))))
+
+(defn read-final-state (root)
+  (let-try (stage (read-state-text root "stage")
+            cap (read-state-text root "cap")
+            runner (file-names (as-str (state-path root "runner")))
+            pull-request (read-state-text root "pull-request"))
+    (ok (->final-state :stage stage
+                       :cap cap
+                       :runner runner
+                       :pull-request pull-request))))
+
+(defn code->pass-end (code)
+  (if (= code stopped-code)
+    pass-end/stopped
+    (pass-end/exited code)))
+
+(defn pass-args ()
+  (vec (str "--once")
+       (str "--merge-retry-delay")
+       (str "0")
+       (str "--merge-timeout")
+       (clone far-seconds)
+       (str "--keep-sessions")
+       (clone far-seconds)
+       (str "--stall")
+       (clone far-seconds)))
+
+(defn read-state-text (root name)
+  (map-ok (read-text (as-str (state-path root name)))
+    (fn (text) (str (trim (as-str text))))))
+
+(defn write-repo (root world)
+  (let-try (_ (write-text (as-str (repo-path root ".kogworks/factory.json"))
+                          (as-str (factory->json (world-factory (:roles
+                                                                  world))))))
+    (copy-briefs root (:roles world))))
+
+(defn world-factory (roles)
+  (assoc (clone fake-factory)
+         :max-active 2
+         :roles (factory-roles roles)))
+
+(defn factory-roles (roles)
+  (let (base (vec (role-of role-name/manager "manager")
+                  (role-of role-name/worker "worker")
+                  (role-of role-name/reviewer "reviewer")))
+    (match roles
+      (behavior-only base)
+      (with-design (with-design-reviewer base)))))
+
+(defn with-design-reviewer (roles)
+  (do
+    (push! roles
+           (role-of role-name/design-reviewer "design-reviewer"))
+    roles))
+
+(defn role-of (name brief)
+  (->role :name name
+          :agent (clone agent)
+          :skill none
+          :brief (str briefs-dir "/" brief ".md")))
+
+(defn copy-briefs (root roles)
+  (let (names (brief-names roles))
+    (loop (index 0)
+      (if (>= index (len names))
+        (ok (do))
+        (match (copy-brief root (at names index))
+          ((err reason) (err reason))
+          ((ok _) (recur (inc index))))))))
+
+(defn brief-names (roles)
+  (match roles
+    (behavior-only (vec "manager" "worker" "reviewer"))
+    (with-design (vec "manager" "worker" "reviewer" "design-reviewer"))))
+
+(defn copy-brief (root name)
+  (let (path (str briefs-dir "/" name ".md"))
+    (let-try (text (read-text (as-str path)))
+      (write-text (as-str (repo-path root path))
+                  (as-str text)))))
+
+(defn write-programs (root)
+  (loop (index 0)
+    (if (>= index (len fake-programs))
+      (ok (do))
+      (match (copy-program root (at fake-programs index))
+        ((err reason) (err reason))
+        ((ok _) (recur (inc index)))))))
+
+(defn copy-program (root name)
+  (let-try (text (read-text (as-str (str fixtures-dir "/bin/" name))))
+    (write-script (str root "/bin/" name) text)))
+
+(defn write-state (root world)
+  (let-try (fixtures (absolute-path (as-str fixtures-dir))
+            _ (write-state-text root "fixtures" fixtures)
+            _ (write-state-text root "stage" (clone (:stage world)))
+            _ (write-state-text root "cap" (cap->text (:cap world)))
+            _ (write-state-text root "pull-request"
+                                (pull-request->text (:pull-request world)))
+            _ (write-state-text root "commands" (str))
+            _ (set-stop-after root 0))
+    (write-runner root (:runner world))))
+
+(defn write-runner (root sessions)
+  (loop (index 0)
+    (if (>= index (len sessions))
+      (ok (do))
+      (match (write-text
+               (as-str (state-path root (str "runner/" (at sessions index))))
+               "")
+        ((err reason) (err reason))
+        ((ok _) (recur (inc index)))))))
+
+(defn write-state-text (root name text)
+  (write-text (as-str (state-path root name))
+              (as-str text)))
+
+(defn cap->text (cap)
+  (match cap
+    (uncapped (str "uncapped"))
+    (capped (str "capped"))))
+
+(defn pull-request->text (pull-request)
+  (match pull-request
+    (clean (str "clean"))
+    (conflicting (str "conflicting"))
+    (merged (str "merged"))))
+
+(defn state-path (root name) (str root "/state/" name))
+
+(defn repo-path (root name) (str root "/repo/" name))

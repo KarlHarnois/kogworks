@@ -1,0 +1,193 @@
+(use fixtures/convergence-fixture ->world cap-state
+                                  final-state pass-end
+                                  prepare-world
+                                  pull-request-state
+                                  read-commands
+                                  read-final-state
+                                  read-violations
+                                  review-roles run-pass
+                                  set-stop-after world)
+
+(def actions
+  (vec (->convergence-case :action (str "the start steps")
+                           :world (->world
+                                    :stage (str "empty")
+                                    :cap cap-state/uncapped
+                                    :runner (vec)
+                                    :pull-request pull-request-state/clean
+                                    :roles review-roles/behavior-only))
+       (->convergence-case :action (str "dispatching a build")
+                           :world (started-world (str "open-build") (vec)))
+       (->convergence-case :action (str "dispatching a research item")
+                           :world (started-world (str "open-research") (vec)))
+       (->convergence-case :action (str "dispatching a design item")
+                           :world (started-world (str "open-design") (vec)))
+       (->convergence-case :action (str "starting a reviewer")
+                           :world (started-world (str "in-review")
+                                                 (vec (clone build-session))))
+       (->convergence-case :action (str "starting a design reviewer")
+                           :world (design-world (str "behavior-approved")
+                                                pull-request-state/clean))
+       (->convergence-case :action (str "merging")
+                           :world (design-world (str "approved")
+                                                pull-request-state/clean))
+       (->convergence-case :action (str "sending a build back for fixes")
+                           :world (design-world (str "merging")
+                                                pull-request-state/conflicting))
+       (->convergence-case :action (str "closing a merged build")
+                           :world (design-world (str "merging")
+                                                pull-request-state/merged))))
+
+(def manager (str "fake-manager"))
+
+(def build-session (str "build-rm-0001"))
+
+(def max-passes 8)
+
+(defstruct convergence-case
+  :action string
+  :world world)
+
+(defstruct stop-failure
+  :action string
+  :stop-point int
+  :command string
+  :reason string)
+
+(defstruct baseline
+  :commands (vec string)
+  :final final-state)
+
+(defn all-stop-failures ()
+  (joined (collect (map (range 0 (len actions))
+                     (fn (index)
+                       (case-stop-failures index (at actions index)))))))
+
+(defn case-stop-failures (index case)
+  (match (run-baseline index case)
+    ((err reason) (vec (case-failure case 0 (str) reason)))
+    ((ok baseline) (stop-point-failures index case baseline))))
+
+(defn run-baseline (index case)
+  (let (root (case-root index 0))
+    (let-try (_ (prepare-world root (clone (:world case)))
+              _ (run-pass root)
+              commands (read-commands root)
+              final (settle root)
+              _ (no-violations root))
+      (ok (->baseline :commands commands :final final)))))
+
+(defn no-violations (root)
+  (let (violations (read-violations root))
+    (if (empty? violations)
+      (ok (do))
+      (err (join violations "; ")))))
+
+(defn stop-point-failures (index case baseline)
+  (joined (collect
+            (map (range 1
+                        (inc (len (:commands baseline))))
+                 (fn (stop-point)
+                   (stopped-run-failures index case baseline stop-point))))))
+
+(defn stopped-run-failures (index case baseline stop-point)
+  (let (command (clone (at (:commands baseline) (dec stop-point))))
+    (match (run-stopped (case-root index stop-point) case stop-point)
+      ((err reason)
+       (vec (case-failure case stop-point command reason)))
+      ((ok root)
+       (convergence-failures root case baseline stop-point command)))))
+
+(defn run-stopped (root case stop-point)
+  (let-try (_ (prepare-world root (clone (:world case)))
+            _ (set-stop-after root stop-point)
+            end (run-pass root)
+            _ (stopped-end end)
+            _ (set-stop-after root 0))
+    (ok root)))
+
+(defn stopped-end (end)
+  (match end
+    (stopped (ok (do)))
+    ((exited code)
+     (err (str "the controller was not stopped, it exited " code)))))
+
+(defn convergence-failures (root case baseline stop-point command)
+  (let (mismatch (final-mismatch root baseline)
+        reasons (with-mismatch (read-violations root) mismatch))
+    (collect (map reasons
+               (fn (reason)
+                 (case-failure case stop-point
+                               (clone command)
+                               (clone reason)))))))
+
+(defn with-mismatch (reasons mismatch)
+  (match mismatch
+    ((some reason) (do (push! reasons reason) reasons))
+    (none reasons)))
+
+(defn final-mismatch (root baseline)
+  (match (settle root)
+    ((err reason) (some reason))
+    ((ok final)
+     (differing-final final (clone (:final baseline))))))
+
+(defn differing-final (final expected)
+  (if (= final expected)
+    none
+    (some (str "ended in "
+               (pr-str final)
+               ", not in "
+               (pr-str expected)))))
+
+(defn settle (root)
+  (loop (passes 0)
+    (if (>= passes max-passes)
+      (err (str "every one of " max-passes " passes took an action"))
+      (match (settled-pass root)
+        ((err reason) (err reason))
+        ((ok (some final)) (ok final))
+        ((ok none) (recur (inc passes)))))))
+
+(defn settled-pass (root)
+  (let-try (before (read-final-state root)
+            _ (run-pass root)
+            after (read-final-state root))
+    (ok (if (= before after) (some after) none))))
+
+(defn joined (groups)
+  (let (all (vec))
+    (for-each (iter groups)
+      (fn (group)
+        (for-each (iter group)
+          (fn (item) (push! all (clone item))))))
+    all))
+
+(defn case-failure (case stop-point command reason)
+  (->stop-failure :action (clone (:action case))
+                  :stop-point stop-point
+                  :command command
+                  :reason reason))
+
+(defn case-root (index stop-point)
+  (str "target/knave/convergence-tests/" index "-" stop-point))
+
+(defn started-world (stage runner)
+  (->world :stage stage
+           :cap cap-state/capped
+           :runner (with-manager runner)
+           :pull-request pull-request-state/clean
+           :roles review-roles/behavior-only))
+
+(defn design-world (stage pull-request)
+  (->world :stage stage
+           :cap cap-state/capped
+           :runner (vec (clone manager) (clone build-session))
+           :pull-request pull-request
+           :roles review-roles/with-design))
+
+(defn with-manager (runner)
+  (do (push! runner (clone manager)) runner))
+
+(deftest every-stop-point-of-every-action-converges
+  (assert (= (all-stop-failures) (vec))))
