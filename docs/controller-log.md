@@ -96,7 +96,7 @@ Each stage is followed by one glyph:
 | `▸` | active | stage name bold, glyph cyan |
 | `✓` | done | stage name gray, glyph green |
 | `○` | not reached, or waiting to start again | stage name and glyph gray |
-| `↺` | sent back by a reviewer, or sent back to the worker at merge | stage name bold, glyph yellow |
+| `↺` | sent back by a reviewer | stage name bold, glyph yellow |
 | `✗` | failed, and the controller stops | stage name bold, glyph red |
 
 The track is padded to the width of the build track so the status column lines up.
@@ -120,7 +120,6 @@ The status is at most 11 characters. It carries no SHA and no duration.
 | `new head` | build | a new head is recorded during a review | yellow |
 | `abandoned` | build | a review session ends with no verdict | yellow |
 | `waiting` | build | the build reaches the design-review limit and the controller raises a decision for the owner | yellow |
-| `sent back` | build | the pull request conflicts with its base branch, and the controller sends the build back to its worker | yellow |
 | `merging` | build | the item moves to `merging` | gray |
 | `merged #n` | build | the item closes as `merged`; `#n` is the pull request | `merged` green |
 | `reported` | research, design | the item moves to `reported` | gray |
@@ -149,8 +148,8 @@ The controller merges at most one pull request in a pass, because each merge mov
 The controller also reads the pull request's mergeable state, before it moves a build to `merging` and on each pass for each build in `merging`. The mergeable state `CONFLICTING` comes before the merge timeout:
 
 1. The controller runs `gh pr update-branch <n>`.
-2. When the update succeeds, the controller reads the pull request up to 5 times, `--merge-retry-delay` apart, until the head moves. It then records the new head with `rmap pr head`, which returns the build to `in_review` for a fresh review, and prints no line. When the head has not moved after 5 reads, the controller takes step 3.
-3. When the update fails, or the head did not move, the controller sends the worker session a rebase message with `ringleader send`, then moves the item to `fixing`, in that order, and prints `sent back`. If the controller stops between the two steps, the next start finds the same conflict and sends the message again.
+2. When the update succeeds, the controller reads the pull request up to 5 times, `--merge-retry-delay` apart, until the head moves. It then records the new head with `rmap pr head`, which returns the build to `in_review` for a fresh review, and adds no hand back sub-lines. When the head has not moved after 5 reads, the controller takes step 3.
+3. When the update fails, or the head did not move, the controller sends the worker session a rebase message with `ringleader send`, then moves the item to `fixing`, in that order. The `fixing (n)` line of that move carries the hand back sub-lines. If the controller stops between the two steps, the next start finds the same conflict and sends the message again.
 
 A hand back does not stop the controller, and the controller takes the next action of another item. An item with no worker session to message fails as `refused`. The mergeable state `UNKNOWN` is not a conflict: the build waits for the next pass.
 
@@ -189,21 +188,6 @@ Under `verifying`: one `criterion <n>` line reading `no verdict on this head` fo
 
 Under `abandoned`: `session`, with the session that ended.
 
-Under `sent back`:
-
-| Label | Value |
-|---|---|
-| `error` | `conflicts with <base>`, with the pull request's base branch |
-| `worker` | `message sent to <session>`, with the worker session |
-
-```
-05:02:45  rm-c35b  build ✓ review ✓ merge ↺  sent back   Apply the factory's max active to the roadmap when the cont…
-          ├─ error   conflicts with main
-          ╰─ worker  message sent to build-rm-c35b
-```
-
-The controller prints the `sent back` line once for each hand back.
-
 Under `waiting`:
 
 | Label | Value |
@@ -220,6 +204,21 @@ Under `waiting`:
 The controller prints the `waiting` line once, when it raises the decision. While the decision waits, the notice for the decision prints on later passes.
 
 Under `fixing (n)`, only when no review verdict came before it: `moved`, reading `in_review to fixing with no review verdict`.
+
+Under `fixing (n)`, when the controller sent the build back because its pull request conflicts with the base branch:
+
+| Label | Value |
+|---|---|
+| `error` | `conflicts with <base>`, with the pull request's base branch |
+| `worker` | `message sent to <session>`, with the worker session |
+
+```
+05:02:45  rm-c35b  build ▸ review ○ merge ○  fixing (2)   Apply the factory's max active to the roadmap when the cont…
+          ├─ error        conflicts with main
+          ╰─ worker       message sent to build-rm-c35b
+```
+
+The controller prints the `fixing (n)` line once for the move, with both sub-lines, and prints no other line for the hand back.
 
 Review outcomes that do not stop the controller:
 
