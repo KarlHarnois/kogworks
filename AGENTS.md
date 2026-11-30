@@ -26,3 +26,16 @@ knave test
 `knave check`, `knave fmt` and `knave lint` do not reach `.kogworks` on their own. `kogworks check .kogworks` runs `knave check`, `knave lint` and `knave fmt --check` on `.kogworks/factory.knv`. `kogworks check .kogworks` then evaluates the factory and fails when the committed `.kogworks/factory.json` is stale. It changes no file in `.kogworks`.
 
 **After `knave build`, `knave task sync-readme-help` rewrites the Usage section of `README.md` from `kogworks --help`.** If the task changes `README.md`, commit `README.md` with your change. NEVER edit the Usage section by hand: the `Kogworks` workflow fails when the section differs from the help output.
+
+## State
+
+**rmap is the single source of truth for roadmap state.** Roadmap state is every record in this list:
+
+- items
+- reviews and their findings
+- decisions and rulings
+- deliveries to the manager
+
+NEVER keep roadmap state in a repository file, a controller file or the memory of a session.
+
+**If a change needs roadmap state that rmap cannot hold, stop before you build it.** Name the missing rmap feature. If your brief tells you to contact the manager, contact the manager. Otherwise, stop and ask the user. The user decides whether rmap gains the feature.

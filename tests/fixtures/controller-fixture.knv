@@ -12,7 +12,7 @@
         prepare-repo read-text reset-dir run-controller
         run-controller-colored run-controller-in stderr-text
         stdout-text stored-max-active write-fakes
-        write-text)
+        write-script write-text)
 
 (def controller-factory
   (assoc (clone fake-factory)
@@ -66,12 +66,25 @@
 (def reviewer-brief
   (str "item={{item}} roadmap={{roadmap}} session={{session}} "
        "pr={{pr}} head={{head}} criteria={{criteria}} base={{base}} "
-       "skill={{skill}} manager={{manager}}\n"))
+       "skill={{skill}} manager={{manager}} message-manager={{message-manager}}\n"))
 
 (def design-brief
   (str "design item={{item}} roadmap={{roadmap}} session={{session}} "
        "pr={{pr}} head={{head}} criteria={{criteria}} base={{base}} "
-       "skill={{skill}} manager={{manager}}\n"))
+       "skill={{skill}} manager={{manager}}\n"
+       "findings-file={{findings-file}}\n"
+       "<!-- first-review -->\n" "first design review\n"
+       "<!-- /first-review -->\n" "<!-- repeat-review -->\n"
+       "last={{last-design-head}}\n"
+       "findings:\n{{design-findings}}\n"
+       "rulings:\n{{rulings}}\n"
+       "<!-- /repeat-review -->\n"))
+
+(def unexpired-merge-log
+  (str "{\"events\":[{\"at\":\"2999-01-01T00:00:00Z\","
+       "\"type\":\"item-advanced\","
+       "\"payload\":{\"changes\":{\"status\":"
+       "{\"new\":\"merging\",\"old\":\"in_review\"}}}}]}"))
 
 (def write-text
   (rust "std::fs::write({0}, {1}).map_err(|error| error.to_string())"
@@ -112,14 +125,27 @@
   (str
     "#!/bin/sh\n"
     "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
-    "if [ \"$1 $2\" != \"roadmap set\" ]; then\n"
-    "  printf 'rmap %s\\n' \"$*\" >> \"$root/sequence\"\n"
-    "fi\n" "case \"$1\" in\n" "  roadmap)\n"
+    "case \"$1 $2\" in\n"
+    "  \"item list\") printf 'rmap %s\\n' \"$*\" >> \"$root/list-calls\" ;;\n"
+    "  \"log --item\"|\"roadmap set\") ;;\n"
+    "  *) printf 'rmap %s\\n' \"$*\" >> \"$root/sequence\" ;;\n"
+    "esac\n" "case \"$1\" in\n" "  roadmap)\n"
     "    printf 'rmap %s\\n' \"$*\" >> \"$root/max-active-commands\"\n"
     "    if [ [MAX_ACTIVE_EXIT] -ne 0 ]; then\n"
     "      printf '%s\\n' '[MAX_ACTIVE_ERROR]' >&2\n"
     "      exit [MAX_ACTIVE_EXIT]\n" "    fi\n"
     "    printf '%s' \"$5\" > \"$root/stored-max-active\"\n"
+    "    ;;\n" "  log)\n"
+    "    if [ [LOG_EXIT] -ne 0 ]; then\n"
+    "      printf '%s\\n' '[LOG_ERROR]' >&2\n"
+    "      exit [LOG_EXIT]\n" "    fi\n"
+    "    if [ -f \"$root/log-$3.json\" ]; then\n"
+    "      cat \"$root/log-$3.json\"\n" "    else\n"
+    "      cat \"$root/log.json\"\n" "    fi\n" "    ;;\n"
+    "  pr)\n" "    if [ [PR_SHOW_EXIT] -ne 0 ]; then\n"
+    "      printf '%s\\n' '[PR_SHOW_ERROR]' >&2\n"
+    "      exit [PR_SHOW_EXIT]\n" "    fi\n"
+    "    printf '{\"pull_request\":{\"number\":%s}}\\n' '[PR_SHOW_NUMBER]'\n"
     "    ;;\n" "  next)\n"
     "    if [ -n \"[NEXT_SIGNAL]\" ]; then\n"
     "      kill -s [NEXT_SIGNAL] \"$PPID\"\n" "    fi\n"
@@ -131,9 +157,18 @@
     "      printf 'poll limit\\n' >&2\n" "      exit 7\n"
     "    fi\n" "    cat \"$root/next.json\"\n" "    ;;\n"
     "  ready) cat \"$root/ready.json\" ;;\n" "  item)\n"
-    "    case \"$2\" in\n"
-    "      list) cat \"$root/items.json\" ;;\n"
-    "      show)\n" "        shows=0\n"
+    "    case \"$2\" in\n" "      list)\n"
+    "        calls=$(wc -l < \"$root/list-calls\")\n"
+    "        if [ [LIST_EXIT] -ne 0 ] && [ \"$calls\" -ge [LIST_FAIL_FROM] ]; then\n"
+    "          printf '%s\\n' '[LIST_ERROR]' >&2\n"
+    "          exit [LIST_EXIT]\n" "        fi\n"
+    "        if [ -f \"$root/closed\" ]; then\n"
+    "          printf '{\"items\":[]}'\n" "        else\n"
+    "          cat \"$root/items.json\"\n" "        fi\n"
+    "        ;;\n" "      show)\n"
+    "        if [ -f \"$root/item-$3.json\" ]; then\n"
+    "          cat \"$root/item-$3.json\"\n"
+    "          exit 0\n" "        fi\n" "        shows=0\n"
     "        if [ -f \"$root/show-count\" ]; then\n"
     "          shows=$(cat \"$root/show-count\")\n"
     "        fi\n" "        shows=$((shows + 1))\n"
@@ -152,7 +187,8 @@
     "        if [ [CLOSE_EXIT] -ne 0 ]; then\n"
     "          printf '%s\\n' '[CLOSE_ERROR]' >&2\n"
     "          exit [CLOSE_EXIT]\n" "        fi\n"
-    "        ;;\n" "      claim)\n"
+    "        : > \"$root/closed\"\n" "        ;;\n"
+    "      claim)\n"
     "        if [ [CLAIM_EXIT] -ne 0 ]; then\n"
     "          printf '%s\\n' '[CLAIM_ERROR]' >&2\n"
     "          exit [CLAIM_EXIT]\n" "        fi\n"
@@ -160,6 +196,7 @@
     "    if [ [REVIEW_EXIT] -ne 0 ]; then\n"
     "      printf '%s\\n' '[REVIEW_ERROR]' >&2\n"
     "      exit [REVIEW_EXIT]\n" "    fi\n" "    ;;\n"
+    "  ruling) cat \"$root/rulings.json\" ;;\n"
     "  session) ;;\n" "  decision)\n" "    case \"$2\" in\n"
     "      list) cat \"$root/decisions.json\" ;;\n"
     "      propose)\n"
@@ -202,6 +239,12 @@
     "  if [ -f \"$root/sessions.json\" ]; then\n"
     "    cat \"$root/sessions.json\"\n" "  else\n"
     "    printf '{\"result\":{\"sessions\":[]}}'\n" "  fi\n"
+    "elif [ \"$1 $2\" = \"agent list\" ]; then\n"
+    "  printf '%s' '{\"schema_version\":1,\"result\":{\"agents\":"
+    "[{\"name\":\"fake-agent\"},"
+    "{\"name\":\"fake-reviewer-agent\"},"
+    "{\"name\":\"fake-design-agent\"},"
+    "{\"name\":\"fake-manager-agent\"}]}}\n'\n"
     "elif [ \"$1\" = \"send\" ]; then\n"
     "  printf 'ringleader send %s %s\\n' \"$2\" \"$3\" >> \"$root/sequence\"\n"
     "  sends=0\n"
@@ -218,6 +261,7 @@
        "printf 'git %s\\n' \"$*\" >> \"$root/git.log\"\n"
        "case \"$1 $2\" in\n"
        "  \"remote get-url\") printf 'git@github.com:fake-owner/fake-repo.git\\n' ;;\n"
+       "  \"rev-parse --path-format=absolute\") printf '%s/git-common\\n' \"$root\" ;;\n"
        "  *) printf 'origin/main\\n' ;;\n" "esac\n"))
 
 (def gh-script
@@ -291,9 +335,13 @@
     "          exit [DIRECT_MERGE_EXIT]\n" "        fi\n"
     "        ;;\n" "    esac\n" "    ;;\n"
     "  \"pr view\")\n"
-    "    if [ -n \"[VIEW_SIGNAL]\" ]; then\n"
+    "    if [ -f \"$root/view-$3.json\" ]; then\n"
+    "      cat \"$root/view-$3.json\"\n" "      exit 0\n"
+    "    fi\n" "    if [ -n \"[VIEW_SIGNAL]\" ] &&\n"
+    "       { [ -z \"[VIEW_SIGNAL_PR]\" ] || [ \"$3\" = \"[VIEW_SIGNAL_PR]\" ]; }; then\n"
     "      kill -s [VIEW_SIGNAL] \"$PPID\"\n" "    fi\n"
-    "    if [ [VIEW_EXIT] -ne 0 ]; then\n"
+    "    if [ [VIEW_EXIT] -ne 0 ] &&\n"
+    "       { [ -z \"[VIEW_EXIT_PR]\" ] || [ \"$3\" = \"[VIEW_EXIT_PR]\" ]; }; then\n"
     "      printf '%s\\n' '[VIEW_ERROR]' >&2\n"
     "      exit [VIEW_EXIT]\n" "    fi\n"
     "    check_network view [VIEW_NETWORK_FAILURES]\n"
@@ -389,10 +437,12 @@
   :next-signal string
   :ready-json string
   :items-json string
+  :log-json string
   :item-json string
   :item-later-json string
   :decisions-json string
   :propose-json string
+  :rulings-json string
   :stop-after int
   :claim-exit int
   :claim-error string
@@ -415,6 +465,14 @@
   :disarm-error string
   :later-show-exit int
   :later-show-error string
+  :list-exit int
+  :list-fail-from int
+  :list-error string
+  :log-exit int
+  :log-error string
+  :pr-show-exit int
+  :pr-show-error string
+  :pr-show-number string
   :network-error string
   :merge-network-failures int
   :repo-view-network-failures int
@@ -439,6 +497,8 @@
   :view-exit int
   :view-error string
   :view-signal string
+  :view-signal-pr string
+  :view-exit-pr string
   :view-json string
   :later-view-json string
   :max-active-exit int
@@ -451,11 +511,13 @@
                    :next-signal (str)
                    :ready-json ready-json
                    :items-json (str "{\"items\":[]}")
+                   :log-json (clone unexpired-merge-log)
                    :item-json (clone dispatch-item-json)
                    :item-later-json (str)
                    :decisions-json (str
                                      "{\"decisions\":[],\"schema_version\":4}")
                    :propose-json (str)
+                   :rulings-json (str "{\"rulings\":[]}")
                    :stop-after 0
                    :claim-exit 0
                    :claim-error (str)
@@ -478,6 +540,14 @@
                    :disarm-error (str)
                    :later-show-exit 0
                    :later-show-error (str)
+                   :list-exit 0
+                   :list-fail-from 1
+                   :list-error (str)
+                   :log-exit 0
+                   :log-error (str)
+                   :pr-show-exit 0
+                   :pr-show-error (str)
+                   :pr-show-number (str "12")
                    :network-error (str)
                    :merge-network-failures 0
                    :repo-view-network-failures 0
@@ -502,6 +572,8 @@
                    :view-exit 0
                    :view-error (str)
                    :view-signal (str)
+                   :view-signal-pr (str)
+                   :view-exit-pr (str)
                    :view-json (str "{}")
                    :later-view-json (str "{}")
                    :max-active-exit 0
@@ -565,6 +637,10 @@
 (defn stored-max-active (root)
   (read-option (as-str (str root "/stored-max-active"))))
 
+(defn write-script (path text)
+  (let-try (_ (write-text (as-str path) (as-str text)))
+    (make-executable (as-str path))))
+
 (defn read-option (path)
   (match (read-text path)
     ((ok text) (some text))
@@ -617,6 +693,22 @@
                      (str (:later-show-exit settings)))
       (replace-token (str "[LATER_SHOW_ERROR]")
                      (clone (:later-show-error settings)))
+      (replace-token (str "[LIST_EXIT]")
+                     (str (:list-exit settings)))
+      (replace-token (str "[LIST_FAIL_FROM]")
+                     (str (:list-fail-from settings)))
+      (replace-token (str "[LIST_ERROR]")
+                     (clone (:list-error settings)))
+      (replace-token (str "[LOG_EXIT]")
+                     (str (:log-exit settings)))
+      (replace-token (str "[LOG_ERROR]")
+                     (clone (:log-error settings)))
+      (replace-token (str "[PR_SHOW_EXIT]")
+                     (str (:pr-show-exit settings)))
+      (replace-token (str "[PR_SHOW_ERROR]")
+                     (clone (:pr-show-error settings)))
+      (replace-token (str "[PR_SHOW_NUMBER]")
+                     (clone (:pr-show-number settings)))
       (replace-token (str "[NETWORK_ERROR]")
                      (clone (:network-error settings)))
       (replace-token (str "[MERGE_NETWORK_FAILURES]")
@@ -637,6 +729,10 @@
                      (clone (:view-error settings)))
       (replace-token (str "[VIEW_SIGNAL]")
                      (clone (:view-signal settings)))
+      (replace-token (str "[VIEW_SIGNAL_PR]")
+                     (clone (:view-signal-pr settings)))
+      (replace-token (str "[VIEW_EXIT_PR]")
+                     (clone (:view-exit-pr settings)))
       (replace-token (str "[VIEW_NETWORK_FAILURES]")
                      (str (:view-network-failures settings)))
       (replace-token (str "[UPDATE_BRANCH_EXIT]")
@@ -675,10 +771,6 @@
       collect
       (join (as-str value))))
 
-(defn write-script (path text)
-  (let-try (_ (write-text (as-str path) (as-str text)))
-    (make-executable (as-str path))))
-
 (defn write-value-files (root settings)
   (let-try (_ (write-text (as-str (str root "/next.json"))
                           (as-str (:next-json settings)))
@@ -686,12 +778,16 @@
                           (as-str (:ready-json settings)))
             _ (write-text (as-str (str root "/items.json"))
                           (as-str (:items-json settings)))
+            _ (write-text (as-str (str root "/log.json"))
+                          (as-str (:log-json settings)))
             _ (write-text (as-str (str root "/item.json"))
                           (as-str (:item-json settings)))
             _ (write-text (as-str (str root "/decisions.json"))
                           (as-str (:decisions-json settings)))
             _ (write-text (as-str (str root "/propose.json"))
                           (as-str (:propose-json settings)))
+            _ (write-text (as-str (str root "/rulings.json"))
+                          (as-str (:rulings-json settings)))
             _ (write-text (as-str (str root "/view.json"))
                           (as-str (:view-json settings)))
             _ (write-text (as-str (str root "/later-view.json"))

@@ -1,6 +1,12 @@
 (use controller/factory ->design-review-limit merge-method
                         read-factory)
 
+(use controller/process ->command)
+(use controller/runner runner-request)
+
+(use controller/runner-adapter command-for message-command
+                               runner runner-program)
+
 (use controller/fields field-error)
 
 (use controller/failure factory-error
@@ -19,7 +25,8 @@
 (defn factory-with-limit (limit-json)
   (str "{\"manager\":\"fake-manager\","
        "\"roadmap\":\"fake-roadmap\","
-       "\"merge\":\"gh-auto\"," limit-json "\"roles\":{"
+       "\"merge\":\"gh-auto\",\"runner\":\"ringleader\","
+       limit-json "\"roles\":{"
        "\"worker\":{\"agent\":\"a\",\"brief\":\"b\"},"
        "\"reviewer\":{\"agent\":\"a\",\"brief\":\"b\"}}}"))
 
@@ -31,6 +38,7 @@
        (assert (= (:manager config) (str "fake-manager")))
        (assert (= (:roadmap config) (str "fake-roadmap")))
        (assert (= (:merge config) merge-method/gh-auto))
+       (assert (= (:runner config) runner/ringleader))
        (assert (= (:agent (:worker config))
                   (str "fake-agent")))
        (assert (= (:skill (:worker config))
@@ -97,3 +105,47 @@
   (assert (= (read-factory-with-limit (str "target/knave/controller-tests/factory-limit-zero")
                                       (str "\"design_review_limit\":0,"))
              (err (factory-error/design-review-limit-below-one 0)))))
+
+(deftest read-factory-reports-a-missing-runner
+  (let (root (str "target/knave/controller-tests/factory-missing-runner"))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-text (as-str (str root "/repo/.kogworks/factory.json"))
+                           (as-str (str "{\"manager\":\"fake-manager\","
+                                        "\"roadmap\":\"fake-roadmap\","
+                                        "\"max_active\":1,"
+                                        "\"merge\":\"gh-auto\","
+                                        "\"roles\":{"
+                                        "\"worker\":{\"agent\":\"fake-agent\","
+                                        "\"skill\":\"fake-skill\","
+                                        "\"brief\":\".kogworks/briefs/worker.md\"},"
+                                        "\"reviewer\":{\"agent\":\"fake-reviewer-agent\","
+                                        "\"skill\":\"fake-reviewer-skill\","
+                                        "\"brief\":\".kogworks/briefs/reviewer.md\"}}}"))))
+    (match (read-factory (as-str (str root "/repo")))
+      ((err missing-runner)
+       (assert (contains? (factory-error->message factory-error/missing-runner)
+                          (as-str (str "runner"))))
+       (assert (contains? (factory-error->message factory-error/missing-runner)
+                          (as-str (str "kogworks synth")))))
+      (_ (assert false)))))
+
+(deftest runner-commands-come-from-the-factory-runner
+  (let (root (str "target/knave/controller-tests/factory-runner-commands"))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (let (config (unwrap-ok (read-factory (as-str (str root "/repo")))))
+      (assert (= (command-for (:runner config) runner-request/list-agents)
+                 (ok (->command :program (str "ringleader")
+                                :args (vec (str "agent")
+                                           (str "list")
+                                           (str "--json"))
+                                :label (str "ringleader agent list --json")))))
+      (assert (= (message-command (:runner config) (:manager config))
+                 (str "ringleader send fake-manager")))
+      (assert (= (runner-program (:runner config))
+                 (str "ringleader"))))))
+
+(deftest an-unsupported-runner-message-names-the-known-runners
+  (assert (= (factory-error->message (factory-error/unsupported-runner (str "docker")))
+             (str "the factory runner `docker` is not supported; "
+                  "the known runners are `ringleader`; "
+                  "run `kogworks synth .kogworks`"))))

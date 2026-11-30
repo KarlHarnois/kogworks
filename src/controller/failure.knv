@@ -2,52 +2,87 @@
   "Names the failures the controller reports to its manager.")
 
 (use controller/fields field-error field-error->message)
-(use controller/signal stop-signal stop-signal->text)
 
-(export ->action-failure ->disarmed-command-failure
-        ->failure-report ->signal-stop-report action-failure
-        brief-role controller-error disarm-status
+(use controller/runner-adapter known-runners-text runner
+                               runner-error->message)
+
+(use controller/runner runner-error)
+(use controller/signal stop-signal stop-signal->text)
+(use factory/types role-name role-name->text)
+
+(export ->action-failure ->disarm-report
+        ->disarmed-command-failure ->failure-report
+        ->manager-contact ->merge-sweep
+        ->session-start-failure ->unknown-agent-failure
+        action-failure brief-role controller-error
+        disarm-outcome disarm-report disarm-report->text
         disarmed-command-failure error->message
         factory-error factory-error->message failure-report
-        manager-message? merge-error merge-error->message
-        signal-stop->log-text signal-stop-report)
+        manager-contact manager-message? merge-error
+        merge-error->message merge-sweep runner-failure
+        session-start-failure signal-stopped->text
+        stop-audience stop-reason stop-signal->text
+        unknown-agent->text unknown-agent-failure)
 
 (defstruct failure-report
-  :manager (option string)
+  :manager (option manager-contact)
   :error controller-error)
+
+(defstruct manager-contact
+  :session string
+  :runner runner)
 
 (defenum controller-error
   (command-failed action-failure)
+  (start-failed session-start-failure)
   (out-of-scope action-failure)
   (factory-failed factory-error)
   (merge-failed merge-error)
   (disarmed-command-failed disarmed-command-failure)
-  (signal-stop signal-stop-report)
+  (signal-stopped stop-signal merge-sweep)
+  (item-list-failed action-failure merge-sweep)
   (unreadable-brief string string)
+  (unreadable-findings string string)
   (unreadable-repo string string)
-  (placeholder-left string string brief-role))
+  clock-unreadable
+  (placeholder-left string string brief-role)
+  (runner-failed runner-error)
+  (unknown-agent unknown-agent-failure))
+
+(defenum stop-audience
+  manager
+  log)
 
 (defenum brief-role
   manager
   worker
   reviewer)
 
-(defstruct signal-stop-report
-  :item string
-  :pull-request-number string
-  :signal stop-signal
-  :disarm disarm-status)
+(defenum stop-reason
+  (signal stop-signal)
+  item-list-failure)
 
-(defenum disarm-status
-  disarmed
-  (not-disarmed int string))
+(defstruct merge-sweep
+  :reports (vec disarm-report)
+  :unlisted (option string))
+
+(defstruct disarm-report
+  :item string
+  :outcome disarm-outcome)
+
+(defenum disarm-outcome
+  (disarmed string)
+  (not-disarmed string int string)
+  (unreadable string))
 
 (defenum factory-error
   (missing-factory string)
   (unreadable-factory string string)
   (malformed-factory string string)
   (field field-error)
+  missing-runner
   (unsupported-merge-method string)
+  (unsupported-runner string)
   (design-review-limit-below-one int))
 
 (defenum merge-error
@@ -55,7 +90,9 @@
   (head-changed string string string string)
   (item-fixing string string)
   (not-approved string string string)
-  (timed-out string string int))
+  (timed-out string string int)
+  (no-merge-start string string)
+  (pr-closed string string))
 
 (defstruct action-failure
   :action string
@@ -64,18 +101,29 @@
   :code int
   :detail string)
 
+(defstruct unknown-agent-failure
+  :role role-name
+  :agent string
+  :known (vec string))
+
+(defstruct session-start-failure
+  :failure action-failure
+  :session string)
+
 (defstruct disarmed-command-failure
   :failure action-failure
   :command string)
 
 (defn manager-message? (failure)
   (match failure
-    ((signal-stop _) false)
+    ((signal-stopped _ _) false)
     (_ true)))
 
 (defn error->message (failure)
   (match failure
     ((command-failed report) (command-failure->message report))
+    ((start-failed start)
+     (command-failure->message (:failure start)))
     ((out-of-scope report)
      (str "controller: "
           (:action report)
@@ -91,15 +139,27 @@
     ((merge-failed cause) (merge-error->message cause))
     ((disarmed-command-failed report)
      (command-failure->message (:failure report)))
-    ((signal-stop report) (signal-stop->message report))
+    ((signal-stopped signal sweep)
+     (signal-stopped->text signal sweep stop-audience/manager))
+    ((item-list-failed failure sweep)
+     (str (command-failure->message failure)
+          (sweep-suffix sweep stop-reason/item-list-failure)))
     ((unreadable-brief path reason)
      (str "controller: cannot read the brief " path ": " reason))
+    ((unreadable-findings path reason)
+     (str "controller: cannot read the design findings file "
+          path ": " reason))
     ((unreadable-repo path reason)
      (str "controller: cannot resolve the repository " path
           ": " reason))
+    (clock-unreadable (str "controller: the system clock cannot be read"))
     ((placeholder-left item token _)
      (str "controller: " item ": the brief still holds `"
-          token "` after filling"))))
+          token "` after filling"))
+    ((runner-failed cause)
+     (str "controller: " (runner-error->message cause)))
+    ((unknown-agent failure)
+     (str "controller: " (unknown-agent->text failure)))))
 
 (defn factory-error->message (failure)
   (match failure
@@ -110,12 +170,29 @@
      (str "cannot parse " path ": " reason))
     ((field cause)
      (str "the factory field " (field-error->message cause)))
+    (missing-runner (str "the factory JSON has no `runner` field; run `kogworks synth .kogworks`"))
     ((unsupported-merge-method method)
      (str "the factory merge method `" method
           "` is not supported"))
+    ((unsupported-runner runner)
+     (str "the factory runner `" runner
+          "` is not supported; the known runners are "
+          known-runners-text
+          "; run `kogworks synth .kogworks`"))
     ((design-review-limit-below-one rounds)
      (str "the factory field `design_review_limit` is "
           rounds ", not a whole number of at least 1"))))
+
+(defn runner-failure (failure)
+  (controller-error/runner-failed failure))
+
+(defn unknown-agent->text (failure)
+  (str "the "
+       (role-name->text (:role failure))
+       " role names the agent `"
+       (:agent failure)
+       "`, but the session runner knows "
+       (known-agents->text (:known failure))))
 
 (defn merge-error->message (failure)
   (match failure
@@ -133,35 +210,78 @@
           " is not approved at head " head))
     ((timed-out item pull-request seconds)
      (str "merge: " item ": PR " pull-request
-          " did not merge within " seconds " seconds"))))
+          " did not merge within " seconds " seconds"))
+    ((no-merge-start item pull-request)
+     (str "merge: " item ": PR " pull-request
+          " has no move to merging in the rmap log, so its merge timeout cannot start"))
+    ((pr-closed item pull-request)
+     (str "merge: " item ": PR " pull-request
+          " was closed without merging"))))
 
-(defn signal-stop->log-text (report)
-  (str "PR "
-       (:pull-request-number report)
-       " stopped on "
-       (stop-signal->text (:signal report))
-       "; auto-merge "
-       (disarm-status->text (:pull-request-number report)
-                            (:disarm report))))
+(defn signal-stopped->text (signal sweep audience)
+  (if (empty? (:reports sweep))
+    (str (controller-prefix audience)
+         "stopped on "
+         (stop-signal->text signal)
+         "; no merge was armed"
+         (unlisted-suffix sweep))
+    (merge-sweep->text sweep
+                       (stop-reason/signal (clone signal))
+                       audience)))
 
-(defn signal-stop->message (report)
-  (str "merge: "
-       (:item report)
-       ": PR "
-       (:pull-request-number report)
-       " stopped on "
-       (stop-signal->text (:signal report))
-       "; auto-merge "
-       (disarm-status->text (:pull-request-number report)
-                            (:disarm report))))
+(defn disarm-report->text (report reason audience)
+  (str (item-prefix report audience)
+       (disarm-outcome->text (:outcome report)
+                             (stop-reason->text reason))))
 
-(defn disarm-status->text (pull-request status)
-  (match status
-    (disarmed (str "is disarmed"))
-    ((not-disarmed code detail)
-     (str "is not disarmed: `gh pr merge " pull-request
-          " --disable-auto` exited " code
-          (detail-suffix detail)))))
+(defn controller-prefix (audience)
+  (match audience
+    (manager (str "controller: "))
+    (log (str))))
+
+(defn sweep-suffix (sweep reason)
+  (if (empty? (:reports sweep))
+    (unlisted-suffix sweep)
+    (str "; "
+         (merge-sweep->text sweep reason stop-audience/manager))))
+
+(defn merge-sweep->text (sweep reason audience)
+  (str (join (collect (map (iter (:reports sweep))
+                        (fn (report)
+                          (disarm-report->text report reason audience))))
+             "; ")
+       (unlisted-suffix sweep)))
+
+(defn unlisted-suffix (sweep)
+  (match (:unlisted sweep)
+    (none (str))
+    ((some reason)
+     (str "; the armed builds could not be listed: " reason))))
+
+(defn item-prefix (report audience)
+  (match audience
+    (manager (str "merge: " (:item report) ": "))
+    (log (str))))
+
+(defn stop-reason->text (reason)
+  (match reason
+    ((signal signal) (stop-signal->text signal))
+    (item-list-failure (str "the item list failure"))))
+
+(defn disarm-outcome->text (outcome reason)
+  (match outcome
+    ((disarmed pull-request)
+     (str "PR " pull-request " stopped on " reason
+          "; auto-merge is disarmed"))
+    ((not-disarmed pull-request code detail)
+     (str "PR " pull-request " stopped on " reason
+          "; auto-merge is not disarmed: `gh pr merge "
+          pull-request " --disable-auto` exited " code
+          (detail-suffix detail)))
+    ((unreadable detail)
+     (str "stopped on " reason
+          "; the item could not be read, so auto-merge is not disarmed: "
+          detail))))
 
 (defn detail-suffix (detail)
   (if (empty? detail)
@@ -186,3 +306,14 @@
            "` exited "
            (:code failure)
            ": " detail))))
+
+(type known-agents->text
+  (fn ((ref (vec string))) string))
+
+(defn known-agents->text (agents)
+  (if (empty? agents)
+    (str "no agents")
+    (str "`"
+         (join (collect (map agents (fn (agent) (str agent))))
+               "`, `")
+         "`")))
