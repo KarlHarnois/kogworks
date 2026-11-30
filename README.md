@@ -16,6 +16,19 @@ Without Nix, install [Rust](https://rustup.rs) and [knave](https://crates.io/cra
 
 The `controller` command runs `rmap`, `ringleader`, `gh` and `git` from the `PATH`, so install them first. Kogworks does not install them.
 
+## Factory
+
+A repository describes its factory in `.kogworks/factory.knv`. Each clause of the `roles` form names a role and its agent, and may name a skill and a brief:
+
+```clojure
+(roles (worker :agent "opencode"
+               :skill "writing-knave")
+       (reviewer :agent "opencode"
+                 :brief "docs/reviewer-brief.md"))
+```
+
+A role without `:brief` gets the brief `.kogworks/briefs/<role name>.md`, so the `worker` role above gets `.kogworks/briefs/worker.md`.
+
 ## Usage
 
 ```text
