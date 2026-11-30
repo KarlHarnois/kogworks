@@ -4,12 +4,16 @@
 (use controller/brief ->worker-values fill-brief
                       worker-brief)
 
-(use controller/failure ->action-failure controller-error)
+(use controller/failure ->action-failure
+                        ->session-start-failure
+                        controller-error runner-failure)
 
 (use controller/process ->command command-detail execute
                         join-path successful?)
 
+(use controller/runner-adapter command-for runner-program)
 (use controller/repo default-branch)
+(use controller/runner ->start-request runner-request)
 (use controller/rules item-kind)
 (use controller/session abandon-command failed-start-detail)
 
@@ -53,7 +57,9 @@
                                   :branch (clone branch)
                                   :base (clone base)
                                   :skill (clone (:skill (:worker config)))
-                                  :kind (clone (:kind item))))
+                                  :kind (clone (:kind item))
+                                  :runner-program (runner-program (:runner
+                                                                    config))))
       (fill-brief (as-str path) (worker-brief values)))))
 
 (defn claim-and-start (repo config item session branch prompt)
@@ -80,7 +86,7 @@
                          branch)))
 
 (defn start-session (repo config item session prompt)
-  (let (start (start-command repo config session prompt))
+  (let-try (start (start-command repo config session prompt))
     (let (outcome (execute repo start))
       (if (successful? outcome)
         (ok (clone session))
@@ -91,29 +97,27 @@
 (defn abandon-and-fail (repo item session start outcome)
   (let (abandon (abandon-command session))
     (let (end-outcome (execute repo abandon))
-      (err (controller-error/command-failed
-             (->action-failure :action (str "dispatch")
-                               :item (clone item)
-                               :command (clone (:label start))
-                               :code (:code outcome)
-                               :detail (failed-start-detail outcome
-                                                            end-outcome)))))))
+      (err (controller-error/start-failed
+             (->session-start-failure
+               :failure (->action-failure
+                          :action (str "dispatch")
+                          :item (clone item)
+                          :command (clone (:label start))
+                          :code (:code outcome)
+                          :detail (failed-start-detail outcome end-outcome))
+               :session (clone session)))))))
 
 (defn start-command (repo config session prompt)
   (let (agent (:agent (:worker config)))
-    (->command :program (str "ringleader")
-               :args (vec (str "new")
-                          (str "--name")
-                          (clone session)
-                          (str "--repo")
-                          (str repo)
-                          (str "--agent")
-                          (clone agent)
-                          (str "--prompt")
-                          (clone prompt))
-               :label (str "ringleader new --name " session
-                           " --repo " repo " --agent " agent
-                           " --prompt <filled brief>"))))
+    (let (request (->start-request :session (clone session)
+                                   :branch (clone session)
+                                   :base-branch none
+                                   :agent (clone agent)
+                                   :repo (str repo)
+                                   :prompt (clone prompt)))
+      (map-err (command-for (:runner config)
+                            (runner-request/start request))
+               runner-failure))))
 
 (defn command-failed (action item command outcome)
   (controller-error/command-failed (->action-failure

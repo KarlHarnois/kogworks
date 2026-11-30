@@ -2,25 +2,39 @@
   "Names the failures the controller reports to its manager.")
 
 (use controller/fields field-error field-error->message)
+
+(use controller/runner-adapter known-runners-text runner
+                               runner-error->message)
+
+(use controller/runner runner-error)
 (use controller/signal stop-signal stop-signal->text)
+(use factory/types role-name role-name->text)
 
 (export ->action-failure ->disarm-report
         ->disarmed-command-failure ->failure-report
-        ->merge-sweep action-failure brief-role
-        controller-error disarm-outcome disarm-report
-        disarm-report->text disarmed-command-failure
-        error->message factory-error factory-error->message
-        failure-report manager-message? merge-error
-        merge-error->message merge-sweep
-        signal-stopped->text stop-audience stop-reason
-        stop-signal->text)
+        ->manager-contact ->merge-sweep
+        ->session-start-failure ->unknown-agent-failure
+        action-failure brief-role controller-error
+        disarm-outcome disarm-report disarm-report->text
+        disarmed-command-failure error->message
+        factory-error factory-error->message failure-report
+        manager-contact manager-message? merge-error
+        merge-error->message merge-sweep runner-failure
+        session-start-failure signal-stopped->text
+        stop-audience stop-reason stop-signal->text
+        unknown-agent->text unknown-agent-failure)
 
 (defstruct failure-report
-  :manager (option string)
+  :manager (option manager-contact)
   :error controller-error)
+
+(defstruct manager-contact
+  :session string
+  :runner runner)
 
 (defenum controller-error
   (command-failed action-failure)
+  (start-failed session-start-failure)
   (out-of-scope action-failure)
   (factory-failed factory-error)
   (merge-failed merge-error)
@@ -31,7 +45,9 @@
   (unreadable-findings string string)
   (unreadable-repo string string)
   clock-unreadable
-  (placeholder-left string string brief-role))
+  (placeholder-left string string brief-role)
+  (runner-failed runner-error)
+  (unknown-agent unknown-agent-failure))
 
 (defenum stop-audience
   manager
@@ -64,7 +80,9 @@
   (unreadable-factory string string)
   (malformed-factory string string)
   (field field-error)
-  (unsupported-merge-method string))
+  missing-runner
+  (unsupported-merge-method string)
+  (unsupported-runner string))
 
 (defenum merge-error
   (settings-refused string string)
@@ -82,6 +100,15 @@
   :code int
   :detail string)
 
+(defstruct unknown-agent-failure
+  :role role-name
+  :agent string
+  :known (vec string))
+
+(defstruct session-start-failure
+  :failure action-failure
+  :session string)
+
 (defstruct disarmed-command-failure
   :failure action-failure
   :command string)
@@ -94,6 +121,8 @@
 (defn error->message (failure)
   (match failure
     ((command-failed report) (command-failure->message report))
+    ((start-failed start)
+     (command-failure->message (:failure start)))
     ((out-of-scope report)
      (str "controller: "
           (:action report)
@@ -125,7 +154,11 @@
     (clock-unreadable (str "controller: the system clock cannot be read"))
     ((placeholder-left item token _)
      (str "controller: " item ": the brief still holds `"
-          token "` after filling"))))
+          token "` after filling"))
+    ((runner-failed cause)
+     (str "controller: " (runner-error->message cause)))
+    ((unknown-agent failure)
+     (str "controller: " (unknown-agent->text failure)))))
 
 (defn factory-error->message (failure)
   (match failure
@@ -136,9 +169,26 @@
      (str "cannot parse " path ": " reason))
     ((field cause)
      (str "the factory field " (field-error->message cause)))
+    (missing-runner (str "the factory JSON has no `runner` field; run `kogworks synth .kogworks`"))
     ((unsupported-merge-method method)
      (str "the factory merge method `" method
-          "` is not supported"))))
+          "` is not supported"))
+    ((unsupported-runner runner)
+     (str "the factory runner `" runner
+          "` is not supported; the known runners are "
+          known-runners-text
+          "; run `kogworks synth .kogworks`"))))
+
+(defn runner-failure (failure)
+  (controller-error/runner-failed failure))
+
+(defn unknown-agent->text (failure)
+  (str "the "
+       (role-name->text (:role failure))
+       " role names the agent `"
+       (:agent failure)
+       "`, but the session runner knows "
+       (known-agents->text (:known failure))))
 
 (defn merge-error->message (failure)
   (match failure
@@ -252,3 +302,14 @@
            "` exited "
            (:code failure)
            ": " detail))))
+
+(type known-agents->text
+  (fn ((ref (vec string))) string))
+
+(defn known-agents->text (agents)
+  (if (empty? agents)
+    (str "no agents")
+    (str "`"
+         (join (collect (map agents (fn (agent) (str agent))))
+               "`, `")
+         "`")))

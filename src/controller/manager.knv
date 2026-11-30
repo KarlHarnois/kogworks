@@ -4,17 +4,22 @@
 (use controller/brief ->manager-values fill-brief
                       manager-brief)
 
-(use controller/failure ->action-failure controller-error)
-(use controller/factory factory-config role)
+(use controller/failure ->action-failure
+                        ->session-start-failure
+                        controller-error runner-failure)
 
-(use controller/json json-array json-error->message
-                     json-field json-text parse-json)
+(use controller/process command-detail execute join-path
+                        successful?)
 
-(use controller/process ->command command-detail execute
-                        join-path successful?)
+(use controller/runner ->main-checkout-request
+                       runner-request)
 
-(export ensure-manager list-command session-listed?
-        start-command)
+(use controller/runner-adapter command-for message-command
+                               runner-error->message
+                               sessions-from-output)
+
+(export ensure-manager manager-start-request
+        session-listed?)
 
 (def start-action (str "start manager"))
 
@@ -25,92 +30,73 @@
     (none (ok (do)))
     ((some role) (start-when-missing repo config role))))
 
-(defn session-listed? (document name)
-  (any? (listed-sessions document)
-    (fn (session) (named? session name))))
+(defn session-listed? (sessions name)
+  (any? sessions
+    (fn (session)
+      (= (str session) (str name)))))
 
-(defn list-command ()
-  (->command :program (str "ringleader")
-             :args (vec (str "list") (str "--json"))
-             :label (str "ringleader list --json")))
-
-(defn start-command (repo config role prompt)
-  (let (session (:manager config)
-        agent (:agent role))
-    (->command :program (str "ringleader")
-               :args (vec (str "new")
-                          (str "--name")
-                          (clone session)
-                          (str "--repo")
-                          (str repo)
-                          (str "--agent")
-                          (clone agent)
-                          (str "--main-checkout")
-                          (str "--prompt")
-                          (str prompt))
-               :label (str "ringleader new --name " session
-                           " --repo " repo " --agent " agent
-                           " --main-checkout --prompt <filled brief>"))))
-
-(type start-when-missing
-  (fn ((ref str)
-       (ref factory-config)
-       (ref role))
-    (result unit controller-error)))
+(defn manager-start-request (repo config role prompt)
+  (->main-checkout-request :session (clone (:manager config))
+                           :agent (clone (:agent role))
+                           :repo (str repo)
+                           :prompt (str prompt)))
 
 (defn start-when-missing (repo config role)
-  (let-try (document (read-sessions repo))
-    (if (session-listed? document (as-str (:manager config)))
+  (let-try (sessions (read-sessions repo config))
+    (if (session-listed? sessions (:manager config))
       (ok (do))
       (start-manager repo config role))))
 
-(defn read-sessions (repo)
-  (let (command (list-command)
-        outcome (execute repo command))
-    (if (successful? outcome)
-      (sessions-from-output command (:stdout outcome))
-      (err (command-failed command
-                           (:code outcome)
-                           (command-detail outcome))))))
+(defn read-sessions (repo config)
+  (let-try (command (runner-command config runner-request/list-sessions))
+    (let (outcome (execute repo command))
+      (if (successful? outcome)
+        (sessions-from command (:stdout outcome))
+        (err (controller-error/command-failed (manager-failure command
+                                                               (:code outcome)
+                                                               (command-detail
+                                                                 outcome))))))))
 
-(defn sessions-from-output (command text)
-  (map-err (parse-json (as-str text))
+(defn sessions-from (command text)
+  (map-err (sessions-from-output (as-str text))
     (fn (failure)
-      (command-failed command 0
-                      (str "invalid JSON: " (json-error->message failure))))))
-
-(defn listed-sessions (document)
-  (-> (json-field document "result")
-      (then-some (fn (result) (json-field result "sessions")))
-      (then-some (fn (sessions) (json-array sessions)))
-      (unwrap-or (vec))))
-
-(defn named? (session name)
-  (= (then-some (json-field session "name")
-       (fn (found) (json-text found)))
-     (some (str name))))
+      (controller-error/command-failed
+        (manager-failure command 0 (runner-error->message failure))))))
 
 (defn start-manager (repo config role)
-  (let-try (prompt (fill-manager-brief repo config role))
-    (let (command (start-command repo config role (as-str prompt))
-          outcome (execute repo command))
+  (let-try (prompt (fill-manager-brief repo config role)
+            command (runner-command config
+                                    (runner-request/start-in-main-checkout
+                                      (manager-start-request
+                                        repo config role
+                                        (as-str prompt)))))
+    (let (outcome (execute repo command))
       (if (successful? outcome)
         (ok (do))
-        (err (command-failed command
-                             (:code outcome)
-                             (command-detail outcome)))))))
+        (err (controller-error/start-failed
+               (->session-start-failure
+                 :failure (manager-failure command
+                                           (:code outcome)
+                                           (command-detail outcome))
+                 :session (clone (:manager config)))))))))
+
+(defn runner-command (config request)
+  (map-err (command-for (:runner config) request)
+           runner-failure))
 
 (defn fill-manager-brief (repo config role)
   (let (path (join-path repo (as-str (:brief role)))
         values (->manager-values :roadmap (clone (:roadmap config))
                                  :session (clone (:manager config))
-                                 :skill (clone (:skill role))))
+                                 :skill (clone (:skill role))
+                                 :message-session (message-command (:runner
+                                                                     config)
+                                                                   (str "<build session>"))))
     (fill-brief (as-str path) (manager-brief values))))
 
-(defn command-failed (command code detail)
-  (controller-error/command-failed (->action-failure
-                                     :action (clone start-action)
-                                     :item (clone no-item)
-                                     :command (clone (:label command))
-                                     :code code
-                                     :detail detail)))
+(defn manager-failure (command code detail)
+  (->action-failure :action (clone start-action)
+                    :item (clone no-item)
+                    :command (clone (:label command))
+                    :code code
+                    :detail detail))
