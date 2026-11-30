@@ -11,7 +11,7 @@
                        required-field required-number
                        required-object required-text)
 
-(use controller/item design-review)
+(use controller/item design-review record-time)
 
 (use controller/json json json-array json-error->message
                      parse-json)
@@ -20,6 +20,7 @@
                         execute execute-with-input
                         successful?)
 
+(use controller/timestamp timestamp-seconds)
 (use factory/json text->json)
 
 (export decision-error raise-stop read-stop-answer
@@ -48,7 +49,8 @@
   (non-array-decisions string)
   (non-whole-option string (parse-error int))
   (unknown-option int)
-  (unknown-status string))
+  (unknown-status string)
+  (invalid-created-at string))
 
 (type read-stop-answer
   (fn ((ref str) (ref design-stop))
@@ -77,13 +79,13 @@
       (err (command-failure (:item stop) command outcome)))))
 
 (type stop-answer-in
-  (fn ((ref json) (ref string))
+  (fn ((ref json) (ref design-stop))
     (result (option stop-answer) decision-error)))
 
-(defn stop-answer-in (document title)
+(defn stop-answer-in (document stop)
   (let-try (decisions (listed-decisions document)
-            titled (titled-decisions decisions title 0 (vec)))
-    (newest-answer titled)))
+            current (current-decisions decisions stop 0 (vec)))
+    (newest-answer current)))
 
 (defn stop-title (stop)
   (str "Choose how "
@@ -102,7 +104,7 @@
                                (json-error->message failure)))))))
 
 (defn answer-in-document (stop command document)
-  (match (stop-answer-in document (stop-title stop))
+  (match (stop-answer-in document stop)
     ((ok answer) (ok answer))
     ((err failure)
      (err (invalid-output (:item stop)
@@ -123,7 +125,10 @@
           " options the controller offers"))
     ((unknown-status status)
      (str "the decision status `" status
-          "` is not one rmap defines"))))
+          "` is not one rmap defines"))
+    ((invalid-created-at text)
+     (str "`decisions[].created_at` is `" text
+          "`, not an RFC 3339 time"))))
 
 (type listed-decisions
   (fn ((ref json))
@@ -138,30 +143,59 @@
     ((some decisions) (ok decisions))
     (none (err (decision-error/non-array-decisions (str "decisions"))))))
 
-(type titled-decisions
+(type current-decisions
   (fn ((ref (vec json))
-       (ref string)
+       (ref design-stop)
        int
        (vec json))
     (result (vec json) decision-error)))
 
-(defn titled-decisions (decisions title index found)
+(defn current-decisions (decisions stop index found)
   (if (>= index (len decisions))
     (ok found)
-    (let-try (decision-title (required-text (at decisions index)
-                                            "title"
-                                            "decisions[].title"))
-      (titled-decisions decisions title
-                        (inc index)
-                        (with-titled! found
-                                      (at decisions index)
-                                      decision-title
-                                      title)))))
+    (let-try (current (current-decision (at decisions index) stop))
+      (current-decisions decisions stop
+                         (inc index)
+                         (with-current! found current)))))
 
-(defn with-titled! (found decision decision-title title)
-  (if (= decision-title (clone title))
-    (do (push! found (clone decision)) found)
-    found))
+(defn with-current! (found current)
+  (match current
+    ((some decision) (do (push! found decision) found))
+    (none found)))
+
+(type current-decision
+  (fn ((ref json) (ref design-stop))
+    (result (option json) decision-error)))
+
+(defn current-decision (decision stop)
+  (let-try (decision-title (required-text decision "title" "decisions[].title")
+            after-approval (after-approval? decision (:approved-at stop)))
+    (ok (if (and (= decision-title (stop-title stop)) after-approval)
+          (some (clone decision))
+          none))))
+
+(type after-approval?
+  (fn ((ref json) (ref (option record-time)))
+    (result bool decision-error)))
+
+(defn after-approval? (decision approved-at)
+  (match approved-at
+    (none (ok true))
+    ((some approval)
+     (map-ok (decision-created-at decision)
+       (fn (created)
+         (>= created (:seconds approval)))))))
+
+(type decision-created-at
+  (fn ((ref json))
+    (result int decision-error)))
+
+(defn decision-created-at (decision)
+  (let-try (text (required-text decision "created_at"
+                                "decisions[].created_at"))
+    (match (timestamp-seconds (as-str text))
+      ((some seconds) (ok seconds))
+      (none (err (decision-error/invalid-created-at (clone text)))))))
 
 (defn newest-answer (titled)
   (match (last titled)
