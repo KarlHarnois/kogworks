@@ -141,10 +141,18 @@ The controller merges a pull request itself and never arms GitHub auto-merge. Th
 
 - An already merged pull request: the controller closes the item and prints `merged #n`.
 - The merge state `CLEAN`, `HAS_HOOKS` or `UNSTABLE`: the controller runs `gh pr merge <n> --merge --match-head-commit <approved head>`. In the same pass or the next, the controller closes the item and prints `merged #n` once the pull request reports merged.
-- Any other merge state: the controller prints nothing and reads the pull request again on the next pass. A running check, an unknown state and a conflict each wait this way.
+- Any other merge state: the controller prints nothing and reads the pull request again on the next pass. A running check and an unknown state each wait this way.
 - A merge that GitHub refuses as not mergeable yet waits for the next pass too.
 
 The controller merges at most one pull request in a pass, because each merge moves the base branch. A build in `merging` for longer than `--merge-timeout` fails as `timed out`.
+
+The controller also reads the pull request's mergeable state, before it moves a build to `merging` and on each pass for each build in `merging`. The mergeable state `CONFLICTING` comes before the merge timeout:
+
+1. The controller runs `gh pr update-branch <n>`.
+2. When the update succeeds, the controller reads the pull request up to 5 times, `--merge-retry-delay` apart, until the head moves. It then records the new head with `rmap pr head`, which returns the build to `in_review` for a fresh review, and adds no hand back sub-lines. When the head has not moved after 5 reads, the controller takes step 3.
+3. When the update fails, or the head did not move, the controller sends the worker session a rebase message with `ringleader send`, then moves the item to `fixing`, in that order. The `fixing (n)` line of that move carries the hand back sub-lines. If the controller stops between the two steps, the next start finds the same conflict and sends the message again.
+
+A hand back does not stop the controller, and the controller takes the next action of another item. An item with no worker session to message fails as `refused`. The mergeable state `UNKNOWN` is not a conflict: the build waits for the next pass.
 
 ### Title
 
@@ -204,6 +212,21 @@ When the controller starts a missing session, the `waiting` line carries one `wo
 The controller prints the `waiting` line once, when it raises the decision. While the decision waits, the notice for the decision prints on later passes.
 
 Under `fixing (n)`, only when no review verdict came before it: `moved`, reading `in_review to fixing with no review verdict`.
+
+Under `fixing (n)`, when the controller sent the build back because its pull request conflicts with the base branch:
+
+| Label | Value |
+|---|---|
+| `error` | `conflicts with <base>`, with the pull request's base branch |
+| `worker` | `message sent to <session>`, with the worker session |
+
+```
+05:02:45  rm-c35b  build ▸ review ○ merge ○  fixing (2)   Apply the factory's max active to the roadmap when the cont…
+          ├─ error        conflicts with main
+          ╰─ worker       message sent to build-rm-c35b
+```
+
+The controller prints the `fixing (n)` line once for the move, with both sub-lines, and prints no other line for the hand back.
 
 Review outcomes that do not stop the controller:
 

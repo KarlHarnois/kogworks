@@ -8,7 +8,11 @@
                                repo-view-command
                                required-checks-command)
 
-(use controller/merge-state check-merge-target)
+(use controller/merge-conflict resolve-conflict)
+
+(use controller/merge-state check-merge-target conflicting?
+                            read-merge-state)
+
 (use controller/merge-retry execute-github)
 
 (use controller/merge-target ->merge-settings
@@ -16,9 +20,10 @@
                              merge-command-failure
                              merge-event merge-outcome
                              merge-settings merge-target
-                             read-merge-target report-event)
+                             read-merge-target report-event
+                             run-merge-step)
 
-(use controller/process execute successful?)
+(use controller/process successful?)
 
 (export ->merge-settings ->started-merge merge-settings
         start-merge started-merge)
@@ -27,21 +32,28 @@
   :outcome merge-outcome
   :target merge-target)
 
-(defn start-merge (repo settings item)
+(defn start-merge (repo runner settings item)
   (let-try (target (read-merge-target repo item)
             _ (check-merge-target item target))
-    (map-ok (start-checked-merge repo settings item target)
+    (map-ok (start-checked-merge repo runner settings item target)
       (fn (outcome)
         (->started-merge :outcome outcome :target (clone target))))))
 
-(defn start-checked-merge (repo settings item target)
+(defn start-checked-merge (repo runner settings item target)
   (match (:item-status target)
     (merging (ok merge-outcome/waiting))
-    (_ (first-merge repo settings item target))))
+    (_ (first-merge repo runner settings item target))))
 
-(defn first-merge (repo settings item target)
+(defn first-merge (repo runner settings item target)
   (let-try (_ (preflight repo settings item)
-            _ (advance-item repo item))
+            state (read-merge-state repo settings item target))
+    (if (conflicting? state)
+      (map-ok (resolve-conflict repo runner settings item target state)
+        (fn (back) (merge-outcome/conflicted back)))
+      (move-to-merging repo settings item target))))
+
+(defn move-to-merging (repo settings item target)
+  (let-try (_ (advance-item repo item))
     (do
       (report-event settings merge-event/merging target)
       (ok merge-outcome/started))))
@@ -92,11 +104,9 @@
                                       "` reports no required status check")))))
 
 (defn advance-item (repo item)
-  (let (command (advance-command item))
-    (let (outcome (execute repo command))
-      (if (successful? outcome)
-        (ok (do))
-        (err (ledger-change-failure item command outcome))))))
+  (run-merge-step repo item
+                  (advance-command item)
+                  ledger-change-failure))
 
 (defn settings-refused-error (item detail)
   (controller-error/merge-failed (merge-error/settings-refused item detail)))
