@@ -4,13 +4,15 @@
 (use knave-commandant switch-state)
 (use controller/agents check-agents)
 (use controller/cap read-cap set-command)
-(use controller/cleanup clean-finished-sessions)
+(use controller/cleanup ->cleanup-route clean-sessions)
+(use controller/cleanup-plan fresh-cleanup-memory)
 (use controller/dispatch dispatch)
 
 (use controller/failure ->action-failure ->failure-report
-                        ->manager-contact controller-error
-                        error->message failure-report
-                        manager-contact manager-message?)
+                        ->manager-contact command-effect
+                        controller-error error->message
+                        failure-report manager-contact
+                        manager-message?)
 
 (use controller/factory factory-config read-factory
                         read-manager read-runner role)
@@ -58,13 +60,16 @@
                        read-stop-signal
                        restore-stop-handlers)
 
-(use controller/rules ->roadmap-load action-kind
-                      action-kind->text
+(use controller/refusal ledger-refusal-of)
+
+(use controller/rules ->item-action ->roadmap-load
+                      action-kind action-kind->text
                       controller-actions-skipping
-                      first-dispatch item-action next-line
+                      first-dispatch-skipping item-action
+                      lists-action? next-line
                       parse-next-response
                       parse-ready-response roadmap-load
-                      roadmap-max-active)
+                      roadmap-max-active with-unique-id)
 
 (use controller/runner ->send-request)
 (use controller/stop-wait ->stop-wait wait-unless-stopped)
@@ -173,11 +178,7 @@
     ((ok config)
      (match (prepare-start repo config)
        ((err report) (err (failed-before-start report)))
-       ((ok _)
-        (do
-          (clean-finished-sessions repo config
-                                   (:keep-seconds settings))
-          (start-controller repo config settings mode)))))))
+       ((ok _) (start-controller repo config settings mode))))))
 
 (defn failed-before-start (report)
   (->failed-run :report report :merged 0 :max-active none))
@@ -209,6 +210,7 @@
 
 (defn cap-command-failed (command outcome)
   (controller-error/command-failed (->action-failure
+                                     :effect command-effect/no-ledger-change
                                      :action (str "max active")
                                      :item (str "-")
                                      :command (clone (:label command))
@@ -257,7 +259,8 @@
                    repo config settings mode
                    (->run-state :notices (vec)
                                 :watch (->session-watch :checked-at none
-                                                        :stuck (vec))
+                                                        :stuck (vec)
+                                                        :cleanup (fresh-cleanup-memory))
                                 :merged 0
                                 :max-active max-active)))
       (restore-stop-handlers)
@@ -352,6 +355,7 @@
   (let-try (_ (stop-if-signalled config)
             merged (checked-step config (pass-merges repo config settings))
             lines (checked-step config (pass-next repo config))
+            _ (pass-merge-refusals config merged lines)
             watch (checked-step
                     config
                     (pass-sessions repo config settings (:watch state) lines)))
@@ -386,23 +390,33 @@
   (let (now (elapsed-seconds settings))
     (if (check-due? watch now (:session-check-seconds settings))
       (check-sessions (session-route-of repo config settings)
+                      (cleanup-route-of repo config settings)
                       watch lines now)
       (ok (clone watch)))))
 
-(defn check-sessions (route watch lines now)
+(defn check-sessions (route cleanup watch lines now)
   (let-try (view (read-session-view route)
             turns (read-turn-starts route (session-turns lines)))
-    (ok (->session-watch :checked-at (some now)
-                         :stuck (restart-stuck route
-                                               (:stuck watch)
-                                               (ref turns)
-                                               (ref view))))))
+    (ok (->session-watch
+          :checked-at (some now)
+          :stuck (restart-stuck route
+                                (:stuck watch)
+                                (ref turns)
+                                (ref view))
+          :cleanup (clean-sessions cleanup view (:cleanup watch))))))
 
 (defn session-route-of (repo config settings)
   (->session-route :repo (str repo)
                    :manager (clone (:manager config))
                    :runner (:runner config)
                    :remote (clone (:remote settings))))
+
+(defn cleanup-route-of (repo config settings)
+  (->cleanup-route :repo (str repo)
+                   :runner (:runner config)
+                   :manager (clone (:manager config))
+                   :roadmap (clone (:roadmap config))
+                   :keep-seconds (:keep-seconds settings)))
 
 (defn elapsed-seconds (settings)
   (whole-seconds (elapsed (:started settings))))
@@ -429,6 +443,19 @@
              (->failure-report :manager (configured-manager config)
                                :error failure))))
 
+(defn pass-merge-refusals (config merged lines)
+  (match (find (:refused merged)
+           (fn (refusal) (merge-still-listed? lines refusal)))
+    ((some refusal)
+     (err (->failure-report :manager (configured-manager config)
+                            :error (clone (:error refusal)))))
+    (none (ok (do)))))
+
+(defn merge-still-listed? (lines refusal)
+  (lists-action? lines
+                 (->item-action :item (clone (:item refusal))
+                                :kind action-kind/merge)))
+
 (defn pass-next (repo config)
   (map-err (poll-next repo config)
     (fn (failure)
@@ -450,9 +477,9 @@
         sent (send-notices (notice-route-of repo config settings)
                            notices waiting)
         manager (configured-manager config))
-    (with-notices (continue-from-next
-                    repo config manager settings
-                    (controller-actions-skipping lines (:skip-ids merged)))
+    (with-notices (continue-from-next repo config manager
+                                      settings lines
+                                      (clone (:skip-ids merged)))
                   sent watch
                   (:merged merged))))
 
@@ -476,21 +503,93 @@
                           :merged merged)))
     ((err report) (err report))))
 
-(defn continue-from-next (repo config manager settings actions)
-  (loop (index 0)
-    (match (action-outcome-at repo config
-                              (clone manager)
-                              settings actions index)
-      ((some (ok pass-outcome/held)) (recur (inc index)))
-      ((some outcome) outcome)
-      (none (run-ready repo config manager settings)))))
+(type continue-from-next
+  (fn ((ref str)
+       (ref factory-config)
+       (option manager-contact)
+       (ref controller-settings)
+       (ref (vec next-line))
+       (vec string))
+    (result pass-outcome failure-report)))
 
-(defn action-outcome-at (repo config manager settings actions index)
+(defn continue-from-next (repo config manager settings lines skipped)
+  (let (actions (controller-actions-skipping lines skipped))
+    (loop (index 0
+           passed skipped)
+      (match (action-outcome-at repo config
+                                (clone manager)
+                                settings
+                                (clone passed)
+                                actions index)
+        ((some (ok pass-outcome/held))
+         (recur (inc index)
+                (with-unique-id passed (:item (at actions index)))))
+        ((some outcome) outcome)
+        (none (run-ready repo config manager settings passed))))))
+
+(defn action-outcome-at (repo config manager settings skipped actions index)
   (if (>= index (len actions))
     none
-    (some (take-controller-action repo config manager
-                                  settings
+    (some (settled-action-outcome repo config manager
+                                  settings skipped
                                   (at actions index)))))
+
+(defn settled-action-outcome (repo config manager settings skipped action)
+  (let (outcome (take-controller-action repo config
+                                        (clone manager)
+                                        settings action))
+    (settle-refusal repo config manager settings skipped
+                    action outcome)))
+
+(type settle-refusal
+  (fn ((ref str)
+       (ref factory-config)
+       (option manager-contact)
+       (ref controller-settings)
+       (vec string)
+       (ref item-action)
+       (result pass-outcome failure-report))
+    (result pass-outcome failure-report)))
+
+(defn settle-refusal (repo config manager settings skipped action outcome)
+  (match outcome
+    ((ok done) (ok done))
+    ((err report)
+     (settle-failure repo config manager settings skipped
+                     action report))))
+
+(defn settle-failure (repo config manager settings skipped action report)
+  (match (ledger-refusal-of (:error report))
+    ((some _)
+     (recheck-refusal repo config manager settings skipped
+                      action report))
+    (none (err report))))
+
+(defn recheck-refusal (repo config manager settings skipped action report)
+  (match (poll-next repo config)
+    ((err failure)
+     (err (->failure-report :manager manager :error failure)))
+    ((ok lines)
+     (drop-stale-action repo config manager settings skipped
+                        action report lines))))
+
+(type drop-stale-action
+  (fn ((ref str)
+       (ref factory-config)
+       (option manager-contact)
+       (ref controller-settings)
+       (vec string)
+       (ref item-action)
+       failure-report
+       (vec next-line))
+    (result pass-outcome failure-report)))
+
+(defn drop-stale-action (repo config manager settings
+                              skipped action report lines)
+  (if (lists-action? lines action)
+    (err report)
+    (continue-from-next repo config manager settings lines
+                        (with-unique-id skipped (:item action)))))
 
 (type take-controller-action
   (fn ((ref str)
@@ -599,18 +698,25 @@
   (err (->failure-report :manager manager
                          :error (out-of-scope-error config action))))
 
-(defn run-ready (repo config manager settings)
+(defn run-ready (repo config manager settings skipped)
   (match (poll-ready repo config)
     ((err failure)
      (err (->failure-report :manager manager :error failure)))
     ((ok items)
-     (dispatch-first repo config manager settings items))))
+     (dispatch-first repo config manager settings skipped items))))
 
-(defn dispatch-first (repo config manager settings items)
-  (match (first-dispatch items)
+(defn dispatch-first (repo config manager settings skipped items)
+  (match (first-dispatch-skipping items skipped)
     (none (ok pass-outcome/idle))
     ((some item)
-     (dispatch-ready repo config manager settings item))))
+     (let (outcome (dispatch-ready repo config (clone manager) settings item))
+       (settle-refusal repo config manager settings skipped
+                       (dispatch-action item)
+                       outcome)))))
+
+(defn dispatch-action (item)
+  (->item-action :item (clone (:id item))
+                 :kind action-kind/dispatch))
 
 (defn dispatch-ready (repo config manager settings item)
   (match (dispatch repo config item)
@@ -706,6 +812,7 @@
 
 (defn output-failed (action command reason)
   (controller-error/command-failed (->action-failure
+                                     :effect command-effect/no-ledger-change
                                      :action action
                                      :item (str "-")
                                      :command (clone (:label command))
@@ -714,6 +821,7 @@
 
 (defn command-failed (action item command outcome)
   (controller-error/command-failed (->action-failure
+                                     :effect command-effect/no-ledger-change
                                      :action action
                                      :item item
                                      :command (clone (:label command))
@@ -731,6 +839,7 @@
 (defn out-of-scope-error (config action)
   (let (command (next-command (:roadmap config)))
     (controller-error/out-of-scope (->action-failure
+                                     :effect command-effect/no-ledger-change
                                      :action (action-kind->text (:kind action))
                                      :item (clone (:item action))
                                      :command (clone (:label command))

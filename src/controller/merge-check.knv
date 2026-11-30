@@ -23,16 +23,20 @@
 (use controller/merge-time merge-start-seconds
                            merge-timed-out? read-clock)
 
+(use controller/refusal ledger-refusal ledger-refusal-of)
+
 (export check-merges merge-pass)
 
 (defstruct merge-pass
   :skip-ids (vec string)
-  :merged int)
+  :merged int
+  :refused (vec ledger-refusal))
 
 (defstruct merge-tally
   :merged int
   :budget merge-budget
-  :failure (option controller-error))
+  :failure (option controller-error)
+  :refused (vec ledger-refusal))
 
 (defstruct item-check
   :progress build-progress
@@ -59,10 +63,12 @@
 (defn check-merges (repo config settings roadmap)
   (let-try (now (read-clock)
             items (read-merging-list repo roadmap)
-            merged (check-merging-ids repo config settings
-                                      (merging-ids items)
-                                      now))
-    (ok (->merge-pass :skip-ids (skip-ids items) :merged merged))))
+            tally (check-merging-ids repo config settings
+                                     (merging-ids items)
+                                     now))
+    (ok (->merge-pass :skip-ids (skip-ids items)
+                      :merged (:merged tally)
+                      :refused (clone (:refused tally))))))
 
 (defn read-merging-list (repo roadmap)
   (map-err (read-item-list repo roadmap)
@@ -72,7 +78,8 @@
   (loop (index 0
          tally (->merge-tally :merged 0
                               :budget merge-budget/available
-                              :failure none))
+                              :failure none
+                              :refused (vec)))
     (if (>= index (len ids))
       (tally-result tally)
       (recur (inc index)
@@ -85,7 +92,7 @@
 (defn tally-result (tally)
   (match (:failure tally)
     ((some found) (err (clone found)))
-    (none (ok (:merged tally)))))
+    (none (ok tally))))
 
 (defn next-tally (tally checked)
   (match checked
@@ -96,12 +103,27 @@
   (->merge-tally :merged (+ (:merged tally)
                             (progress-merged-count (:progress found)))
                  :budget (:budget found)
-                 :failure (clone (:failure tally))))
+                 :failure (clone (:failure tally))
+                 :refused (clone (:refused tally))))
 
 (defn tally-after-failure (tally found)
+  (match (ledger-refusal-of found)
+    ((some refusal) (tally-after-refusal tally refusal))
+    (none (tally-after-other-failure tally found))))
+
+(defn tally-after-refusal (tally refusal)
+  (let (refused (clone (:refused tally)))
+    (push! refused refusal)
+    (->merge-tally :merged (:merged tally)
+                   :budget merge-budget/spent
+                   :failure (clone (:failure tally))
+                   :refused refused)))
+
+(defn tally-after-other-failure (tally found)
   (->merge-tally :merged (:merged tally)
                  :budget merge-budget/spent
-                 :failure (first-failure (:failure tally) found)))
+                 :failure (first-failure (:failure tally) found)
+                 :refused (clone (:refused tally))))
 
 (defn first-failure (earlier found)
   (match earlier
