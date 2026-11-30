@@ -1,24 +1,50 @@
 (use controller/failure ->action-failure
                         ->session-start-failure brief-role
                         command-effect controller-error
-                        factory-error merge-error)
+                        factory-error failure-effect
+                        merge-error)
 
 (use controller/log ->pr-summary ->stop-load active-reading
                     log-status stage-state sub-line track)
 
 (use controller/merge-target merge-approval)
 
-(use controller/log-lines ->log-item controller-failure-of
+(use controller/log-lines ->failure-detail ->log-item
+                          controller-failure-of
                           failure-item-id failure-line
                           main-failure start-of stop-of)
 
 (use controller/rules ->roadmap-load item-kind)
 
+(def kept-head-changed
+  (controller-error/merge-failed (merge-error/head-changed (str "rm-0001")
+                                                           (str "12")
+                                                           (str
+                                                             "abcdef0123456789")
+                                                           (str "1234567890abcdef"))))
+
+(def kept-item-fixing
+  (controller-error/merge-failed (merge-error/item-fixing (str "rm-0001")
+                                                          (str "12"))))
+
+(def kept-not-approved
+  (controller-error/merge-failed (merge-error/not-approved (str "rm-0001")
+                                                           (str "12")
+                                                           (str "abcdef0123456789"))))
+
 (defn failure-line-of (failure)
+  (failure-line-with failure failure-effect/stop))
+
+(defn kept-failure-line-of (failure)
+  (failure-line-with failure failure-effect/keep-running))
+
+(defn failure-line-with (failure effect)
   (failure-line (str "14:00:00")
                 (log-item-of)
                 (some (str "mgr"))
-                failure none))
+                (->failure-detail :failure failure
+                                  :effect effect
+                                  :read-error none)))
 
 (defn log-item-of ()
   (->log-item :id (str "rm-0001")
@@ -77,6 +103,9 @@
   (match (last labels)
     ((some label) (str label))
     (none (str))))
+
+(defn last-sub-line (line)
+  (map-some (last (:sub-lines line)) clone))
 
 (deftest start-and-stop-lines-hold-their-values
   (let (start (start-of (str "14:00:00")
@@ -209,24 +238,24 @@
     (assert (= (:status (failure-line-of (controller-error/merge-failed (merge-error/settings-refused
                                                                           (str "rm-0001")
                                                                           (str "refused")))))
-               log-status/refused))
+               (log-status/refused failure-effect/stop)))
     (assert (= (:status (failure-line-of (controller-error/merge-failed
                                            (merge-error/head-changed (str "rm-0001")
                                                                      (clone pr)
                                                                      (clone
                                                                        approved)
                                                                      (clone observed)))))
-               log-status/head-moved))
+               (log-status/head-moved failure-effect/stop)))
     (assert (= (:status (failure-line-of (controller-error/merge-failed (merge-error/item-fixing
                                                                           (str "rm-0001")
                                                                           (clone
                                                                             pr)))))
-               log-status/refused))
+               (log-status/refused failure-effect/stop)))
     (assert (= (:status (failure-line-of (controller-error/merge-failed
                                            (merge-error/not-approved (str "rm-0001")
                                                                      (clone pr)
                                                                      (clone approved)))))
-               log-status/refused))
+               (log-status/refused failure-effect/stop)))
     (assert (= (:status
                  (failure-line-of
                    (controller-error/merge-failed
@@ -280,9 +309,10 @@
                                                    brief-role/worker)
         line (failure-line (str "14:00:00")
                            (assoc (log-item-of) :pull-request none)
-                           none failure
-                           (some (str
-                                   "`rmap item show rm-0001 --json` exited 9")))
+                           none
+                           (->failure-detail :failure failure
+                                             :effect failure-effect/stop
+                                             :read-error (some (str "`rmap item show rm-0001 --json` exited 9"))))
         sub-lines (:sub-lines line))
     (assert (= (labels-of sub-lines)
                (vec (str "error")
@@ -303,3 +333,35 @@
                                     none
                                     (main-failure failure)))
     (assert (= (:status line) (str "item list failed")))))
+
+(deftest kept-merge-failures-carry-the-keep-running-status
+  (do
+    (assert (= (:status (kept-failure-line-of (clone kept-head-changed)))
+               (log-status/head-moved failure-effect/keep-running)))
+    (assert (= (:status (kept-failure-line-of (clone kept-item-fixing)))
+               (log-status/refused failure-effect/keep-running)))
+    (assert (= (:status (kept-failure-line-of (clone kept-not-approved)))
+               (log-status/refused failure-effect/keep-running)))))
+
+(deftest kept-merge-failures-send-the-merge-stage-back
+  (let (sent-back (track/build-track stage-state/done
+                                     stage-state/done
+                                     stage-state/sent-back))
+    (assert (= (:track (kept-failure-line-of (clone kept-head-changed)))
+               sent-back))
+    (assert (= (:track (failure-line-of (clone kept-head-changed)))
+               (track/build-track stage-state/done
+                                  stage-state/done
+                                  stage-state/failed)))))
+
+(deftest kept-merge-failures-say-what-happens-to-the-item
+  (do
+    (assert (= (last-sub-line (kept-failure-line-of (clone kept-head-changed)))
+               (some (sub-line/next (str "the new head waits for a review")))))
+    (assert (= (last-sub-line (kept-failure-line-of (clone kept-item-fixing)))
+               (some (sub-line/next (str "the item waits for its fix")))))
+    (assert (= (last-sub-line (kept-failure-line-of (clone kept-not-approved)))
+               (some (sub-line/next (str
+                                      "the item waits for a new approval")))))
+    (assert (= (last-sub-line (failure-line-of (clone kept-head-changed)))
+               (some (sub-line/next (str "rerun, the new head needs a review")))))))

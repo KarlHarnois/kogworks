@@ -37,12 +37,13 @@
   :skip-ids (vec string)
   :merged int
   :refused (vec ledger-refusal)
-  :sent-back (vec sent-back))
+  :sent-back (vec sent-back)
+  :failures (vec controller-error))
 
 (defstruct merge-tally
   :merged (vec string)
   :budget merge-budget
-  :failure (option controller-error)
+  :failures (vec controller-error)
   :refused (vec ledger-refusal)
   :sent-back (vec sent-back))
 
@@ -108,25 +109,23 @@
     (result merge-pass controller-error)))
 
 (defn finished-pass (items tally outcomes)
-  (match (:failure tally)
-    ((some found) (err (clone found)))
-    (none (refreshed-pass items tally outcomes))))
+  (ok (->merge-pass :skip-ids (skip-ids items)
+                    :merged (len (:merged tally))
+                    :refused (clone (:refused tally))
+                    :sent-back (with-refreshed (clone (:sent-back tally))
+                                               (ref outcomes))
+                    :failures (with-refresh-failure (clone (:failures tally))
+                                                    (ref outcomes)))))
 
-(type refreshed-pass
-  (fn ((ref (vec listed-item))
-       (ref merge-tally)
-       (vec refresh-outcome))
-    (result merge-pass controller-error)))
+(type with-refresh-failure
+  (fn ((vec controller-error)
+       (ref (vec refresh-outcome)))
+    (vec controller-error)))
 
-(defn refreshed-pass (items tally outcomes)
+(defn with-refresh-failure (failures outcomes)
   (match (first-refresh-failure outcomes)
-    ((some found) (err found))
-    (none (ok (->merge-pass :skip-ids (skip-ids items)
-                            :merged (len (:merged tally))
-                            :refused (clone (:refused tally))
-                            :sent-back (with-refreshed (clone (:sent-back
-                                                                tally))
-                                                       outcomes))))))
+    ((some found) (with-failure failures found))
+    (none failures)))
 
 (type first-refresh-failure
   (fn ((ref (vec refresh-outcome)))
@@ -173,7 +172,7 @@
   (loop (index 0
          tally (->merge-tally :merged (vec)
                               :budget merge-budget/available
-                              :failure none
+                              :failures (vec)
                               :refused (vec)
                               :sent-back (vec)))
     (if (>= index (len ids))
@@ -196,7 +195,7 @@
                                       item
                                       (:progress found))
                  :budget (:budget found)
-                 :failure (clone (:failure tally))
+                 :failures (clone (:failures tally))
                  :refused (clone (:refused tally))
                  :sent-back (with-sent-back (clone (:sent-back tally))
                                             (:progress found))))
@@ -217,16 +216,19 @@
     (push! refused refusal)
     (->merge-tally :merged (clone (:merged tally))
                    :budget merge-budget/spent
-                   :failure (clone (:failure tally))
+                   :failures (clone (:failures tally))
                    :refused refused
                    :sent-back (clone (:sent-back tally)))))
 
 (defn tally-after-other-failure (tally found)
   (->merge-tally :merged (clone (:merged tally))
                  :budget merge-budget/spent
-                 :failure (first-failure (:failure tally) found)
+                 :failures (with-failure (clone (:failures tally)) found)
                  :refused (clone (:refused tally))
                  :sent-back (clone (:sent-back tally))))
+
+(defn with-failure (failures found)
+  (do (push! failures found) failures))
 
 (defn first-failure (earlier found)
   (match earlier

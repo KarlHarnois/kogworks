@@ -395,6 +395,38 @@
              ",")
        "]}"))
 
+(defn setup-repeated-head-move (name)
+  (setup-merging name
+                 (assoc (merging-settings (clone moved-view))
+                        :later-view-json (clone moved-view))
+                 (clone merging-item-json)))
+
+(defn dispatching-settings (view)
+  (assoc (merging-settings view)
+         :next-json (clone empty-next)
+         :ready-json (clone build-ready)))
+
+(defn dispatched-another-item? (root)
+  (contains? (sequence-text root) "rmap item claim rm-0001"))
+
+(defn told-manager? (root message)
+  (contains? (sequence-text root)
+             (as-str (str "ringleader send fake-manager merge: "
+                          merge-item ": " message))))
+
+(defn manager-messages (root)
+  (occurrences (sequence-text root)
+               (str "ringleader send fake-manager merge: " merge-item)))
+
+(defn poll-with-limit (root limit)
+  (run-with root
+            (vec (str "--poll")
+                 (str "0")
+                 (str "--merge-retry-delay")
+                 (str "0")
+                 (str "--max-merge-failures")
+                 limit)))
+
 (deftest starts-a-merge-without-merging
   (let (root (unwrap-ok (setup "merge-start" (merge-settings)))
         output (unwrap-ok (run root)))
@@ -637,6 +669,7 @@
                        (as-str (required-checks-line))))
     (assert (stderr-has? output
                          (str "reports no required status check")))
+    (assert (stderr-has? output (str "· 1 failed ·")))
     (assert (not (contains? (sequence-text root) "allow_auto_merge")))
     (assert (not (contains? (sequence-text root) "item advance")))))
 
@@ -661,37 +694,88 @@
     (assert (= (occurrences (stderr-text output) (str "merged #12"))
                1))))
 
-(deftest stops-when-the-head-moved
-  (let (root (unwrap-ok (setup-view "merge-head-moved" (clone moved-view)))
+(deftest keeps-running-when-the-head-moved
+  (let (root (unwrap-ok (setup-merging "merge-head-moved"
+                                       (dispatching-settings (clone moved-view))
+                                       (clone merging-item-json)))
         output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
+    (assert (= (exit-code output) 0))
     (assert (= (merge-count root) 0))
     (assert (stderr-has? output
                          (str
                            "PR 12 head is 1234567, not the approved abcdef0")))
+    (assert (stderr-has? output (str "the new head waits for a review")))
+    (assert (told-manager? root
+                           (str "PR 12 head is 1234567890abcdef1234567890abcdef12345678")))
+    (assert (dispatched-another-item? root))
     (assert (not (stderr-has? output (str "disarmed"))))
     (assert (not (contains? (sequence-text root) "item close")))))
 
-(deftest stops-when-the-item-returns-to-fixing
+(deftest keeps-running-when-the-item-returns-to-fixing
   (let (root (unwrap-ok (setup-merging "merge-fixing"
-                                       (merging-settings (clone clean-view))
+                                       (dispatching-settings (clone clean-view))
                                        (clone fixing-item-json)))
         output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
+    (assert (= (exit-code output) 0))
     (assert (= (merge-count root) 0))
     (assert (not (contains? (sequence-text root) "pr view")))
-    (assert (stderr-has? output
-                         (str "the item is fixing, so auto-merge on PR 12 is disarmed")))))
+    (assert (stderr-has? output (str "the item waits for its fix")))
+    (assert (told-manager? root
+                           (str "the item is fixing, so auto-merge on PR 12 is disarmed")))
+    (assert (dispatched-another-item? root))))
 
-(deftest stops-when-the-approval-is-gone
+(deftest keeps-running-when-the-approval-is-gone
   (let (root (unwrap-ok (setup-merging "merge-unapproved"
-                                       (merging-settings (clone clean-view))
+                                       (dispatching-settings (clone clean-view))
                                        (clone unapproved-item-json)))
         output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
+    (assert (= (exit-code output) 0))
     (assert (= (merge-count root) 0))
-    (assert (stderr-has? output (str "is not approved at head")))
+    (assert (stderr-has? output
+                         (str "the item waits for a new approval")))
+    (assert (told-manager? root (str "PR 12 is not approved at head")))
+    (assert (dispatched-another-item? root))
     (assert (not (contains? (sequence-text root) "pr view")))))
+
+(deftest keeps-running-when-a-merge-start-finds-the-item-fixing
+  (let (root (unwrap-ok (setup "merge-start-fixing"
+                               (assoc (merge-settings)
+                                      :item-json (clone fixing-item-json)
+                                      :ready-json (clone build-ready))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (not (contains? (sequence-text root) "item advance")))
+    (assert (told-manager? root
+                           (str "the item is fixing, so auto-merge on PR 12 is disarmed")))
+    (assert (dispatched-another-item? root))))
+
+(deftest stops-at-the-merge-failure-after-the-limit
+  (let (root (unwrap-ok (setup-repeated-head-move "merge-failure-limit"))
+        output (unwrap-ok (poll-with-limit root (str "2"))))
+    (assert (= (exit-code output) 1))
+    (assert (= (manager-messages root) 3))
+    (assert (= (occurrences (stderr-text output)
+                            (str "the new head waits for a review"))
+               2))
+    (assert (stderr-has? output
+                         (str "rerun, the new head needs a review")))
+    (assert (stderr-has? output (str "· 3 failed ·")))))
+
+(deftest stops-at-the-fourth-merge-failure-by-default
+  (let (root (unwrap-ok (setup-repeated-head-move
+                          "merge-failure-default-limit"))
+        output (unwrap-ok (poll root)))
+    (assert (= (exit-code output) 1))
+    (assert (= (manager-messages root) 4))
+    (assert (stderr-has? output (str "· 4 failed ·")))))
+
+(deftest stops-at-the-first-merge-failure-with-a-limit-of-zero
+  (let (root (unwrap-ok (setup-repeated-head-move "merge-failure-zero-limit"))
+        output (unwrap-ok (poll-with-limit root (str "0"))))
+    (assert (= (exit-code output) 1))
+    (assert (= (manager-messages root) 1))
+    (assert (not (stderr-has? output (str "the new head waits for a review"))))
+    (assert (stderr-has? output (str "· 1 failed ·")))))
 
 (deftest stops-when-the-view-is-refused
   (let (root (unwrap-ok (setup-merging "merge-view-refused"

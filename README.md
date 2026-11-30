@@ -56,6 +56,8 @@ You can stop the controller with Ctrl-C or SIGTERM at any moment. The controller
 
 On each pass, the controller reads every build in `merging` once. When GitHub reports a pull request ready, the controller runs `gh pr merge <n> --merge --match-head-commit <approved head>`. The controller merges at most one pull request in a pass. A pull request that is not ready waits for the next pass, up to `--merge-timeout`.
 
+A merge failure that concerns one build does not stop the controller: the pull request's head is not the approved head, the item went back to `fixing`, or the approval is gone. The controller tells the manager, prints the failure and takes the next action of another item. After `--max-merge-failures` such failures in one run, 3 by default, the next one stops the controller. Every other failure stops the controller: a repository setting that blocks every merge, a merge timeout, a failed command, a broken factory file or a failed `rmap` call. The stop line counts every merge failure of the run as failed.
+
 [`docs/controller-log.md`](docs/controller-log.md) lists what the log prints for each merge state.
 
 ## Session cleanup

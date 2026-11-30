@@ -1,0 +1,95 @@
+(module
+  "Keeps the controller running after a merge failure that concerns one build, up to the run's merge failure limit.")
+
+(use controller/failure error->message failure-effect
+                        failure-reach failure-reach-of
+                        failure-report)
+
+(use controller/log-report print-failure)
+(use controller/process execute)
+(use controller/runner ->send-request)
+(use controller/runner-adapter send-command-for)
+
+(export ->failure-limit ->failure-route ->failure-stop
+        failure-limit failure-route failure-stop
+        keep-failures manager-session send-to-manager)
+
+(defstruct failure-route
+  :repo string
+  :remote (option string))
+
+(defstruct failure-limit
+  :kept int
+  :max int)
+
+(defstruct failure-stop
+  :report failure-report
+  :kept int)
+
+(type keep-failures
+  (fn ((ref failure-route)
+       (ref failure-limit)
+       (ref (vec failure-report)))
+    (result int failure-stop)))
+
+(defn keep-failures (route limit reports)
+  (reduce reports (ok (:kept limit))
+    (fn (outcome report)
+      (keep-after route (:max limit) outcome report))))
+
+(defn manager-session (manager)
+  (map-some (clone manager)
+    (fn (contact)
+      (clone (:session contact)))))
+
+(defn send-to-manager (repo manager message)
+  (match manager
+    ((some contact) (send-to-session repo contact message))
+    (none (do))))
+
+(type keep-after
+  (fn ((ref failure-route)
+       int
+       (result int failure-stop)
+       (ref failure-report))
+    (result int failure-stop)))
+
+(defn keep-after (route max outcome report)
+  (match outcome
+    ((ok kept) (keep-failure route max kept report))
+    ((err stop) (err stop))))
+
+(defn keep-failure (route max kept report)
+  (if (keeps-running? report kept max)
+    (do
+      (report-kept-failure route report)
+      (ok (inc kept)))
+    (err (->failure-stop :report (clone report) :kept kept))))
+
+(defn keeps-running? (report kept max)
+  (and (one-build? (failure-reach-of (:error report)))
+       (< kept max)))
+
+(defn one-build? (reach)
+  (match reach
+    (failure-reach/one-build true)
+    (failure-reach/whole-factory false)))
+
+(defn report-kept-failure (route report)
+  (do
+    (send-to-manager (:repo route)
+                     (:manager report)
+                     (error->message (:error report)))
+    (print-failure (:repo route)
+                   (:remote route)
+                   (manager-session (:manager report))
+                   (:error report)
+                   failure-effect/keep-running)))
+
+(defn send-to-session (repo contact message)
+  (let (command (send-command-for (:runner contact)
+                                  (->send-request :session (clone (:session
+                                                                    contact))
+                                                  :message (clone message)))
+        _outcome (execute repo command))
+    (do)))

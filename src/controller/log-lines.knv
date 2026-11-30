@@ -3,7 +3,8 @@
 
 (use controller/failure action-failure brief-role
                         controller-error
-                        factory-error->message merge-error
+                        factory-error->message
+                        failure-effect merge-error
                         unknown-agent->text)
 
 (use controller/log ->controller-failure ->item-line
@@ -16,10 +17,11 @@
 (use controller/rules item-kind)
 (use controller/session-watch turn-role)
 
-(export ->log-item ->stop-waiting controller-failure-of
-        failure-item-id failure-line log-item main-failure
-        session-line short-head start-of stop-of
-        stop-waiting waiting-line)
+(export ->failure-detail ->log-item ->stop-waiting
+        controller-failure-of failure-detail failure-item-id
+        failure-line log-item main-failure session-line
+        short-head start-of stop-of stop-waiting
+        waiting-line)
 
 (defstruct log-item
   :id string
@@ -36,6 +38,11 @@
   :limit int
   :reviewer string
   :head string)
+
+(defstruct failure-detail
+  :failure controller-error
+  :effect failure-effect
+  :read-error (option string))
 
 (defenum failed-stage
   dispatch
@@ -89,18 +96,16 @@
 (type failure-line
   (fn (string (ref log-item)
               (option string)
-              (ref controller-error)
-              (option string))
+              (ref failure-detail))
     item-line))
 
-(defn failure-line (time log-item manager failure read-error)
-  (->item-line
-    :time (str time)
-    :id (clone (:id log-item))
-    :track (failure-track (:kind log-item) failure)
-    :status (failure-status failure)
-    :title (clone (:title log-item))
-    :sub-lines (failure-sub-lines log-item manager failure read-error)))
+(defn failure-line (time log-item manager detail)
+  (->item-line :time (str time)
+               :id (clone (:id log-item))
+               :track (failure-track (:kind log-item) detail)
+               :status (failure-status detail)
+               :title (clone (:title log-item))
+               :sub-lines (failure-sub-lines log-item manager detail)))
 
 (defn controller-failure-of (time manager failure)
   (->controller-failure :time (str time)
@@ -141,25 +146,26 @@
        (short-head (:head waiting))
        ", the latest design review that asked for changes"))
 
-(defn failure-status (failure)
-  (match failure
-    ((merge-failed cause) (merge-error-status cause))
+(defn failure-status (detail)
+  (match (:failure detail)
+    ((merge-failed cause)
+     (merge-error-status cause (:effect detail)))
     (_ log-status/failed)))
 
-(defn merge-error-status (cause)
+(defn merge-error-status (cause effect)
   (match cause
-    ((head-changed _ _ _ _) log-status/head-moved)
+    ((head-changed _ _ _ _) (log-status/head-moved effect))
     ((timed-out _ _ _) log-status/timed-out)
-    ((settings-refused _ _) log-status/refused)
-    ((no-worker _) log-status/refused)
-    ((item-fixing _ _) log-status/refused)
-    ((not-approved _ _ _) log-status/refused)
+    ((settings-refused _ _) (log-status/refused effect))
+    ((no-worker _) (log-status/refused effect))
+    ((item-fixing _ _) (log-status/refused effect))
+    ((not-approved _ _ _) (log-status/refused effect))
     ((no-merge-start _ _) log-status/failed)
     ((pr-closed _ _) log-status/failed)))
 
-(defn failure-track (kind failure)
-  (match failure
-    ((merge-failed _) (build-failed-track failed-stage/merge))
+(defn failure-track (kind detail)
+  (match (:failure detail)
+    ((merge-failed _) (merge-failed-track (:effect detail)))
     ((command-failed report)
      (failure-action-track kind (:action report)))
     ((start-failed start)
@@ -169,6 +175,13 @@
     ((placeholder-left _ _ role)
      (placeholder-failed-track kind role))
     (_ (failure-action-track kind (str "dispatch")))))
+
+(defn merge-failed-track (effect)
+  (match effect
+    (failure-effect/stop (build-failed-track failed-stage/merge))
+    (failure-effect/keep-running (track/build-track stage-state/done
+                                                    stage-state/done
+                                                    stage-state/sent-back))))
 
 (defn placeholder-failed-track (kind role)
   (failure-action-track kind (brief-role-action role)))
@@ -217,19 +230,19 @@
 (type failure-sub-lines
   (fn ((ref log-item)
        (option string)
-       (ref controller-error)
-       (ref (option string)))
+       (ref failure-detail))
     (vec sub-line)))
 
-(defn failure-sub-lines (log-item manager failure read-error)
-  (-> (vec)
-      (push-error! failure)
-      (push-read-error! read-error)
-      (push-exit! failure)
-      (push-pr! log-item failure)
-      (push-cleanup! failure)
-      (push-manager! manager)
-      (push-next! failure)))
+(defn failure-sub-lines (log-item manager detail)
+  (let (failure (:failure detail))
+    (-> (vec)
+        (push-error! failure)
+        (push-read-error! (:read-error detail))
+        (push-exit! failure)
+        (push-pr! log-item failure)
+        (push-cleanup! failure)
+        (push-manager! manager)
+        (push-failure-next! detail))))
 
 (defn push-error! (lines failure)
   (push-line! lines
@@ -272,8 +285,8 @@
     ((some session)
      (push-line! lines (sub-line/manager session)))))
 
-(defn push-next! (lines failure)
-  (push-line! lines (sub-line/next (failure-next failure))))
+(defn push-failure-next! (lines detail)
+  (push-line! lines (sub-line/next (failure-next detail))))
 
 (defn failure-pr (log-item failure)
   (match failure
@@ -409,7 +422,26 @@
     ((pr-closed _ pull-request)
      (str "PR " pull-request " was closed without merging"))))
 
-(defn failure-next (failure)
+(defn failure-next (detail)
+  (match (:effect detail)
+    (failure-effect/stop (stopped-failure-next (:failure detail)))
+    (failure-effect/keep-running (kept-failure-next (:failure detail)))))
+
+(defn kept-failure-next (failure)
+  (match failure
+    ((merge-failed cause) (kept-merge-error-next cause))
+    (_ (stopped-failure-next failure))))
+
+(defn kept-merge-error-next (cause)
+  (match cause
+    ((head-changed _ _ _ _)
+     (str "the new head waits for a review"))
+    ((item-fixing _ _) (str "the item waits for its fix"))
+    ((not-approved _ _ _)
+     (str "the item waits for a new approval"))
+    (_ (merge-error-next cause))))
+
+(defn stopped-failure-next (failure)
   (match failure
     ((merge-failed cause) (merge-error-next cause))
     ((out-of-scope _) (str "fix the error above, then rerun"))
