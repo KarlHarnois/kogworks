@@ -3,8 +3,8 @@
 
 (use controller/failure brief-role controller-error
                         disarm-status factory-error->message
-                        merge-error signal-stop->log-text
-                        stop-signal->text)
+                        merge-error signal-stopped->text
+                        stop-audience)
 
 (use controller/log ->controller-failure ->item-line
                     ->pr-summary ->start-line ->stop-line
@@ -16,7 +16,8 @@
 
 (export ->log-item action-line controller-failure-of
         failure-item-id failure-line log-action log-item
-        merge-event-action short-head start-of stop-of)
+        merge-event-action short-head signal-stop-parts
+        start-of stop-of)
 
 (defstruct log-item
   :id string
@@ -96,9 +97,28 @@
     ((disarmed-command-failed report)
      (action-item (:item (:failure report))))
     ((merge-failed cause) (some (merge-error-item cause)))
-    ((signal-stop report) (some (clone (:item report))))
+    ((signal-stopped _ reports) (first-stop-item reports))
     ((placeholder-left item _ _) (some (clone item)))
     (_ none)))
+
+(defn signal-stop-parts (failure)
+  (match failure
+    ((signal-stopped signal reports)
+     (one-stop-per-report signal reports))
+    (_ (vec (clone failure)))))
+
+(defn one-stop-per-report (signal reports)
+  (if (empty? reports)
+    (vec (controller-error/signal-stopped (clone signal) (vec)))
+    (collect (map (iter reports)
+               (fn (report)
+                 (controller-error/signal-stopped (clone signal)
+                                                  (vec (clone report))))))))
+
+(defn first-stop-item (reports)
+  (match (first reports)
+    ((some report) (some (clone (:item report))))
+    (none none)))
 
 (defn action-track (kind action)
   (match kind
@@ -166,7 +186,7 @@
 (defn failure-track (kind failure)
   (match failure
     ((merge-failed _) (build-failed-track log-action/merge))
-    ((signal-stop _) (build-failed-track log-action/merge))
+    ((signal-stopped _ _) (build-failed-track log-action/merge))
     ((command-failed report)
      (failure-action-track kind (:action report)))
     ((out-of-scope report)
@@ -285,7 +305,8 @@
 (defn failure-pr (log-item failure)
   (match failure
     ((merge-failed cause) (merge-error-pr log-item cause))
-    ((signal-stop report) (signal-stop-pr log-item report))
+    ((signal-stopped _ reports)
+     (signal-stop-pr log-item reports))
     ((command-failed _) (clone (:pull-request log-item)))
     ((out-of-scope _) (clone (:pull-request log-item)))
     ((disarmed-command-failed _)
@@ -323,10 +344,13 @@
                    (clone pull-request)
                    (item-head log-item)))))
 
-(defn signal-stop-pr (log-item report)
-  (pr-from-text log-item
-                (clone (:pull-request-number report))
-                none))
+(defn signal-stop-pr (log-item reports)
+  (match (first reports)
+    ((some report)
+     (pr-from-text log-item
+                   (clone (:pull-request-number report))
+                   none))
+    (none none)))
 
 (defn item-head (log-item)
   (match (:pull-request log-item)
@@ -358,7 +382,8 @@
     ((disarmed-command-failed report)
      (some (clone (:command report))))
     ((merge-failed cause) (merge-error-disarm-command cause))
-    ((signal-stop report) (signal-stop-disarm-command report))
+    ((signal-stopped _ reports)
+     (signal-stop-disarm-command reports))
     (_ none)))
 
 (defn merge-error-disarm-command (cause)
@@ -377,7 +402,12 @@
     ((clock-unreadable _ pull-request)
      (disarm-command-of (clone pull-request)))))
 
-(defn signal-stop-disarm-command (report)
+(defn signal-stop-disarm-command (reports)
+  (match (first reports)
+    ((some report) (report-disarm-command report))
+    (none none)))
+
+(defn report-disarm-command (report)
   (match (:disarm report)
     (disarmed (disarm-command-of (clone (:pull-request-number report))))
     ((not-disarmed _ _) none)))
@@ -417,24 +447,14 @@
      (command-error-text (:failure report)))
     ((factory-failed cause) (factory-error->message cause))
     ((merge-failed cause) (merge-error-log-text cause))
-    ((signal-stop report) (signal-stop->log-text report))
     ((signal-stopped signal reports)
-     (signal-stopped-log-text signal reports))
+     (signal-stopped->text signal reports stop-audience/log))
     ((unreadable-brief path reason)
      (str "cannot read the brief " path ": " reason))
     ((unreadable-repo path reason)
      (str "cannot resolve the repository " path ": " reason))
     ((placeholder-left _ token _)
      (str "the brief still holds `" token "` after filling"))))
-
-(defn signal-stopped-log-text (signal reports)
-  (if (empty? reports)
-    (str "stopped on "
-         (stop-signal->text signal)
-         "; no merge was armed")
-    (join (collect (map (iter reports)
-                     (fn (report) (signal-stop->log-text report))))
-          "; ")))
 
 (defn command-error-text (report)
   (if (empty? (:detail report))
@@ -477,7 +497,7 @@
 (defn failure-next (failure)
   (match failure
     ((merge-failed cause) (merge-error-next cause))
-    ((signal-stop _) (str "rerun when you are ready"))
+    ((signal-stopped _ _) (str "rerun when you are ready"))
     ((out-of-scope _) (str "fix the error above, then rerun"))
     ((placeholder-left _ _ _)
      (str "fix the brief placeholder, then rerun"))

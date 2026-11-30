@@ -3,7 +3,7 @@
 
 (use controller/failure ->signal-stop-report
                         controller-error disarm-status
-                        merge-error signal-stop-report)
+                        merge-error)
 
 (use controller/fields field-error->message required-number
                        required-object)
@@ -49,11 +49,9 @@
                         execute successful?)
 
 (use controller/rules parse-next-response subject)
-(use controller/signal read-stop-signal)
 
 (export ->merge-settings check-merges disarm-unlisted-merges
-        merge-pass merge-settings start-merge stop-merges
-        stop-other-merges)
+        merge-pass merge-settings start-merge stop-merges)
 
 (def clean-status-message
   (str "Pull request is in clean status"))
@@ -87,26 +85,13 @@
      (fail-watched-list repo settings roadmap failure))
     ((ok items) (check-listed-items repo config settings items))))
 
-(defn stop-merges (repo roadmap signal)
+(defn stop-merges (repo roadmap signal armed)
   (match (read-item-list repo roadmap)
     ((err failure) (err failure))
     ((ok items)
-     (ok (disarm-reports repo (merging-ids items) signal)))))
-
-(type stop-other-merges
-  (fn ((ref str)
-       (ref string)
-       (ref signal-stop-report))
-    (result (vec signal-stop-report) controller-error)))
-
-(defn stop-other-merges (repo roadmap stop)
-  (match (read-item-list repo roadmap)
-    ((err failure) (err failure))
-    ((ok items)
-     (ok (disarm-reports-after repo
-                               (other-ids (merging-ids items) (:item stop))
-                               (:signal stop)
-                               (vec (clone stop)))))))
+     (ok (disarm-reports repo
+                         (with-armed-ids (merging-ids items) armed)
+                         signal)))))
 
 (defn disarm-unlisted-merges (repo settings roadmap)
   (match (read-next-item-ids repo roadmap)
@@ -437,19 +422,9 @@
 
 (defn armed-result (repo config settings item target command outcome recovery)
   (if (successful? outcome)
-    (match (read-stop-signal)
-      ((some signal) (stop-armed-merge repo item target signal))
-      (none (ok merge-outcome/armed)))
+    (ok merge-outcome/armed)
     (failed-arming repo config settings item target command
                    outcome recovery)))
-
-(defn stop-armed-merge (repo item target signal)
-  (err (controller-error/signal-stop
-         (->signal-stop-report
-           :item (clone item)
-           :pull-request-number (clone (:pull-request target))
-           :signal signal
-           :disarm (disarm-once repo (:pull-request target))))))
 
 (defn failed-arming (repo config settings item target command outcome recovery)
   (match recovery
@@ -607,17 +582,18 @@
                                    (clone (:pull-request target))
                                    (clone (:head target)))))
 
-(defn other-ids (ids stopped-item)
-  (collect (map (filter (iter ids)
-                  (fn (id) (not= id stopped-item)))
-                (fn (id) (clone id)))))
+(type with-armed-ids
+  (fn ((vec string) (ref (vec string)))
+    (vec string)))
+
+(defn with-armed-ids (merging armed)
+  (reduce armed merging
+    (fn (ids id)
+      (push-unique-id! ids (clone id)))))
 
 (defn disarm-reports (repo ids signal)
-  (disarm-reports-after repo ids signal (vec)))
-
-(defn disarm-reports-after (repo ids signal earlier)
   (loop (index 0
-         reports earlier)
+         reports (vec))
     (if (>= index (len ids))
       reports
       (recur (inc index)
