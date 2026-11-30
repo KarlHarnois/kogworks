@@ -11,8 +11,7 @@
 (use controller/failure ->action-failure ->failure-report
                         ->manager-contact command-effect
                         controller-error error->message
-                        failure-report manager-contact
-                        manager-message?)
+                        failure-report manager-contact)
 
 (use controller/factory factory-config read-factory
                         read-manager read-runner role)
@@ -25,8 +24,9 @@
 (use controller/manager ensure-manager)
 
 (use controller/log-report merge-log-item print-events
-                           print-failure print-start
-                           print-stop print-stop-raised
+                           print-failure print-signal-stop
+                           print-start print-stop
+                           print-stop-raised
                            readable-log-items
                            review-log-item start-progress)
 
@@ -64,7 +64,8 @@
 
 (use controller/signal install-stop-handlers
                        read-stop-signal
-                       restore-stop-handlers)
+                       restore-stop-handlers stop-signal
+                       stop-signal->exit-code)
 
 (use controller/refusal ledger-refusal-of)
 
@@ -126,10 +127,24 @@
   :progress log-progress
   :max-active (option int))
 
+(defenum run-end
+  finished
+  (signalled signalled-run)
+  (failed failed-run))
+
+(defstruct signalled-run
+  :signal stop-signal
+  :progress log-progress
+  :max-active (option int))
+
 (defstruct failed-run
   :report failure-report
   :progress log-progress
   :max-active (option int))
+
+(defenum pass-halt
+  (failed failure-report)
+  (signalled stop-signal))
 
 (defn controller-and-exit (repo poll stall session-check
                                 merge-timeout retry-delay
@@ -174,26 +189,55 @@
 
 (defn run-controller-and-exit (repo settings once rerun)
   (let (mode (match once (on run-mode/one-pass) (off run-mode/polling)))
-    (match (run-controller repo settings mode)
-      ((ok _) (do))
-      ((err failed) (fail-stop repo failed rerun settings)))))
+    (match (run-guarded-controller repo settings mode)
+      (finished (do))
+      ((signalled run) (signal-stop run rerun settings))
+      ((failed run) (fail-stop repo run rerun settings)))))
+
+(defn run-guarded-controller (repo settings mode)
+  (do
+    (install-stop-handlers)
+    (let (end (run-controller repo settings mode))
+      (restore-stop-handlers)
+      end)))
+
+(defn signal-stop (run rerun settings)
+  (let (code (stop-signal->exit-code (:signal run)))
+    (print-signal-stop (:remote settings)
+                       (:progress run)
+                       rerun
+                       (:max-active run))
+    (exit code)))
 
 (defn run-controller (repo settings mode)
   (match (read-factory repo)
     ((err failure)
-     (err (failed-before-start (->failure-report :manager (read-manager-contact
-                                                            repo)
-                                                 :error (controller-error/factory-failed
-                                                          failure)))))
+     (start-end (->failure-report :manager (read-manager-contact repo)
+                                  :error (controller-error/factory-failed
+                                           failure))))
     ((ok config)
      (match (prepare-start repo config)
-       ((err report) (err (failed-before-start report)))
+       ((err report) (start-end report))
        ((ok _) (run-controller-from repo config settings mode))))))
 
-(defn failed-before-start (report)
-  (->failed-run :report report
-                :progress (empty-progress)
-                :max-active none))
+(defn start-end (report)
+  (halt-end (failure-halt report) (empty-progress) none))
+
+(defn failure-halt (report)
+  (match (read-stop-signal)
+    ((some signal) (pass-halt/signalled signal))
+    (none (pass-halt/failed report))))
+
+(defn halt-end (halt progress max-active)
+  (match halt
+    ((pass-halt/failed report)
+     (run-end/failed (->failed-run :report report
+                                   :progress progress
+                                   :max-active max-active)))
+    ((pass-halt/signalled signal)
+     (run-end/signalled (->signalled-run :signal signal
+                                         :progress progress
+                                         :max-active max-active)))))
 
 (defn prepare-start (repo config)
   (let-try (_ (check-start-agents repo config)
@@ -234,7 +278,7 @@
        (ref factory-config)
        (ref controller-settings)
        run-mode)
-    (result unit failed-run)))
+    run-end))
 
 (defn run-controller-from (repo config settings mode)
   (let (remote (clone (:remote settings)))
@@ -247,7 +291,7 @@
                       load)
          (start-controller-with repo config settings mode
                                 (:max-active load))))
-      ((err failure) (err (failed-before-start failure))))))
+      ((err failure) (start-end failure)))))
 
 (type poll-roadmap-load
   (fn ((ref str) (ref factory-config))
@@ -270,48 +314,38 @@
        (ref controller-settings)
        run-mode
        (option int))
-    (result unit failed-run)))
+    run-end))
 
 (defn start-controller-with (repo config settings mode max-active)
   (match (start-progress repo (:roadmap config))
     ((err failure)
-     (err (failed-before-start (->failure-report :manager (configured-manager
-                                                            config)
-                                                 :error failure))))
+     (start-end (->failure-report :manager (configured-manager config)
+                                  :error failure)))
     ((ok progress)
-     (run-guarded-loop repo config settings mode progress
-                       max-active))))
-
-(defn run-guarded-loop (repo config settings mode progress max-active)
-  (do
-    (install-stop-handlers)
-    (let (result (run-controller-loop
-                   repo config settings mode
-                   (->run-state :notices (vec)
-                                :watch (->session-watch :checked-at none
-                                                        :watched (vec)
-                                                        :cleanup (fresh-cleanup-memory))
-                                :progress progress
-                                :max-active max-active)))
-      (restore-stop-handlers)
-      result)))
+     (run-controller-loop repo config settings mode
+                          (->run-state :notices (vec)
+                                       :watch (->session-watch :checked-at none
+                                                               :watched (vec)
+                                                               :cleanup (fresh-cleanup-memory))
+                                       :progress progress
+                                       :max-active max-active)))))
 
 (type run-controller-loop
   (fn ((ref str)
        (ref factory-config)
        (ref controller-settings)
        run-mode run-state)
-    (result unit failed-run)))
+    run-end))
 
 (defn run-controller-loop (repo config settings mode state)
   (let (pass (run-pass repo settings state))
     (match pass
       ((ok progress)
        (run-after-pass repo config settings mode state progress))
-      ((err report)
-       (err (->failed-run :report report
-                          :progress (print-pending-events repo settings state)
-                          :max-active (:max-active state)))))))
+      ((err halt)
+       (halt-end halt
+                 (print-pending-events repo settings state)
+                 (:max-active state))))))
 
 (defn print-pending-events (repo settings state)
   (match (print-events repo
@@ -330,26 +364,42 @@
        (ref controller-settings)
        run-mode run-state
        (ref pass-progress))
-    (result unit failed-run)))
+    run-end))
 
 (defn run-after-pass (repo config settings mode state progress)
   (match (print-pass-events repo config settings state progress)
-    ((err failed) (err failed))
+    ((err end) end)
     ((ok next-state)
-     (run-completed-pass repo config settings mode
-                         next-state
-                         (clone (:outcome progress))))))
+     (run-unless-signalled repo config settings mode
+                           next-state
+                           (clone (:outcome progress))))))
+
+(type run-unless-signalled
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       run-mode run-state pass-outcome)
+    run-end))
+
+(defn run-unless-signalled (repo config settings mode state outcome)
+  (match (stop-if-signalled)
+    ((err halt)
+     (halt-end halt
+               (clone (:progress state))
+               (:max-active state)))
+    ((ok _)
+     (run-completed-pass repo config settings mode state outcome))))
 
 (type run-completed-pass
   (fn ((ref str)
        (ref factory-config)
        (ref controller-settings)
        run-mode run-state pass-outcome)
-    (result unit failed-run)))
+    run-end))
 
 (defn run-completed-pass (repo config settings mode state outcome)
   (if (one-pass? mode)
-    (ok (do))
+    run-end/finished
     (do
       (wait-after settings outcome)
       (run-controller-loop repo config settings mode state))))
@@ -364,11 +414,11 @@
 (defn map-events-result (result config state progress)
   (match result
     ((err failure)
-     (err (->failed-run :report (->failure-report :manager (configured-manager
-                                                             config)
-                                                  :error failure)
-                        :progress (clone (:progress state))
-                        :max-active (:max-active state))))
+     (err (halt-end (failure-halt (->failure-report :manager (configured-manager
+                                                               config)
+                                                    :error failure))
+                    (clone (:progress state))
+                    (:max-active state))))
     ((ok next-progress)
      (ok (->run-state :notices (clone (:notices progress))
                       :watch (clone (:watch progress))
@@ -405,8 +455,9 @@
 (defn run-pass (repo settings state)
   (match (read-factory repo)
     ((err failure)
-     (err (->failure-report :manager (read-manager-contact repo)
-                            :error (controller-error/factory-failed failure))))
+     (err (failure-halt (->failure-report :manager (read-manager-contact repo)
+                                          :error (controller-error/factory-failed
+                                                   failure)))))
     ((ok config) (run-pass-steps repo config settings state))))
 
 (type run-pass-steps
@@ -414,18 +465,17 @@
        (ref factory-config)
        (ref controller-settings)
        (ref run-state))
-    (result pass-progress failure-report)))
+    (result pass-progress pass-halt)))
 
 (defn run-pass-steps (repo config settings state)
-  (let-try (_ (stop-if-signalled config)
-            merged (checked-step config (pass-merges repo config settings))
-            lines (checked-step config (pass-next repo config))
-            _ (pass-merge-refusals config merged lines)
+  (let-try (_ (stop-if-signalled)
+            merged (checked-step (pass-merges repo config settings))
+            lines (checked-step (pass-next repo config))
+            _ (map-err (pass-merge-refusals config merged lines)
+                (fn (report) (pass-halt/failed report)))
             watch (checked-step
-                    config
                     (pass-sessions repo config settings (:watch state) lines)))
-    (checked-step config
-                  (run-pass-from repo config settings
+    (checked-step (run-pass-from repo config settings
                                  (:notices state)
                                  lines merged watch))))
 
@@ -494,19 +544,17 @@
 (defn elapsed-seconds (settings)
   (whole-seconds (elapsed (:started settings))))
 
-(type stop-if-signalled
-  (fn ((ref factory-config))
-    (result unit failure-report)))
-
-(defn stop-if-signalled (config)
+(defn stop-if-signalled ()
   (match (read-stop-signal)
-    ((some signal) (err (signal-failure config signal)))
+    ((some signal) (err (pass-halt/signalled signal)))
     (none (ok (do)))))
 
-(defn checked-step (config step)
-  (match (stop-if-signalled config)
-    ((err failure) (err failure))
-    ((ok _) step)))
+(defn checked-step (step)
+  (match (stop-if-signalled)
+    ((err halt) (err halt))
+    ((ok _)
+     (map-err step
+       (fn (report) (pass-halt/failed report))))))
 
 (defn pass-merges (repo config settings)
   (map-err (check-merges repo config
@@ -554,10 +602,6 @@
                                       settings lines
                                       (clone (:skip-ids merged)))
                   sent watch)))
-
-(defn signal-failure (config signal)
-  (->failure-report :manager (configured-manager config)
-                    :error (controller-error/signal-stopped signal)))
 
 (defn notice-route-of (repo config settings)
   (->notice-route :repo (str repo)
@@ -923,10 +967,8 @@
 (defn fail-stop (repo failed rerun settings)
   (let (report (:report failed)
         message (error->message (:error report))
-        manager (messaged-manager report))
-    (if (manager-message? (:error report))
-      (send-to-manager repo (:manager report) message)
-      (do))
+        manager (manager-session (:manager report)))
+    (send-to-manager repo (:manager report) message)
     (print-failure repo
                    (:remote settings)
                    manager
@@ -954,11 +996,6 @@
   (map-some (read-manager repo)
     (fn (session)
       (->manager-contact :session session :runner runner))))
-
-(defn messaged-manager (report)
-  (if (manager-message? (:error report))
-    (manager-session (:manager report))
-    none))
 
 (defn manager-session (manager)
   (map-some (clone manager)

@@ -10,6 +10,7 @@
 (use controller/log log-status)
 (use controller/log-report print-session read-log-item)
 (use controller/merge-commands log-command)
+(use controller/signal stop-pending?)
 
 (use controller/process command command-detail execute
                         successful?)
@@ -166,6 +167,27 @@
     watched-session))
 
 (defn take-step (route step)
+  (if (stop-pending?)
+    (untouched-session step)
+    (take-planned-step route step)))
+
+(type untouched-session
+  (fn ((ref session-step)) watched-session))
+
+(defn untouched-session (step)
+  (match step
+    ((restart stuck) (clone (:record stuck)))
+    ((nudge stuck _) (clone (:record stuck)))
+    ((start missing) (clone (:record missing)))
+    ((give-up stuck _) (clone (:record stuck)))
+    ((give-up-start missing) (clone (:record missing)))
+    ((keep record) (clone record))))
+
+(type take-planned-step
+  (fn ((ref session-route) (ref session-step))
+    watched-session))
+
+(defn take-planned-step (route step)
   (match step
     ((restart stuck) (restart-session route stuck))
     ((nudge stuck idle) (nudge-session route stuck idle))
@@ -251,7 +273,19 @@
                    (str "started " (:session turn) " · was missing"))
        unsent))
     ((err failure)
-     (report-failed-start route turn failure unsent))))
+     (report-start-fault route turn failure unsent))))
+
+(type report-start-fault
+  (fn ((ref session-route)
+       (ref session-turn)
+       controller-error
+       (vec string))
+    (vec string)))
+
+(defn report-start-fault (route turn failure unsent)
+  (if (stop-pending?)
+    unsent
+    (report-failed-start route turn failure unsent)))
 
 (type report-failed-start
   (fn ((ref session-route)
@@ -342,6 +376,17 @@
     notice-delivery))
 
 (defn retried-delivery (route turn message)
+  (if (stop-pending?)
+    notice-delivery/unsent
+    (sent-retry route turn message)))
+
+(type sent-retry
+  (fn ((ref session-route)
+       (ref session-turn)
+       (ref string))
+    notice-delivery))
+
+(defn sent-retry (route turn message)
   (let (delivery (tell-manager route message))
     (print-retried route turn delivery)
     delivery))
@@ -449,10 +494,21 @@
                    (success-status success)
                    (success-text stuck success))
        unsent))
-    ((err fault)
-     (report-failure route stuck
-                     (fault->failure stuck fault)
-                     unsent))))
+    ((err fault) (report-fault route stuck fault unsent))))
+
+(type report-fault
+  (fn ((ref session-route)
+       (ref stuck-turn)
+       session-fault
+       (vec string))
+    (vec string)))
+
+(defn report-fault (route stuck fault unsent)
+  (if (stop-pending?)
+    unsent
+    (report-failure route stuck
+                    (fault->failure stuck fault)
+                    unsent)))
 
 (defn success-status (success)
   (match success
