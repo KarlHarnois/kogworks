@@ -52,6 +52,15 @@ rmap item verify {{item}} <position> --failed --head {{head}} --reviewer {{sessi
 
 **Anything that makes the code or the brief under review not work as intended is blocking.** A blocking finding stands even when no acceptance criterion names it. NEVER notice a defect and approve anyway.
 
+**Keep reviewing after the first blocking finding.** Record every blocking finding you can find on the head before you record the review verdict.
+
+**Check each of these places before you stop reviewing:**
+
+- each acceptance criterion
+- each state or branch the change adds
+- each error path and each stop path
+- each input format the change reads
+
 **Record in rmap every finding that forces the verdict `changes`, before you record the review verdict.** The manager reads these findings only from rmap.
 
 - If the finding makes an acceptance criterion fail, record that criterion as `--failed`. State the finding in the `--note` of that criterion.
