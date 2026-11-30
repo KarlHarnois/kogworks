@@ -37,11 +37,11 @@
                              merge-command-failure
                              merge-event merge-item-status
                              merge-outcome merge-settings
-                             merge-target read-merge-target
-                             read-merging-items
-                             read-skip-items
-                             read-watched-items
-                             report-event)
+                             merge-target merging-ids
+                             read-item-list
+                             read-merge-target report-event
+                             skip-ids watched-ids
+                             watched-status?)
 
 (use controller/merge-time merge-timed-out?)
 
@@ -69,12 +69,8 @@
   rearm)
 
 (defstruct merge-pass
-  :ids (vec string)
   :skip-ids (vec string)
-  :checked int
-  :merged int
-  :acted bool
-  :failure (option controller-error))
+  :merged int)
 
 (defn start-merge (repo config settings item)
   (match (read-merge-target repo item)
@@ -83,23 +79,16 @@
      (guard-merge-target repo config settings item target))))
 
 (defn check-merges (repo config settings roadmap)
-  (match (read-watched-items repo roadmap)
+  (match (read-item-list repo roadmap)
     ((err failure)
      (fail-watched-list repo settings roadmap failure))
-    ((ok ids)
-     (let (merging (pass-skip-ids repo roadmap ids))
-       (check-item-ids repo config settings ids
-                       (->merge-pass :ids (clone ids)
-                                     :skip-ids merging
-                                     :checked 0
-                                     :merged 0
-                                     :acted false
-                                     :failure none))))))
+    ((ok items) (check-listed-items repo config settings items))))
 
 (defn stop-merges (repo roadmap signal)
-  (match (read-merging-items repo roadmap)
+  (match (read-item-list repo roadmap)
     ((err failure) (err failure))
-    ((ok ids) (ok (disarm-reports repo ids signal)))))
+    ((ok items)
+     (ok (disarm-reports repo (merging-ids items) signal)))))
 
 (type stop-other-merges
   (fn ((ref str)
@@ -108,11 +97,11 @@
     (result (vec signal-stop-report) controller-error)))
 
 (defn stop-other-merges (repo roadmap stop)
-  (match (read-merging-items repo roadmap)
+  (match (read-item-list repo roadmap)
     ((err failure) (err failure))
-    ((ok ids)
+    ((ok items)
      (ok (disarm-reports-after repo
-                               (other-ids ids (:item stop))
+                               (other-ids (merging-ids items) (:item stop))
                                (:signal stop)
                                (vec (clone stop)))))))
 
@@ -121,79 +110,42 @@
     ((err _) (do))
     ((ok ids) (disarm-discovered repo settings ids))))
 
-(defn pass-skip-ids (repo roadmap fallback)
-  (match (read-skip-items repo roadmap)
-    ((ok ids) ids)
-    ((err _) (clone fallback))))
+(defn check-listed-items (repo config settings items)
+  (match (check-watched-ids repo config settings (watched-ids items))
+    ((err failure) (err failure))
+    ((ok count)
+     (ok (->merge-pass :skip-ids (skip-ids items) :merged count)))))
 
-(defn check-item-ids (repo config settings ids summary)
-  (if (>= (:checked summary) (len ids))
-    (finish-check summary)
-    (check-next-id repo config settings ids summary)))
+(defn check-watched-ids (repo config settings ids)
+  (loop (index 0
+         merged 0
+         failure none)
+    (if (>= index (len ids))
+      (checked-count merged failure)
+      (let (outcome (check-merging-item repo config settings (at ids index)))
+        (recur (inc index)
+               (+ merged (merged-count outcome))
+               (first-failure failure outcome))))))
 
-(defn check-next-id (repo config settings ids summary)
-  (match (check-merging-item repo config settings
-                             (at ids (:checked summary)))
-    ((ok outcome)
-     (check-item-ids repo config settings ids
-                     (record-outcome summary outcome)))
-    ((err failure)
-     (check-item-ids repo config settings ids
-                     (record-failure summary failure)))))
+(defn checked-count (merged failure)
+  (match failure
+    ((some found) (err found))
+    (none (ok merged))))
 
-(defn finish-check (summary)
-  (let (ids (clone (:ids summary)))
-    (match (:failure summary)
-      ((some failure) (err (clone failure)))
-      (none (ok (->merge-pass :ids ids
-                              :skip-ids (clone (:skip-ids summary))
-                              :checked (:checked summary)
-                              :merged (:merged summary)
-                              :acted (:acted summary)
-                              :failure none))))))
-
-(defn record-outcome (summary outcome)
+(defn merged-count (outcome)
   (match outcome
-    (merge-outcome/merged (record-merged summary))
-    (merge-outcome/waiting (record-checked summary))
-    (_ (record-acted summary))))
+    ((ok merge-outcome/merged) 1)
+    (_ 0)))
 
-(defn record-checked (summary)
-  (->merge-pass :ids (clone (:ids summary))
-                :skip-ids (clone (:skip-ids summary))
-                :checked (inc (:checked summary))
-                :merged (:merged summary)
-                :acted (:acted summary)
-                :failure (clone (:failure summary))))
+(defn first-failure (failure outcome)
+  (match failure
+    ((some _) failure)
+    (none (outcome-failure outcome))))
 
-(defn record-merged (summary)
-  (->merge-pass :ids (clone (:ids summary))
-                :skip-ids (clone (:skip-ids summary))
-                :checked (inc (:checked summary))
-                :merged (inc (:merged summary))
-                :acted true
-                :failure (clone (:failure summary))))
-
-(defn record-acted (summary)
-  (->merge-pass :ids (clone (:ids summary))
-                :skip-ids (clone (:skip-ids summary))
-                :checked (inc (:checked summary))
-                :merged (:merged summary)
-                :acted true
-                :failure (clone (:failure summary))))
-
-(defn record-failure (summary failure)
-  (->merge-pass :ids (clone (:ids summary))
-                :skip-ids (clone (:skip-ids summary))
-                :checked (inc (:checked summary))
-                :merged (:merged summary)
-                :acted (:acted summary)
-                :failure (recorded-failure (:failure summary) failure)))
-
-(defn recorded-failure (recorded failure)
-  (match recorded
-    (none (some failure))
-    ((some _) (clone recorded))))
+(defn outcome-failure (outcome)
+  (match outcome
+    ((err found) (some found))
+    ((ok _) none)))
 
 (defn check-merging-item (repo config settings item)
   (match (read-merge-target repo item)
@@ -769,10 +721,3 @@
                               (disarm-once repo (:pull-request target))
                               (do)))
     (_ (do))))
-
-(defn watched-status? (status)
-  (match status
-    (fixing true)
-    (in-review true)
-    (merging true)
-    (_ false)))

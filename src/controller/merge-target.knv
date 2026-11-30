@@ -15,11 +15,11 @@
 
 (export ->merge-report ->merge-settings ->merge-target
         ignore-report invalid-item-output invalid-output
-        merge-approval merge-command-failure merge-event
-        merge-item-status merge-outcome merge-report
-        merge-settings merge-target read-item-status
-        read-merge-target read-merging-items read-skip-items
-        read-watched-items report-event)
+        listed-item merge-approval merge-command-failure
+        merge-event merge-item-status merge-outcome
+        merge-report merge-settings merge-target merging-ids
+        read-item-list read-item-status read-merge-target
+        report-event skip-ids watched-ids watched-status?)
 
 (defenum merge-event
   merging
@@ -56,6 +56,10 @@
   approved
   not-approved)
 
+(defstruct listed-item
+  :id string
+  :status merge-item-status)
+
 (defenum merge-item-status
   fixing
   in-review
@@ -67,19 +71,6 @@
 
 (defn read-item-status (repo item)
   (read-item-document repo item item-status-field))
-
-(defn read-merging-items (repo roadmap)
-  (read-item-ids repo roadmap (vec (str "merging"))))
-
-(defn read-watched-items (repo roadmap)
-  (read-item-ids repo roadmap
-                 (vec (str "merging")
-                      (str "fixing")
-                      (str "in_review"))))
-
-(defn read-skip-items (repo roadmap)
-  (read-item-ids repo roadmap
-                 (vec (str "merging") (str "fixing"))))
 
 (defn invalid-item-output (item command reason)
   (invalid-output item command
@@ -174,55 +165,74 @@
   (if approved
     merge-approval/approved merge-approval/not-approved))
 
-(defn read-item-ids (repo roadmap statuses)
-  (let (command (list-command roadmap))
-    (let (outcome (execute repo command))
-      (if (successful? outcome)
-        (map-err (item-ids (str (trim (:stdout outcome)))
-                           statuses)
-                 (fn (reason)
-                   (invalid-output (str "-")
-                                   command
-                                   (str "invalid item list JSON")
-                                   reason)))
-        (err (merge-command-failure (str "-") command outcome))))))
+(defn read-item-list (repo roadmap)
+  (let (command (list-command roadmap)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (map-err (listed-items (str (trim (:stdout outcome))))
+        (fn (reason)
+          (invalid-output (str "-")
+                          command
+                          (str "invalid item list JSON")
+                          reason)))
+      (err (merge-command-failure (str "-") command outcome)))))
 
-(defn item-ids (text statuses)
+(defn watched-ids (items) (ids-where items watched-status?))
+
+(defn skip-ids (items) (ids-where items skipped-status?))
+
+(defn merging-ids (items) (ids-where items merging-status?))
+
+(defn watched-status? (status)
+  (match status (other false) (_ true)))
+
+(defn ids-where (items wanted?)
+  (collect (map (filter (iter items)
+                  (fn (item) (wanted? (:status item))))
+                (fn (item) (clone (:id item))))))
+
+(defn skipped-status? (status)
+  (match status
+    (merge-item-status/merging true)
+    (fixing true)
+    (_ false)))
+
+(defn merging-status? (status)
+  (match status (merge-item-status/merging true) (_ false)))
+
+(defn listed-items (text)
   (match (parse-json (as-str text))
-    ((ok document) (document-item-ids document statuses))
+    ((ok document) (document-items document))
     ((err failure) (err (json-error->message failure)))))
 
-(defn document-item-ids (document statuses)
+(defn document-items (document)
   (match (json-field document "items")
     (none (err (str "`items` is missing")))
-    ((some value) (items-of value statuses))))
+    ((some value) (items-of value))))
 
-(defn items-of (value statuses)
+(defn items-of (value)
   (match (json-array value)
     (none (err (str "`items` is not an array")))
-    ((some items) (collect-item-ids items statuses))))
+    ((some items) (parse-listed-items items 0 (vec)))))
 
-(defn collect-item-ids (items statuses)
-  (loop (index 0
-         ids (vec))
-    (if (>= index (len items))
-      (ok ids)
-      (match (item-id (at items index) statuses)
-        ((ok none) (recur (inc index) ids))
-        ((ok (some id)) (recur (inc index) (push-id! ids id)))
-        ((err reason) (err reason))))))
+(defn parse-listed-items (items index parsed)
+  (if (>= index (len items))
+    (ok parsed)
+    (parse-next-item items index parsed)))
 
-(defn push-id! (ids id)
-  (do (push! ids id) ids))
+(defn parse-next-item (items index parsed)
+  (let-try (item (listed-item-of (at items index)))
+    (parse-listed-items items
+                        (inc index)
+                        (push-item! parsed item))))
 
-(defn item-id (item statuses)
-  (map-err (item-id-fields item statuses)
-           field-error->message))
+(defn push-item! (items item)
+  (do (push! items item) items))
 
-(defn item-id-fields (item statuses)
+(defn listed-item-of (item)
+  (map-err (listed-item-fields item) field-error->message))
+
+(defn listed-item-fields (item)
   (let-try (id (required-text item "id" "items[].id")
             status (required-text item "status" "items[].status"))
-    (ok (watched-option id status statuses))))
-
-(defn watched-option (id status statuses)
-  (if (contains? statuses status) (some id) none))
+    (ok (->listed-item :id id :status (text->item-status status)))))
