@@ -151,7 +151,7 @@ The status is at most 11 characters, except `approval carried`. It carries no SH
 | `abandoned` | build | a review session ends with no verdict | yellow |
 | `waiting` | build | the build reaches the design-review limit and the controller raises a decision for the owner | yellow |
 | `waiting` | any | the controller starts a worker or reviewer session that ringleader does not list | yellow |
-| `waiting` | any | an action of the item first waits on the manager or the user | yellow |
+| `waiting` | any | an action of the item first waits on the manager or the user, or still waits when the stall time passes | yellow |
 | `merging` | build | the item moves to `merging` | gray |
 | `merged #n` | build | the item closes as `merged`; `#n` is the pull request | `merged` green |
 | `reported` | research, design | the item moves to `reported` | gray |
@@ -253,19 +253,55 @@ Under `waiting` for an item or a decision whose action waits on the manager or t
 | `manager` | the action in words, `raise` for a decision, then `· message sent to <manager session>` when the send succeeded, or `· message to <manager session> failed: <reason>` when it failed |
 | `user` | `rmap item show <id>` for an item, or `rmap decision show <id>` for a decision, the command the person runs next |
 
+When the send to the manager did not succeed, a `user` sub-line is followed by a second sub-line `manager` that reads `message not delivered to <manager session>`.
+
 ```
 04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
           ╰─ manager      send fixes · message sent to kw-manager
 ```
 
-The controller sends the notice to the manager first, then prints this `waiting` line once with the result of the send, and prints no other text for that notice. `<reason>` is the last line of the error from the runner's send command, or `exit code <n>` when the command failed without printing anything. When an earlier send in the same pass failed, the controller does not try this one, and `<reason>` reads `an earlier message in this pass failed, so this one was not sent`.
+The controller sends the notice to the manager first, then prints this `waiting` line with the result of the send, and prints no other text for that notice. `<reason>` is the last line of the error from the runner's send command, or `exit code <n>` when the command failed without printing anything. When an earlier send in the same pass failed, the controller does not try this one, and `<reason>` reads `an earlier message in this pass failed, so this one was not sent`.
 
 ```
 04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
           ╰─ manager      send fixes · message to kw-manager failed: the manager is not at its prompt
 ```
 
-The `user` sub-line does not say whether the send succeeded. The text sent to the manager is unchanged. The line prints even when a `changes` line for the same item printed just before. A stall repeat and an undelivered message still print the bare notice text.
+The line prints even when a `changes` line for the same item printed just before.
+
+When the stall time passes and the action still waits, the controller sends the notice again and prints the same line again with the wait in the sub-line. `<n>` is the whole minutes since the controller first saw the action.
+
+| Label | Value on a repeat |
+|---|---|
+| `manager` | the action in words, then `· waiting <n>m`, then `· message sent again to <manager session>` when the send succeeded, or `· message not delivered to <manager session>` when it did not |
+| `user` | the command, then `· waiting <n>m` |
+
+```
+04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
+          ╰─ manager      send fixes · message sent to kw-manager
+04:27:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
+          ╰─ manager      send fixes · waiting 15m · message sent again to kw-manager
+```
+
+A repeat that the manager did not get:
+
+```
+04:27:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
+          ╰─ manager      send fixes · waiting 15m · message not delivered to kw-manager
+```
+
+A notice for the user that the manager did not get, first and on a repeat:
+
+```
+05:40:12  rm-4ea7  raise ✓ decide ▸          waiting      Nitpicks never block a review, and the manager triages each
+          ├─ user         rmap decision show rm-4ea7
+          ╰─ manager      message not delivered to kw-manager
+05:55:12  rm-4ea7  raise ✓ decide ▸          waiting      Nitpicks never block a review, and the manager triages each
+          ├─ user         rmap decision show rm-4ea7 · waiting 15m
+          ╰─ manager      message not delivered to kw-manager
+```
+
+A send that is not delivered is tried again on the next pass. That retry prints nothing unless it is also a stall repeat. The text sent to the manager does not change.
 
 For a decision, the ID column holds the decision's ID and the title is the decision's title. The track shows `raise ▸ decide ○` while the manager must put the decision to the owner, and `raise ✓ decide ▸` while the owner must settle it:
 

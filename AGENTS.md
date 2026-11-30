@@ -27,6 +27,10 @@ knave test
 
 **After `knave build`, `knave task sync-readme-help` rewrites the Usage section of `README.md` from `kogworks --help`.** If the task changes `README.md`, commit `README.md` with your change. NEVER edit the Usage section by hand: the `Kogworks` workflow fails when the section differs from the help output.
 
+## Controller actions
+
+**When you add a controller action, add one entry for the action to the `actions` table in `tests/controller-convergence-test.knv`.** The test stops the controller after each command of the action. It then checks that the next start converges.
+
 ## State
 
 **rmap is the single source of truth for roadmap state.** Roadmap state is every record in this list:
