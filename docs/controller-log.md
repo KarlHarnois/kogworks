@@ -126,6 +126,9 @@ The status is at most 11 characters. It carries no SHA and no duration.
 | `head moved` | build | merge failure: the head is not the approved head | bold red |
 | `timed out` | build | merge failure: the pull request did not merge in time | bold red |
 | `refused` | build | merge failure: a repository setting blocks the merge | bold red |
+| `restarted` | any | the controller restarted a worker or reviewer session that exited or stopped on its turn | yellow |
+| `waiting` | any | the controller nudged a worker or reviewer session that waited at its prompt on its turn, or gave up on it | yellow |
+| `stuck` | any | the controller gave up on a session that exited or stopped, or could not restart it | bold red |
 | `failed` | any | a command failed; the `✗` on the track shows the stage | bold red |
 
 Red statuses stop the controller. Yellow statuses do not.
