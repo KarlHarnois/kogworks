@@ -22,10 +22,10 @@
 
 (use controller/process command-detail execute successful?)
 
-(export auto-merge-state close-item disarm disarm-and-stop
-        disarm-once head-change-error item-fixing-error
-        merge-state not-approved-error pr-state
-        read-resume-state timed-out-error)
+(export auto-merge-state close-item closed-error disarm
+        disarm-and-stop disarm-once head-change-error
+        item-fixing-error merge-state not-approved-error
+        pr-state read-resume-state timed-out-error)
 
 (def already-disarmed-message
   (str "Pull request is not in auto merge state"))
@@ -56,6 +56,11 @@
   (let (pull-request (clone (:pull-request target)))
     (controller-error/merge-failed (merge-error/item-fixing (clone item)
                                                             pull-request))))
+
+(defn closed-error (item target)
+  (controller-error/merge-failed (merge-error/pr-closed (clone item)
+                                                        (clone (:pull-request
+                                                                 target)))))
 
 (defn head-change-error (item target state)
   (controller-error/merge-failed (merge-error/head-changed
@@ -111,19 +116,26 @@
   (match (parse-json (as-str text))
     ((ok document)
      (map-err (poll-state-fields document)
-       (fn (failure)
-         (invalid-poll-output item command
-                              (field-error->message failure)))))
+       (fn (reason) (invalid-poll-output item command reason))))
     ((err failure)
      (err (invalid-poll-output item command
                                (json-error->message failure))))))
 
 (defn poll-state-fields (document)
-  (let-try (state (required-text document "state" "state")
-            head (required-text document "headRefOid" "headRefOid"))
-    (ok (->merge-state :state (text->pr-state (as-str state))
+  (let-try (state (poll-text document "state")
+            head (poll-text document "headRefOid")
+            pr-state (pr-state-of state))
+    (ok (->merge-state :state pr-state
                        :head head
                        :auto-merge (auto-merge-field document)))))
+
+(defn poll-text (document key)
+  (map-err (required-text document key key)
+           field-error->message))
+
+(defn pr-state-of (text)
+  (ok-or (text->pr-state (as-str text))
+         (str "unknown pull request state `" text "`")))
 
 (defn auto-merge-field (document)
   (match (json-field document "autoMergeRequest")
@@ -154,6 +166,7 @@
 
 (defn text->pr-state (text)
   (cond
-    ((= text "MERGED") pr-state/merged)
-    ((= text "CLOSED") pr-state/closed)
-    (else pr-state/open)))
+    ((= text "OPEN") (some pr-state/open))
+    ((= text "MERGED") (some pr-state/merged))
+    ((= text "CLOSED") (some pr-state/closed))
+    (else none)))
