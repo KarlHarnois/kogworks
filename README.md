@@ -46,6 +46,14 @@ The brief keeps the lines between `<!-- first-review -->` and `<!-- /first-revie
 
 A repeat design reviewer checks that the head fixed each earlier finding or that a ruling dismissed it. A correctness bug blocks wherever the reviewer finds it. A lesser new finding on code an earlier round already saw goes to the manager as a follow-up suggestion. A repeat design reviewer does not reopen an owner decision or a ruling.
 
+## Merges
+
+The controller merges each approved pull request itself. It never arms GitHub auto-merge, so no pull request merges while the controller is stopped.
+
+On each pass, the controller reads every build in `merging` once. When GitHub reports a pull request ready, the controller runs `gh pr merge <n> --merge --match-head-commit <approved head>`. The controller merges at most one pull request in a pass. A pull request that is not ready waits for the next pass, up to `--merge-timeout`.
+
+[`docs/controller-log.md`](docs/controller-log.md) lists what the log prints for each merge state.
+
 ## Session cleanup
 
 When the controller starts, it deletes the runner sessions of each `merged`, `accepted` or `dropped` item of its roadmap. It reads the sessions from `rmap export`. It waits `--keep-sessions` seconds after the close time rmap recorded, 600 by default. A person can attach to a session during that wait. The controller deletes only a session that the runner still lists. It passes `--force` for a review session and never for a worker session.

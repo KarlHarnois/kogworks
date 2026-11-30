@@ -1,279 +1,176 @@
 (module
-  "Checks every watched build once per pass and acts on what its pull request shows.")
+  "Checks every merging build once per pass, merges at most one ready pull request and closes each merged item.")
 
 (use controller/factory factory-config)
 (use controller/failure controller-error)
 
-(use controller/fields field-error->message required-number
-                       required-object)
+(use controller/item-list merging-ids read-item-list
+                          skip-ids)
 
-(use controller/item-list item-status read-item-list
-                          skip-ids watched-ids)
+(use controller/merge-run merge-run run-merge)
 
-(use controller/json json-error->message parse-json)
-(use controller/merge enable-auto-merge)
-(use controller/merge-commands pr-show-command)
-
-(use controller/merge-state auto-merge-state close-item
-                            closed-error disarm
-                            disarm-and-stop
-                            head-change-error
-                            item-fixing-error merge-state
-                            not-approved-error pr-state
-                            read-merge-state
+(use controller/merge-state check-merge-target close-item
+                            closed-error head-change-error
+                            merge-readiness merge-state
+                            pr-state read-merge-state
                             timed-out-error)
 
-(use controller/merge-retry execute-github)
-(use controller/merge-stop sweep-merges)
-
-(use controller/merge-target invalid-item-output
-                             merge-approval
-                             merge-command-failure
-                             merge-outcome merge-settings
-                             merge-target
-
+(use controller/merge-target merge-settings merge-target
                              read-merge-target)
 
 (use controller/merge-time merge-start-seconds
                            merge-timed-out? read-clock)
 
-(use controller/process successful?)
-
 (export check-merges merge-pass)
-
-(defenum state-check
-  fixing
-  in-review
-  verdict)
-
-(defenum state-verdict
-  merged
-  closed
-  moved
-  (open open-verdict))
-
-(defenum open-verdict
-  waiting
-  rearm)
 
 (defstruct merge-pass
   :skip-ids (vec string)
   :merged int)
 
+(defstruct merge-tally
+  :merged int
+  :budget merge-budget
+  :failure (option controller-error))
+
+(defstruct item-check
+  :progress build-progress
+  :budget merge-budget)
+
+(defenum build-progress
+  merged
+  waiting)
+
+(defenum merge-budget
+  available
+  spent)
+
+(defenum state-verdict
+  merged
+  closed
+  moved
+  (open merge-readiness))
+
+(defstruct merge-turn
+  :now int
+  :budget merge-budget)
+
 (defn check-merges (repo config settings roadmap)
-  (match (read-clock)
-    ((err failure) (err failure))
-    ((ok now)
-     (check-merges-at repo config settings roadmap now))))
+  (let-try (now (read-clock)
+            items (read-merging-list repo roadmap)
+            merged (check-merging-ids repo config settings
+                                      (merging-ids items)
+                                      now))
+    (ok (->merge-pass :skip-ids (skip-ids items) :merged merged))))
 
-(defn check-merges-at (repo config settings roadmap now)
-  (match (read-item-list repo roadmap)
-    ((err failure)
-     (fail-watched-list repo settings roadmap failure))
-    ((ok items)
-     (check-listed-items repo config settings items now))))
+(defn read-merging-list (repo roadmap)
+  (map-err (read-item-list repo roadmap)
+    (fn (failure) (controller-error/item-list-failed failure))))
 
-(defn check-listed-items (repo config settings items now)
-  (match (check-watched-ids repo config settings
-                            (watched-ids items)
-                            now)
-    ((err failure) (err failure))
-    ((ok count)
-     (ok (->merge-pass :skip-ids (skip-ids items) :merged count)))))
-
-(defn check-watched-ids (repo config settings ids now)
+(defn check-merging-ids (repo config settings ids now)
   (loop (index 0
-         merged 0
-         failure none)
+         tally (->merge-tally :merged 0
+                              :budget merge-budget/available
+                              :failure none))
     (if (>= index (len ids))
-      (checked-count merged failure)
-      (let (outcome (check-merging-item repo config settings
-                                        (at ids index)
-                                        now))
-        (recur (inc index)
-               (+ merged (merged-count outcome))
-               (first-failure failure outcome))))))
+      (tally-result tally)
+      (recur (inc index)
+             (next-tally tally
+                         (check-merging-item
+                           repo config settings
+                           (at ids index)
+                           (->merge-turn :now now :budget (:budget tally))))))))
 
-(defn checked-count (merged failure)
-  (match failure
-    ((some found) (err found))
-    (none (ok merged))))
+(defn tally-result (tally)
+  (match (:failure tally)
+    ((some found) (err (clone found)))
+    (none (ok (:merged tally)))))
 
-(defn merged-count (outcome)
-  (match outcome
-    ((ok merge-outcome/merged) 1)
-    (_ 0)))
+(defn next-tally (tally checked)
+  (match checked
+    ((ok found) (tally-after-check tally found))
+    ((err found) (tally-after-failure tally found))))
 
-(defn first-failure (failure outcome)
-  (match failure
-    ((some _) failure)
-    (none (outcome-failure outcome))))
+(defn tally-after-check (tally found)
+  (->merge-tally :merged (+ (:merged tally)
+                            (progress-merged-count (:progress found)))
+                 :budget (:budget found)
+                 :failure (clone (:failure tally))))
 
-(defn outcome-failure (outcome)
-  (match outcome
-    ((err found) (some found))
-    ((ok _) none)))
+(defn tally-after-failure (tally found)
+  (->merge-tally :merged (:merged tally)
+                 :budget merge-budget/spent
+                 :failure (first-failure (:failure tally) found)))
 
-(defn check-merging-item (repo config settings item now)
-  (match (read-merge-target repo item)
-    ((err failure)
-     (disarm-unreadable-item repo settings item failure))
-    ((ok target)
-     (check-target-status repo config settings item target now))))
+(defn first-failure (earlier found)
+  (match earlier
+    ((some _) (clone earlier))
+    (none (some found))))
 
-(defn disarm-unreadable-item (repo settings item failure)
-  (match (read-item-pull-request repo settings item)
-    ((ok pull-request)
-     (disarm-and-stop repo settings item pull-request
-                      (clone failure)))
-    ((err _) (err (clone failure)))))
+(defn progress-merged-count (progress)
+  (match progress (merged 1) (waiting 0)))
 
-(defn read-item-pull-request (repo settings item)
-  (let (command (pr-show-command item))
-    (let (outcome (execute-github repo command
-                                  (:retry-delay-seconds settings)))
-      (if (successful? outcome)
-        (parse-pull-request-number item command (:stdout outcome))
-        (err (merge-command-failure item command outcome))))))
-
-(defn parse-pull-request-number (item command text)
-  (match (parse-json (as-str text))
-    ((ok document)
-     (map-err (required-pull-request-number document)
-       (fn (failure)
-         (invalid-item-output item command
-                              (field-error->message failure)))))
-    ((err failure)
-     (err (invalid-item-output item command
-                               (json-error->message failure))))))
-
-(defn required-pull-request-number (document)
-  (let-try (pull (required-object document "pull_request" "pull_request")
-            number (required-number pull "number" "pull_request.number"))
-    (ok number)))
-
-(defn check-target-status (repo config settings item target now)
-  (match (:item-status target)
-    (fixing (check-with-state repo config settings item
-                              target now
-                              state-check/fixing))
-    (in-review (check-with-state repo config settings item
-                                 target now
-                                 state-check/in-review))
-    (_ (check-target-approval repo config settings item target now))))
-
-(defn check-target-approval (repo config settings item target now)
-  (match (:approval target)
-    (not-approved (disarm-and-stop repo settings item
-                                   (:pull-request target)
-                                   (not-approved-error item target)))
-    (approved (check-with-state repo config settings item
-                                target now
-                                state-check/verdict))))
-
-(defn check-with-state (repo config settings item target now check)
-  (match (read-merge-state repo settings item target)
-    ((err failure)
-     (disarm-and-stop repo settings item
-                      (:pull-request target)
-                      failure))
-    ((ok state)
-     (check-state repo config settings item target state now
-                  check))))
-
-(defn check-state (repo config settings item target state now check)
-  (match check
-    (fixing (check-fixing-armed repo settings item target state))
-    (in-review (check-in-review-armed repo settings item target state))
-    (verdict (check-state-verdict repo config settings item
-                                  target state now))))
-
-(defn check-fixing-armed (repo settings item target state)
-  (match (:auto-merge state)
-    (auto-merge-state/armed (disarm-and-stop repo settings
-                                             item
-                                             (:pull-request target)
-                                             (item-fixing-error item target)))
-    (auto-merge-state/not-armed (ok merge-outcome/waiting))))
-
-(defn check-in-review-armed (repo settings item target state)
-  (match (:auto-merge state)
-    (auto-merge-state/armed
-      (check-in-review-approval repo settings item target state))
-    (auto-merge-state/not-armed (ok merge-outcome/waiting))))
-
-(defn check-in-review-approval (repo settings item target state)
-  (match (:approval target)
-    (not-approved (disarm-and-stop repo settings item
-                                   (:pull-request target)
-                                   (not-approved-error item target)))
-    (approved (check-in-review-head repo settings item target state))))
-
-(type check-in-review-head
-  (fn ((ref str)
-       (ref merge-settings)
-       (ref string)
-       (ref merge-target)
-       (ref merge-state))
-    (result merge-outcome controller-error)))
-
-(defn check-in-review-head (repo settings item target state)
-  (if (= (:head state) (:head target))
-    (disarm-and-wait repo settings item (:pull-request target))
-    (disarm-and-stop repo settings item
-                     (:pull-request target)
-                     (head-change-error item target state))))
-
-(defn disarm-and-wait (repo settings item pull-request)
-  (match (disarm repo settings item pull-request)
-    ((err failure) (err failure))
-    ((ok _) (ok merge-outcome/waiting))))
-
-(defn check-state-verdict (repo config settings item target state now)
-  (match (state-verdict-of target state)
-    (merged (close-item repo settings item target))
-    (closed (disarm-and-stop repo settings item
-                             (:pull-request target)
-                             (closed-error item target)))
-    (moved (disarm-and-stop repo settings item
-                            (:pull-request target)
-                            (head-change-error item target state)))
-    ((open verdict)
-     (check-state-timeout repo config settings item target
-                          verdict now))))
-
-(defn check-state-timeout (repo config settings item target verdict now)
-  (match (merge-start-seconds repo item target)
-    ((err failure)
-     (disarm-and-stop repo settings item
-                      (:pull-request target)
-                      failure))
-    ((ok start)
-     (timeout-or-verdict repo config settings item target
-                         verdict start now))))
-
-(type timeout-or-verdict
+(type check-merging-item
   (fn ((ref str)
        (ref factory-config)
        (ref merge-settings)
        (ref string)
-       (ref merge-target)
-       (ref open-verdict)
-       int int)
-    (result merge-outcome controller-error)))
+       merge-turn)
+    (result item-check controller-error)))
 
-(defn timeout-or-verdict (repo config settings item target verdict start now)
-  (if (merge-timed-out? start now (:timeout-seconds settings))
-    (disarm-and-stop repo settings item
-                     (:pull-request target)
-                     (timed-out-error item target settings))
-    (apply-state-verdict repo config settings item target
-                         verdict)))
+(defn check-merging-item (repo config settings item turn)
+  (let-try (target (read-merge-target repo item)
+            _ (check-merge-target item target)
+            state (read-merge-state repo settings item target))
+    (check-state-verdict repo config settings item target
+                         state turn)))
 
-(defn apply-state-verdict (repo config settings item target verdict)
-  (match verdict
-    (waiting (ok merge-outcome/waiting))
-    (rearm (enable-auto-merge repo config settings item target))))
+(defn check-state-verdict (repo config settings item target state turn)
+  (match (state-verdict-of target state)
+    (merged (close-merged repo settings item target (:budget turn)))
+    (closed (err (closed-error item target)))
+    (moved (err (head-change-error item target state)))
+    ((open readiness)
+     (merge-unless-timed-out repo config settings item
+                             target readiness turn))))
+
+(defn close-merged (repo settings item target budget)
+  (map-ok (close-item repo settings item target)
+    (fn (_)
+      (->item-check :progress build-progress/merged
+                    :budget budget))))
+
+(defn merge-unless-timed-out (repo config settings item target readiness turn)
+  (let-try (start (merge-start-seconds repo item target))
+    (if (merge-timed-out? start
+                          (:now turn)
+                          (:timeout-seconds settings))
+      (err (timed-out-error item target settings))
+      (merge-if-ready repo config settings item target
+                      readiness
+                      (:budget turn)))))
+
+(defn merge-if-ready (repo config settings item target readiness budget)
+  (match readiness
+    (ready (merge-within-budget repo config settings item
+                                target budget))
+    (not-ready (ok (waiting-check budget)))))
+
+(defn merge-within-budget (repo config settings item target budget)
+  (match budget
+    (available (map-ok (run-merge repo config settings item target)
+                       merge-run->item-check))
+    (spent (ok (waiting-check budget)))))
+
+(defn merge-run->item-check (run)
+  (match run
+    (merged (->item-check :progress build-progress/merged
+                          :budget merge-budget/spent))
+    (requested (waiting-check merge-budget/spent))
+    (refused (waiting-check merge-budget/available))))
+
+(defn waiting-check (budget)
+  (->item-check :progress build-progress/waiting
+                :budget budget))
 
 (type state-verdict-of
   (fn ((ref merge-target) (ref merge-state))
@@ -281,21 +178,12 @@
 
 (defn state-verdict-of (target state)
   (if (= (:head state) (:head target))
-    (state-of-merge (:state state) (:auto-merge state))
+    (pr-state-verdict (:state state))
     state-verdict/moved))
 
-(defn state-of-merge (state auto-merge)
+(defn pr-state-verdict (state)
   (match state
     (pr-state/merged state-verdict/merged)
-    (pr-state/open (auto-merge-verdict auto-merge))
+    ((pr-state/open readiness)
+     (state-verdict/open (clone readiness)))
     (pr-state/closed state-verdict/closed)))
-
-(defn auto-merge-verdict (auto-merge)
-  (match auto-merge
-    (armed (state-verdict/open open-verdict/waiting))
-    (not-armed (state-verdict/open open-verdict/rearm))))
-
-(defn fail-watched-list (repo settings roadmap failure)
-  (err (controller-error/item-list-failed
-         (clone failure)
-         (sweep-merges repo settings roadmap (vec)))))

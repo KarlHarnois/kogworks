@@ -41,7 +41,6 @@ At 118 columns:
 14:23:02  rm-35cb  build ✓ review ✓ merge ✗  head moved   Add kogworks check and remove the module and format commands
           ├─ error        PR 34 head is 4f5a6b7, not the approved 9f1c2ab
           ├─ pr           #34  build-rm-35cb
-          ├─ disarmed     gh pr merge 34 --disable-auto
           ├─ manager      message sent to kw-manager
           ╰─ next         rerun, the new head needs a review
 14:23:02  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2 running
@@ -132,6 +131,17 @@ The status is at most 11 characters. It carries no SHA and no duration.
 
 Red statuses stop the controller. Yellow statuses do not.
 
+### Merge
+
+The controller merges a pull request itself and never arms GitHub auto-merge. The controller prints `merging` once, when the item moves to `merging`. On each pass, the controller reads the pull request of each build in `merging` once:
+
+- An already merged pull request: the controller closes the item and prints `merged #n`.
+- The merge state `CLEAN`, `HAS_HOOKS` or `UNSTABLE`: the controller runs `gh pr merge <n> --merge --match-head-commit <approved head>`. In the same pass or the next, the controller closes the item and prints `merged #n` once the pull request reports merged.
+- Any other merge state: the controller prints nothing and reads the pull request again on the next pass. A running check, an unknown state and a conflict each wait this way.
+- A merge that GitHub refuses as not mergeable yet waits for the next pass too.
+
+The controller merges at most one pull request in a pass, because each merge moves the base branch. A build in `merging` for longer than `--merge-timeout` fails as `timed out`.
+
 ### Title
 
 The title is last on the line. It uses the default text color. It is cut with `…` to fit the terminal width, and never for any other reason.
@@ -149,7 +159,6 @@ Under a failure, in this order:
 | `error` | the error message, in red | always |
 | `exit <code>` | the command that failed | a command failed |
 | `pr` | `#n`, the branch, and the head when known | the item has a pull request |
-| `disarmed` | the command that turned auto-merge off | auto-merge was turned off |
 | `cleanup` | the command that ended the session | a session failed to start |
 | `manager` | `message sent to <session>` | a manager is configured |
 | `next` | what the person does next | always, and last |
@@ -215,7 +224,6 @@ Failures:
 14:52:57  rm-9a01  build ✓ review ✓ merge ✗  timed out    Show a heartbeat line while the controller waits on long bu…
           ├─ error        PR 35 did not merge within 3600 seconds
           ├─ pr           #35  build-rm-9a01 @ 4be21c0
-          ├─ disarmed     gh pr merge 35 --disable-auto
           ├─ manager      message sent to kw-manager
           ╰─ next         find what holds #35 open, then rerun
 
@@ -319,7 +327,6 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 ```
 14:02:11  ● controller started  factory-mvp · manager kw-manager · 3 running
           rm-35cb  ├─ pr           #34  build-rm-35cb
-          rm-35cb  ├─ disarmed     gh pr merge 34 --disable-auto
           rm-35cb  ├─ manager      message sent to kw-manager
           rm-35cb  ╰─ next         rerun, the new head needs a review
 14:23:02  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2 running
