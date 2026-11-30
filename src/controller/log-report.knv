@@ -1,53 +1,64 @@
 (module
   "Prints the controller log lines to standard error.")
 
-(use controller/json json json-field json-text parse-json)
+(use controller/events event-entry event-error
+                       event-error->message event-log
+                       fixing-baselines latest-id
+                       parse-event-log roadmap-id-of)
+
+(use controller/failure ->action-failure command-effect
+                        controller-error)
+
+(use controller/json json json-error->message json-field
+                     json-text parse-json)
+
+(use controller/lifecycle ->item-event event-item-id
+                          item-event log-progress
+                          report-events review-baselines
+                          starting-progress)
 
 (use controller/log ->log-settings ->pr-summary
                     output-target render-controller-failure
                     render-item render-start render-stop)
 
 (use controller/log-lines ->log-item ->stop-waiting
-                          action-line controller-failure-of
+                          controller-failure-of
                           failure-item-id failure-line
-                          main-failure merge-event-action
-                          session-line short-head start-of
-                          stop-of waiting-line)
+                          log-item main-failure session-line
+                          short-head start-of stop-of
+                          waiting-line)
 
-(use controller/log-lines log-item)
+(use controller/merge-target merge-approval merge-target)
 
-(use controller/merge-target merge-event merge-report
-                             merge-target)
+(use controller/process ->command command command-detail
+                        execute successful?)
 
-(use controller/process ->command execute successful?)
-(use controller/review raised-stop)
+(use controller/review raised-stop review-approval
+                       review-mode)
+
 (use controller/rules item-kind item-kind-of)
 
 (use controller/surroundings local-time local-time->text
                              read-color-mode
                              stderr-terminal? stderr-width)
 
-(export print-action print-failure print-merge-line
+(export merge-log-item print-events print-failure
         print-session print-start print-stop
-        print-stop-raised read-log-item review-log-item)
+        print-stop-raised read-log-item readable-log-items
+        review-log-item start-progress)
+
+(defenum log-read-error
+  (malformed event-error)
+  (missing-roadmap string))
+
+(defenum item-read-error
+  (show-failed string int string)
+  (invalid-item string string))
 
 (defn print-start (remote roadmap manager load)
   (let (settings (settings-for remote)
         line (start-of (time-text) roadmap manager load))
     (print-lines (render-start settings line))))
-
-(type print-merge-line
-  (fn (merge-event (ref merge-target) (ref merge-report))
-    unit))
-
-(defn print-merge-line (event target data)
-  (let (log (merge-log-item (clone (:item data)) target))
-    (print-action (:remote data) log (merge-event-action event))))
-
-(defn print-action (remote log-item action)
-  (let (settings (settings-for remote)
-        line (action-line (time-text) log-item action))
-    (print-lines (render-item settings line))))
 
 (type print-stop-raised
   (fn ((ref (option string))
@@ -67,18 +78,59 @@
   (print-failure-line repo remote manager
                       (main-failure failure)))
 
-(defn print-stop (remote merged failed rerun max-active)
-  (let (line (stop-of (time-text) merged failed rerun max-active))
+(defn print-stop (remote progress failed rerun max-active)
+  (let (line (stop-of (time-text)
+                      (:merged progress)
+                      (:accepted progress)
+                      failed
+                      (:running progress)
+                      rerun max-active))
     (print-lines (render-stop (settings-for remote) line))))
 
-(defn review-log-item (id title kind branch pull-request head)
+(defn start-progress (repo roadmap)
+  (let (command (log-command none))
+    (let (outcome (execute repo command))
+      (if (successful? outcome)
+        (start-progress-from roadmap (:stdout outcome) command)
+        (err (log-failure command outcome))))))
+
+(type print-events
+  (fn ((ref str)
+       (option string)
+       log-progress
+       (ref (vec log-item)))
+    (result log-progress controller-error)))
+
+(defn print-events (repo remote progress items)
+  (let (command (log-command (some (:event-id progress))))
+    (let (outcome (execute repo command))
+      (if (successful? outcome)
+        (print-log-text repo
+                        (clone remote)
+                        (clone progress)
+                        items
+                        (clone (:stdout outcome))
+                        (clone command))
+        (err (log-failure command outcome))))))
+
+(defn review-log-item (id title kind branch pull-request head approval)
   (->log-item :id (str id)
               :kind (item-kind-of kind)
               :title (str title)
               :branch (some (str branch))
+              :approval approval
               :pull-request (review-pr (str pull-request)
                                        (str branch)
                                        (str head))))
+
+(type readable-log-items
+  (fn ((ref str) (ref string))
+    (vec log-item)))
+
+(defn readable-log-items (repo item)
+  (match (show-log-item repo item)
+    ((ok log-item) (vec log-item))
+    ((err _) (vec))))
 
 (type read-log-item
   (fn ((ref str) (ref string)) log-item))
@@ -87,6 +139,17 @@
   (match (show-log-item repo item)
     ((ok log-item) log-item)
     ((err _) (fallback-log-item (str item)))))
+
+(type merge-log-item
+  (fn (string (ref merge-target)) log-item))
+
+(defn merge-log-item (item target)
+  (->log-item :id (str item)
+              :kind (item-kind-of (clone (:kind target)))
+              :title (str (:title target))
+              :branch (clone (:branch target))
+              :approval (clone (:approval target))
+              :pull-request (target-pr target)))
 
 (type detail-log-item
   (fn ((ref raised-stop)) log-item))
@@ -98,7 +161,8 @@
                      (clone (:kind detail))
                      (clone (:branch detail))
                      (clone (:pr detail))
-                     (clone (:head detail)))))
+                     (clone (:head detail))
+                     (review-approval review-mode/design))))
 
 (defn stop-waiting-of (raised)
   (let (stop (:stop raised)
@@ -112,22 +176,180 @@
 (defn print-failure-line (repo remote manager failure)
   (match (failure-item-id failure)
     ((some item)
-     (let (log (read-log-item repo item)
-           line (failure-line (time-text) log manager failure))
-       (print-lines (render-item (settings-for remote) line))))
+     (print-lines (render-item (settings-for remote)
+                               (item-failure-line repo item manager failure))))
     (none (let (line (controller-failure-of (time-text) manager failure))
             (print-lines (render-controller-failure (settings-for remote)
                                                     line))))))
 
-(type merge-log-item
-  (fn (string (ref merge-target)) log-item))
+(defn item-failure-line (repo item manager failure)
+  (match (show-log-item repo item)
+    ((ok log)
+     (failure-line (time-text) log manager failure none))
+    ((err cause)
+     (failure-line (time-text)
+                   (fallback-log-item (str item))
+                   manager failure
+                   (some (item-read-error->message cause))))))
 
-(defn merge-log-item (item target)
-  (->log-item :id (str item)
-              :kind (item-kind-of (clone (:kind target)))
-              :title (str (:title target))
-              :branch (clone (:branch target))
-              :pull-request (target-pr target)))
+(type log-command
+  (fn ((option int)) command))
+
+(defn log-command (since)
+  (match since
+    (none (log-command-with (vec (str "log") (str "--json"))))
+    ((some event-id)
+     (log-command-with (vec (str "log")
+                            (str "--since")
+                            (str event-id)
+                            (str "--json"))))))
+
+(defn log-command-with (arguments)
+  (->command :program (str "rmap")
+             :args (clone arguments)
+             :label (str "rmap "
+                         (join (collect (map arguments
+                                          (fn (argument) (str argument))))
+                               " "))))
+
+(defn start-progress-from (roadmap text command)
+  (match (parse-event-log text)
+    ((err failure)
+     (err (invalid-log command (log-read-error/malformed failure))))
+    ((ok log) (initial-progress log roadmap command))))
+
+(defn initial-progress (log roadmap command)
+  (match (roadmap-id-of log roadmap)
+    (none (err (invalid-log command
+                            (log-read-error/missing-roadmap (str roadmap)))))
+    ((some id)
+     (ok (starting-progress (latest-id log)
+                            (some id)
+                            (fixing-baselines log)
+                            (review-baselines (:entries log)))))))
+
+(type print-log-text
+  (fn ((ref str)
+       (option string)
+       log-progress
+       (ref (vec log-item))
+       string command)
+    (result log-progress controller-error)))
+
+(defn print-log-text (repo remote progress items text command)
+  (match (parse-event-log text)
+    ((err failure)
+     (err (invalid-log command (log-read-error/malformed failure))))
+    ((ok log)
+     (let (entries (wanted-entries progress log)
+           events (read-item-events repo items entries)
+           time (time-text)
+           report (report-events progress events (as-str time)))
+       (do
+         (print-item-lines remote (:lines report))
+         (ok (assoc (:progress report)
+                    :event-id (max (:event-id (:progress report))
+                                   (latest-id log)))))))))
+
+(type wanted-entries
+  (fn ((ref log-progress) (ref event-log))
+    (vec event-entry)))
+
+(defn wanted-entries (progress log)
+  (collect (map (filter (:entries log)
+                  (fn (entry) (entry-wanted? progress entry)))
+                (fn (entry) (clone entry)))))
+
+(defn entry-wanted? (progress entry)
+  (and (> (:id entry) (:event-id progress))
+       (= (some (clone (:roadmap-id entry)))
+          (:roadmap-id progress))))
+
+(type read-item-events
+  (fn ((ref str)
+       (ref (vec log-item))
+       (ref (vec event-entry)))
+    (vec item-event)))
+
+(defn read-item-events (repo items entries)
+  (collect (map entries
+             (fn (entry)
+               (item-event-for repo items (:change entry))))))
+
+(defn print-item-lines (remote lines)
+  (let (settings (settings-for remote))
+    (loop (index 0)
+      (if (>= index (len lines))
+        (do)
+        (do
+          (print-lines (render-item settings (clone (at lines index))))
+          (recur (inc index)))))))
+
+(defn item-event-for (repo items change)
+  (let (item (event-item-id change))
+    (match (find-item items item)
+      ((some found)
+       (->item-event :change (clone change)
+                     :item (clone found)
+                     :read-error none))
+      (none (shown-item-event repo item change)))))
+
+(defn shown-item-event (repo item change)
+  (match (show-log-item repo item)
+    ((ok log-item)
+     (->item-event :change (clone change)
+                   :item log-item
+                   :read-error none))
+    ((err failure)
+     (->item-event :change (clone change)
+                   :item (fallback-log-item (str item))
+                   :read-error (some (item-read-error->message failure))))))
+
+(defn item-read-error->message (failure)
+  (match failure
+    ((show-failed command code detail)
+     (str "`" command "` exited " code
+          (read-detail-suffix detail)))
+    ((invalid-item command reason)
+     (str "`" command "` printed invalid JSON: " reason))))
+
+(defn read-detail-suffix (detail)
+  (if (empty? detail)
+    (str)
+    (str ": " detail)))
+
+(type find-item
+  (fn ((ref (vec log-item)) (ref string))
+    (option (ref log-item))))
+
+(defn find-item (items item)
+  (find items
+    (fn (found)
+      (= (:id (clone found)) item))))
+
+(defn invalid-log (command failure)
+  (controller-error/command-failed
+    (->action-failure :effect command-effect/no-ledger-change
+                      :action (str "log")
+                      :item none
+                      :command (clone (:label command))
+                      :code 0
+                      :detail (log-read-error->message failure))))
+
+(defn log-read-error->message (failure)
+  (match failure
+    ((malformed cause) (event-error->message cause))
+    ((missing-roadmap name)
+     (str "roadmap \"" name "\" not found in the event log"))))
+
+(defn log-failure (command outcome)
+  (controller-error/command-failed (->action-failure
+                                     :effect command-effect/no-ledger-change
+                                     :action (str "log")
+                                     :item none
+                                     :command (clone (:label command))
+                                     :code (:code outcome)
+                                     :detail (command-detail outcome))))
 
 (defn target-pr (target)
   (match (parse-int-text (clone (:pull-request target)))
@@ -147,16 +369,21 @@
     ((err _) none)))
 
 (defn show-log-item (repo item)
-  (let (outcome (execute repo (show-command item)))
+  (let (command (show-command item)
+        outcome (execute repo command))
     (if (successful? outcome)
-      (parse-log-item item (:stdout outcome))
-      (err (str)))))
+      (parse-log-item item (:stdout outcome) command)
+      (err (item-read-error/show-failed (clone (:label command))
+                                        (:code outcome)
+                                        (command-detail outcome))))))
 
-(defn parse-log-item (item text)
+(defn parse-log-item (item text command)
   (match (parse-json (as-str text))
     ((ok document)
      (ok (log-item-of-document (str item) document)))
-    ((err _) (err (str)))))
+    ((err cause)
+     (err (item-read-error/invalid-item (clone (:label command))
+                                        (json-error->message cause))))))
 
 (defn log-item-of-document (item document)
   (match (json-field document "item")
@@ -168,14 +395,35 @@
               :kind (item-kind-of (optional-text record "kind" "build"))
               :title (optional-text record "title" item)
               :branch (session-branch record)
+              :approval (pull-approval document)
               :pull-request (pull-summary record document)))
 
 (defn fallback-log-item (item)
   (->log-item :id (str item)
-              :kind item-kind/build
+              :kind item-kind/unknown
               :title (str item)
               :branch none
+              :approval merge-approval/not-approved
               :pull-request none))
+
+(defn pull-approval (document)
+  (match (json-field document "pull_request")
+    (none merge-approval/not-approved)
+    ((some pull) (optional-approval pull))))
+
+(defn optional-approval (pull)
+  (match (json-field pull "approved")
+    (none merge-approval/not-approved)
+    ((some found) (approval-value found))))
+
+(defn approval-value (found)
+  (match found
+    ((boolean flag) (flag-approval flag))
+    (_ merge-approval/not-approved)))
+
+(defn flag-approval (flag)
+  (if flag
+    merge-approval/approved merge-approval/not-approved))
 
 (defn session-branch (item)
   (match (json-field item "session")

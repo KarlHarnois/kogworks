@@ -88,7 +88,7 @@ Until the owner accepts option 1 or 2, the controller holds the build and never 
 
 ## Stuck sessions
 
-The controller restarts a worker or reviewer session that stops on its turn. A worker session is on its turn when `rmap next` names it for a `work` or `fix` action. A reviewer session is on its turn when `rmap next` names it as the live session of a `review` action.
+The controller restarts a worker or reviewer session that stops on its turn, and nudges one that waits at its prompt on its turn. A worker session is on its turn when `rmap next` names it for a `work` or `fix` action. A reviewer session is on its turn when `rmap next` names it as the live session of a `review` action.
 
 The controller checks the sessions at start, then once every `--session-check` seconds. The default is 300 seconds, because one listing can take 10 seconds. A pass between two checks does not list the sessions. Each check runs these commands:
 
@@ -105,10 +105,14 @@ At each check, the controller acts on each session on its turn by the state that
 | State | Action |
 | --- | --- |
 | `working` | The controller leaves the session alone. |
-| `waiting` | The controller leaves the session alone. |
+| `waiting` | The controller sends the session one prompt that says it is its turn and must continue or record its report, once the session has waited `--stall` seconds. |
 | `exited` or `stopped` | The controller runs `ringleader restart <name>`, then sends the session one prompt to continue its item and record its report. |
 
 The controller restarts a session at most 2 times in one turn. The third time the controller finds the session stuck, the controller sends the manager a notice and leaves the session.
+
+The controller measures the wait from the first check that sees the session `waiting` on its turn. The default `--stall` is 900 seconds. A check that sees the session in another state ends the wait. A check that does not find the session in the runner's listing keeps the wait. The controller nudges a session at most 1 time in one turn. After the nudge, the wait starts again. If the session waits `--stall` seconds again, the controller sends the manager a notice and leaves the session.
+
+For each nudge and each give-up, the log prints one item line with the status `waiting` and one `worker` or `reviewer` sub-line: `nudged <session> · idle <n>m` or `<session> still stuck · message sent to <manager>`.
 
 A turn starts at one rmap event:
 
@@ -120,9 +124,9 @@ A turn starts at one rmap event:
 
 While `rmap next` names the same turn, the count holds, even when the session works between two checks. The count starts over at the next turn, such as a second fix round.
 
-If `ringleader restart` or `ringleader send` fails, the controller sends the manager a notice and keeps running. If a notice to the manager fails, the controller logs the failure. The controller sends the notice again at the next check. If one of the commands of a check fails, the controller stops. If no repo has the `--repo` path, the controller stops.
+If `ringleader restart` or `ringleader send` fails, the controller sends the manager a notice and keeps running. A failed nudge counts as the nudge. If a notice to the manager fails, the controller logs the failure. The controller sends the notice again at the next check. If one of the commands of a check fails, the controller stops. If no repo has the `--repo` path, the controller stops.
 
-The controller does not restart or prompt a session that is off its turn.
+The controller does not restart, nudge or prompt a session that is off its turn.
 
 ## Status
 
