@@ -1,10 +1,12 @@
 (module
-  "Disarms auto-merge on the builds left armed when the controller stops.")
+  "Disarms auto-merge on every build left armed when the controller stops, and reports each.")
 
-(use controller/failure ->signal-stop-report
-                        controller-error disarm-status)
+(use controller/failure ->disarm-report ->merge-sweep
+                        controller-error disarm-outcome
+                        disarm-report error->message
+                        merge-sweep)
 
-(use controller/item-list merging-ids read-item-list
+(use controller/item-list read-item-list watched-ids
                           watched-status?)
 
 (use controller/json json-error->message parse-json)
@@ -13,69 +15,54 @@
 (use controller/merge-poll auto-merge-state disarm-once
                            read-resume-state)
 
-(use controller/merge-target read-merge-target)
+(use controller/merge-target merge-settings merge-target
+                             read-merge-target)
+
 (use controller/process command-detail execute successful?)
-(use controller/rules parse-next-response subject)
 
-(export disarm-unlisted-merges stop-merges)
+(use controller/rules item-ids-of-lines parse-next-response
+                      with-unique-id)
 
-(defn stop-merges (repo roadmap signal armed)
+(export sweep-merges)
+
+(type sweep-merges
+  (fn ((ref str)
+       (ref merge-settings)
+       (ref string)
+       (ref (vec string)))
+    merge-sweep))
+
+(defn sweep-merges (repo settings roadmap armed)
+  (match (candidate-ids repo roadmap)
+    ((ok ids)
+     (->merge-sweep :reports (disarm-candidates repo
+                                                settings
+                                                (with-armed-ids ids armed)
+                                                armed)
+                    :unlisted none))
+    ((err reason)
+     (->merge-sweep
+       :reports (disarm-candidates repo settings (clone armed) armed)
+       :unlisted (some reason)))))
+
+(defn candidate-ids (repo roadmap)
   (match (read-item-list repo roadmap)
+    ((ok items) (ok (watched-ids items)))
     ((err failure)
-     (err (controller-error/command-failed failure)))
-    ((ok items)
-     (ok (disarm-reports repo
-                         (with-armed-ids (merging-ids items) armed)
-                         signal)))))
+     (next-ids-after-list-failure repo roadmap failure))))
 
-(defn disarm-unlisted-merges (repo settings roadmap)
-  (match (read-next-item-ids repo roadmap)
-    ((err _) (do))
-    ((ok ids) (disarm-discovered repo settings ids))))
-
-(type with-armed-ids
-  (fn ((vec string) (ref (vec string)))
-    (vec string)))
-
-(defn with-armed-ids (merging armed)
-  (reduce armed merging
-    (fn (ids id)
-      (push-unique-id! ids (clone id)))))
-
-(defn disarm-reports (repo ids signal)
-  (loop (index 0
-         reports (vec))
-    (if (>= index (len ids))
-      reports
-      (recur (inc index)
-             (push-report! reports
-                           (disarm-report repo (at ids index) signal))))))
-
-(defn push-report! (reports report)
-  (do (push! reports report) reports))
-
-(defn disarm-report (repo item signal)
-  (match (read-merge-target repo item)
-    ((err _) (unreadable-report item signal))
-    ((ok target)
-     (->signal-stop-report :item (clone item)
-                           :pull-request-number (clone (:pull-request target))
-                           :signal signal
-                           :disarm (disarm-once repo (:pull-request target))))))
-
-(defn unreadable-report (item signal)
-  (->signal-stop-report :item (clone item)
-                        :pull-request-number (str "-")
-                        :signal signal
-                        :disarm (disarm-status/not-disarmed 0
-                                                            (str "the item could not be read"))))
+(defn next-ids-after-list-failure (repo roadmap failure)
+  (map-err (read-next-item-ids repo roadmap)
+    (fn (reason)
+      (str (error->message (controller-error/command-failed (clone failure)))
+           "; `rmap next` also failed: " reason))))
 
 (defn read-next-item-ids (repo roadmap)
-  (let (command (next-command roadmap))
-    (let (outcome (execute repo command))
-      (if (successful? outcome)
-        (next-item-ids (:stdout outcome))
-        (err (command-detail outcome))))))
+  (let (command (next-command roadmap)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (next-item-ids (:stdout outcome))
+      (err (command-detail outcome)))))
 
 (defn next-item-ids (text)
   (match (parse-json (as-str text))
@@ -84,62 +71,70 @@
 
 (defn next-document-item-ids (document)
   (let-try (lines (parse-next-response document))
-    (item-ids-of-lines lines)))
+    (ok (item-ids-of-lines lines))))
 
-(defn item-ids-of-lines (lines)
-  (item-ids-from lines 0 (vec)))
+(type with-armed-ids
+  (fn ((vec string) (ref (vec string)))
+    (vec string)))
 
-(defn item-ids-from (lines index ids)
-  (if (>= index (len lines))
-    (ok ids)
-    (item-ids-after lines index
-                    (item-id-of-line (at lines index))
-                    ids)))
+(defn with-armed-ids (candidates armed)
+  (reduce (iter armed) candidates
+    (fn (ids id) (with-unique-id ids id))))
 
-(defn item-ids-after (lines index found ids)
-  (match found
-    (none (item-ids-from lines (inc index) ids))
-    ((some id)
-     (item-ids-from lines (inc index) (push-unique-id! ids id)))))
-
-(defn item-id-of-line (line)
-  (match (:subject line)
-    ((item id) (some (clone id)))
-    ((decision _) none)))
-
-(defn push-unique-id! (ids id)
-  (if (contains? ids id)
-    (clone ids)
-    (do (push! ids id) ids)))
-
-(defn disarm-discovered (repo settings ids)
-  (loop (index 0)
+(defn disarm-candidates (repo settings ids armed)
+  (loop (index 0
+         reports (vec))
     (if (>= index (len ids))
-      (do)
-      (do
-        (disarm-discovered-item repo settings (at ids index))
-        (recur (inc index))))))
+      reports
+      (recur (inc index)
+             (with-report
+               reports
+               (candidate-report repo settings (at ids index) armed))))))
 
-(defn disarm-discovered-item (repo settings item)
+(defn with-report (reports found)
+  (match found
+    ((some report) (do (push! reports report) reports))
+    (none reports)))
+
+(defn candidate-report (repo settings item armed)
   (match (read-merge-target repo item)
-    ((err _) (do))
-    ((ok target) (disarm-watched-target repo settings target))))
+    ((err failure) (some (unreadable-report item failure)))
+    ((ok target) (target-report repo settings target armed))))
 
-(defn disarm-watched-target (repo settings target)
+(defn unreadable-report (item failure)
+  (->disarm-report :item (clone item)
+                   :outcome (disarm-outcome/unreadable (error->message
+                                                         failure))))
+
+(type target-report
+  (fn ((ref str)
+       (ref merge-settings)
+       (ref merge-target)
+       (ref (vec string)))
+    (option disarm-report)))
+
+(defn target-report (repo settings target armed)
+  (if (contains? armed (clone (:id target)))
+    (some (disarm-target repo target))
+    (watched-target-report repo settings target)))
+
+(defn watched-target-report (repo settings target)
   (if (watched-status? (:item-status target))
-    (disarm-watched-state repo settings target)
-    (do)))
+    (armed-target-report repo settings target)
+    none))
 
-(defn disarm-watched-state (repo settings target)
+(defn armed-target-report (repo settings target)
   (match (read-resume-state repo settings
                             (clone (:id target))
                             target)
-    ((err _) (do))
-    ((ok state) (disarm-watched-armed repo target state))))
+    ((err _) (some (disarm-target repo target)))
+    ((ok state) (state-report repo target state))))
 
-(defn disarm-watched-armed (repo target state)
+(defn state-report (repo target state)
   (match (:auto-merge state)
-    (auto-merge-state/armed (do
-                              (disarm-once repo (:pull-request target))
-                              (do)))
-    (_ (do))))
+    (auto-merge-state/armed (some (disarm-target repo target)))
+    (auto-merge-state/not-armed none)))
+
+(defn disarm-target (repo target)
+  (->disarm-report :item (clone (:id target))
+                   :outcome (disarm-once repo (:pull-request target))))
