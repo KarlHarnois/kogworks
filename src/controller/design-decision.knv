@@ -26,15 +26,28 @@
 
 (def stop-action (str "review"))
 
-(def stop-choices
-  (vec stop-choice/merge stop-choice/another-round
-       stop-choice/drop))
+(def stop-options
+  (vec (stop-option-of stop-choice/merge)
+       (stop-option-of stop-choice/another-round)
+       (stop-option-of stop-choice/drop)))
+
+(defstruct stop-option
+  :number int
+  :choice stop-choice)
+
+(defenum decision-status
+  proposed
+  accepted
+  rejected
+  deprecated
+  superseded)
 
 (defenum decision-error
   (field field-error)
   (non-array-decisions string)
   (non-whole-option string (parse-error int))
-  (unknown-option int))
+  (unknown-option int)
+  (unknown-status string))
 
 (type read-stop-answer
   (fn ((ref str) (ref design-stop))
@@ -105,8 +118,11 @@
     ((unknown-option option)
      (str "the decision option " option
           " is not one of the "
-          (len stop-choices)
-          " options the controller offers"))))
+          (len stop-options)
+          " options the controller offers"))
+    ((unknown-status status)
+     (str "the decision status `" status
+          "` is not one rmap defines"))))
 
 (type listed-decisions
   (fn ((ref json))
@@ -156,14 +172,28 @@
     (result stop-answer decision-error)))
 
 (defn decision-answer (decision)
-  (let-try (status (required-text decision "status" "decisions[].status"))
+  (let-try (text (required-text decision "status" "decisions[].status")
+            status (text->decision-status text))
     (status-answer decision status)))
 
-(defn status-answer (decision status)
+(defn text->decision-status (text)
   (cond
-    ((= status (str "proposed")) (ok stop-answer/open))
-    ((= status (str "accepted")) (accepted-answer decision))
-    (else (ok stop-answer/closed))))
+    ((= text (str "proposed")) (ok decision-status/proposed))
+    ((= text (str "accepted")) (ok decision-status/accepted))
+    ((= text (str "rejected")) (ok decision-status/rejected))
+    ((= text (str "deprecated"))
+     (ok decision-status/deprecated))
+    ((= text (str "superseded"))
+     (ok decision-status/superseded))
+    (else (err (decision-error/unknown-status (clone text))))))
+
+(defn status-answer (decision status)
+  (match status
+    (proposed (ok stop-answer/open))
+    (accepted (accepted-answer decision))
+    (rejected (ok stop-answer/closed))
+    (deprecated (ok stop-answer/closed))
+    (superseded (ok stop-answer/closed))))
 
 (type accepted-answer
   (fn ((ref json))
@@ -193,10 +223,11 @@
     (none (err (decision-error/unknown-option option)))))
 
 (defn number->choice (number)
-  (if (and (>= number 1)
-           (<= number (len stop-choices)))
-    (some (clone (at stop-choices (dec number))))
-    none))
+  (match (find stop-options
+           (fn (option)
+             (= (:number option) number)))
+    ((some option) (some (clone (:choice option))))
+    (none none)))
 
 (defn decision-id-from-output (stop command text)
   (match (parse-json (as-str text))
@@ -225,8 +256,9 @@
        ",\"context\":"
        (text->json (stop-context stop latest))
        ",\"options\":["
-       (-> stop-choices
-           (map (fn (choice) (choice->json stop choice)))
+       (-> stop-options
+           (map (fn (option)
+                  (choice->json stop (:choice option))))
            collect
            (join ","))
        "],\"recommendation\":{\"option\":"
@@ -236,12 +268,17 @@
        "}}"))
 
 (defn choice->number (choice)
-  (match (find (collect (range 1 (inc (len stop-choices))))
-           (fn (number)
-             (= (number->choice (deref number))
-                (some (clone choice)))))
-    ((some number) (deref number))
-    (none 0)))
+  (:number (stop-option-of choice)))
+
+(defn stop-option-of (choice)
+  (->stop-option :number (option-number choice)
+                 :choice choice))
+
+(defn option-number (choice)
+  (match choice
+    (merge 1)
+    (another-round 2)
+    (drop 3)))
 
 (defn stop-context (stop latest)
   (str (:item stop)
