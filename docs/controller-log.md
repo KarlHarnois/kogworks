@@ -73,6 +73,7 @@ Below 110 columns the track shows glyphs only:
 | Alive | `time  controller  no change for <n>m` followed by a `running` and a `merged` sub-line |
 | Stop | `time  ■ controller stopped  <counts>` followed by sub-lines |
 | Controller failure | `time  controller  <status>` followed by sub-lines |
+| Retrying | `time  controller  <command> retrying` followed by an `error`, an `exit` and a `next` sub-line |
 | Skipped event | `time  controller  skipped event <id>: <reason>`, with no sub-lines |
 
 Columns are two spaces apart. The time is local wall-clock time as `HH:MM:SS`.
@@ -429,6 +430,19 @@ Failures:
           ├─ manager      message sent to kw-manager
           ╰─ next         check the roadmap name in .kogworks/factory.knv, then rerun
 ```
+
+## Retrying line
+
+When an rmap command fails with the error code `busy` during a pass, the controller prints the retrying line and skips the rest of the pass. It runs the next pass after `--poll` seconds, also under `--once`. The `next` sub-line counts the busy passes of that command in a row:
+
+```
+09:01:12  controller  rmap next retrying
+          ├─ error        {"error":{"code":"busy","message":"database is locked"},"schema_version":4}
+          ├─ exit 3       rmap next --roadmap factory-mvp --json
+          ╰─ next         another rmap command holds the ledger, so the controller tries again next pass (busy pass 1 of 3)
+```
+
+A busy failure of another command starts the count at 1. A pass that completes resets the count. When the same command fails with `busy` on the third pass in a row, the controller prints the failure line with the `busy` hint, sends the manager its notice and stops. A busy failure at start, before the first pass, stops the controller.
 
 ## Alive line
 

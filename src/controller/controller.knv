@@ -21,6 +21,9 @@
 (use controller/name-clash ->start-guard clear-session-name
                            name-clash start-guard)
 
+(use controller/busy-retry busy-retry busy-retry-of
+                           busy-streak)
+
 (use controller/failure ->action-failure ->failure-report
                         ->manager-contact command-effect
                         controller-error error->message
@@ -46,9 +49,9 @@
 (use controller/log-report ->alive-clock log-opening
                            merge-log-item print-alive
                            print-events print-failure
-                           print-replay print-signal-stop
-                           print-start print-stop
-                           printed-progress
+                           print-replay print-retrying
+                           print-signal-stop print-start
+                           print-stop printed-progress
                            readable-log-items
                            review-log-item
                            sent-back-log-item
@@ -192,7 +195,8 @@
   :watch session-watch
   :progress log-progress
   :roadmap-scope roadmap-scope
-  :quiet quiet-clock)
+  :quiet quiet-clock
+  :busy (option busy-streak))
 
 (defenum run-end
   finished
@@ -222,9 +226,17 @@
   :active (vec string)
   :max-active (option int))
 
+(defstruct pass-stop
+  :halt pass-halt
+  :events halt-events)
+
 (defenum pass-halt
   (failed failure-report)
   (signalled stop-signal))
+
+(defenum halt-events
+  pending
+  printed)
 
 (defn controller-and-exit (repo poll stall session-check
                                 merge-timeout retry-delay
@@ -439,6 +451,7 @@
                                                        :told-failed (vec))
                                :progress (clone (:progress opening))
                                :roadmap-scope scope
+                               :busy none
                                :quiet (quiet-after-line (heard-at 0)
                                                         (line-age-of start-line)
                                                         (elapsed-seconds
@@ -457,9 +470,54 @@
       ((ok progress)
        (run-after-pass repo config settings mode state progress))
       ((err halt)
-       (halt-end halt
-                 (print-pending-events repo settings state)
-                 (scoped-roadmap state))))))
+       (run-after-halt repo config settings mode state
+                       (->pass-stop :halt halt :events halt-events/pending))))))
+
+(type run-after-halt
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       run-mode run-state pass-stop)
+    run-end))
+
+(defn run-after-halt (repo config settings mode state stop)
+  (match (halt-retry (ref state)
+                     (ref (:halt stop)))
+    ((some retry)
+     (run-controller-loop repo config settings mode
+                          (retry-next-pass settings state retry)))
+    (none (halt-end (clone (:halt stop))
+                    (halt-progress repo settings state (:events stop))
+                    (scoped-roadmap state)))))
+
+(type halt-retry
+  (fn ((ref run-state) (ref pass-halt))
+    (option busy-retry)))
+
+(defn halt-retry (state halt)
+  (match halt
+    ((pass-halt/failed report)
+     (busy-retry-of (ref (:busy state))
+                    (ref (:error report))))
+    ((pass-halt/signalled _) none)))
+
+(defn halt-progress (repo settings state events)
+  (match events
+    (pending (print-pending-events repo settings state))
+    (printed (clone (:progress state)))))
+
+(type retry-next-pass
+  (fn ((ref controller-settings) run-state busy-retry)
+    run-state))
+
+(defn retry-next-pass (settings state retry)
+  (let (mark (print-retrying (:remote settings) (ref retry))
+        printed (assoc state
+                       :busy (some (clone (:streak retry)))
+                       :quiet (quiet-after-line (clone (:quiet state))
+                                                (line-age-of mark)
+                                                (elapsed-seconds settings))))
+    (wait-after settings pass-outcome/idle printed)))
 
 (defn print-pending-events (repo settings state)
   (match (print-events repo
@@ -482,7 +540,10 @@
 
 (defn run-after-pass (repo config settings mode state progress)
   (match (print-pass-events repo config settings state progress)
-    ((err end) end)
+    ((err halt)
+     (run-after-halt repo config settings mode
+                     (clone state)
+                     (->pass-stop :halt halt :events halt-events/printed)))
     ((ok next-state)
      (run-unless-signalled repo config settings mode
                            next-state
@@ -523,7 +584,7 @@
        (ref controller-settings)
        (ref run-state)
        (ref pass-progress))
-    (result run-state run-end)))
+    (result run-state pass-halt)))
 
 (defn print-pass-events (repo config settings state progress)
   (map-events-result (print-events repo
@@ -538,21 +599,19 @@
        (ref factory-config)
        (ref run-state)
        (ref pass-progress))
-    (result run-state run-end)))
+    (result run-state pass-halt)))
 
 (defn map-events-result (result settings config state progress)
   (match result
     ((err failure)
-     (err (halt-end (failure-halt (->failure-report :manager (configured-manager
-                                                               config)
-                                                    :error failure))
-                    (clone (:progress state))
-                    (scoped-roadmap state))))
+     (err (failure-halt (->failure-report :manager (configured-manager config)
+                                          :error failure))))
     ((ok printed)
      (ok (->run-state :notices (clone (:notices progress))
                       :watch (clone (:watch progress))
                       :progress (clone (:progress printed))
                       :roadmap-scope (clone (:roadmap-scope state))
+                      :busy none
                       :quiet (quiet-after-pass (clone (:quiet state))
                                                (ref (assoc (clone (:marks
                                                                     progress))
