@@ -1,0 +1,176 @@
+(module
+  "Checks with git that a new head only merges the base branch cleanly into the approved head.")
+
+(use controller/process ->command command execute
+                        successful?)
+
+(export ->merge-heads check-clean-merge merge-heads
+        merge-refusal merge-verdict)
+
+(def base-remote (str "origin"))
+
+(def merge-parent-count 2)
+
+(def conflict-exit-code 1)
+
+(def not-ancestor-exit-code 1)
+
+(defstruct merge-heads
+  :approved string
+  :merged string
+  :base string)
+
+(defenum merge-verdict
+  clean
+  (refused merge-refusal))
+
+(defenum merge-refusal
+  (git-failed string)
+  (parent-count int)
+  approved-not-parent
+  base-parent-off-base
+  conflicted
+  tree-differs)
+
+(defn check-clean-merge (repo heads)
+  (match (clean-merge-result repo heads)
+    ((ok _) merge-verdict/clean)
+    ((err refusal) (merge-verdict/refused refusal))))
+
+(type clean-merge-result
+  (fn ((ref str) (ref merge-heads))
+    (result unit merge-refusal)))
+
+(defn clean-merge-result (repo heads)
+  (let-try (_ (fetch-heads repo heads)
+            base-parent (base-parent-of repo heads)
+            _ (check-on-base repo heads (ref base-parent))
+            merged-tree (merge-result-tree repo heads (ref base-parent))
+            head-tree (head-tree-of repo heads))
+    (if (= merged-tree head-tree)
+      (ok (do))
+      (err merge-refusal/tree-differs))))
+
+(type fetch-heads
+  (fn ((ref str) (ref merge-heads))
+    (result unit merge-refusal)))
+
+(defn fetch-heads (repo heads)
+  (map-ok (git-output repo
+                      (vec (str "fetch")
+                           (str "--quiet")
+                           (clone base-remote)
+                           (clone (:base heads))
+                           (clone (:merged heads))))
+          (fn (_) (do))))
+
+(type base-parent-of
+  (fn ((ref str) (ref merge-heads))
+    (result string merge-refusal)))
+
+(defn base-parent-of (repo heads)
+  (let-try (line (git-output repo
+                             (vec (str "rev-list")
+                                  (str "--parents")
+                                  (str "-n")
+                                  (str "1")
+                                  (clone (:merged heads)))))
+    (base-parent-among heads (parents-of line))))
+
+(type parents-of
+  (fn ((ref string)) (vec string)))
+
+(defn parents-of (line)
+  (let (commits (collect (map (split (as-str line) " ")
+                           (fn (part) (str part)))))
+    (collect (map (range 1 (len commits))
+               (fn (index) (clone (at commits index)))))))
+
+(type base-parent-among
+  (fn ((ref merge-heads) (vec string))
+    (result string merge-refusal)))
+
+(defn base-parent-among (heads parents)
+  (if (= (len parents) merge-parent-count)
+    (other-parent heads (ref parents))
+    (err (merge-refusal/parent-count (len parents)))))
+
+(type other-parent
+  (fn ((ref merge-heads) (ref (vec string)))
+    (result string merge-refusal)))
+
+(defn other-parent (heads parents)
+  (let (others (collect (map (filter parents
+                               (fn (parent)
+                                 (not= (clone parent) (:approved heads))))
+                             (fn (parent) (clone parent)))))
+    (if (= (len others) 1)
+      (ok (clone (at others 0)))
+      (err merge-refusal/approved-not-parent))))
+
+(type check-on-base
+  (fn ((ref str)
+       (ref merge-heads)
+       (ref string))
+    (result unit merge-refusal)))
+
+(defn check-on-base (repo heads base-parent)
+  (let (command (git-command (vec (str "merge-base")
+                                  (str "--is-ancestor")
+                                  (clone base-parent)
+                                  (str base-remote "/" (:base heads))))
+        outcome (execute repo (clone command)))
+    (cond
+      ((successful? outcome) (ok (do)))
+      ((= (:code outcome) not-ancestor-exit-code)
+       (err merge-refusal/base-parent-off-base))
+      (else (err (git-failure command))))))
+
+(type merge-result-tree
+  (fn ((ref str)
+       (ref merge-heads)
+       (ref string))
+    (result string merge-refusal)))
+
+(defn merge-result-tree (repo heads base-parent)
+  (let (command (git-command (vec (str "merge-tree")
+                                  (str "--write-tree")
+                                  (clone (:approved heads))
+                                  (clone base-parent)))
+        outcome (execute repo (clone command)))
+    (cond
+      ((successful? outcome) (ok (first-line (:stdout outcome))))
+      ((= (:code outcome) conflict-exit-code)
+       (err merge-refusal/conflicted))
+      (else (err (git-failure command))))))
+
+(type head-tree-of
+  (fn ((ref str) (ref merge-heads))
+    (result string merge-refusal)))
+
+(defn head-tree-of (repo heads)
+  (git-output repo
+              (vec (str "rev-parse")
+                   (str (:merged heads) "^{tree}"))))
+
+(defn first-line (text)
+  (match (first (collect (lines (as-str text))))
+    ((some line) (str (trim line)))
+    (none (str))))
+
+(defn git-output (repo args)
+  (let (command (git-command args)
+        outcome (execute repo (clone command)))
+    (if (successful? outcome)
+      (ok (str (trim (as-str (:stdout outcome)))))
+      (err (git-failure command)))))
+
+(defn git-failure (command)
+  (merge-refusal/git-failed (clone (:label command))))
+
+(type git-command
+  (fn ((vec string)) command))
+
+(defn git-command (args)
+  (let (label (str "git " (join args " ")))
+    (->command :program (str "git") :args args :label label)))
