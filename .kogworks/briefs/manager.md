@@ -20,7 +20,8 @@
 **Lean toward fewer type signatures.** A needless signature is a `type` signature that inference does not need.
 
 - NEVER ask a worker to add or restore a needless signature.
-- Treat a needless signature as a nitpick to drop, not a change to keep.
+- If a review finding asks to add or restore a needless signature, drop the finding.
+- Accept a change that removes a needless signature, inside or outside the item scope.
 
 ## Status
 
