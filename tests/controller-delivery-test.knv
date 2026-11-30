@@ -1,0 +1,95 @@
+(use controller/delivery ->delivery ->delivery-clock
+                         delivery-message delivery-subject
+                         due-deliveries notify-command
+                         read-command)
+
+(use controller/json parse-json)
+(use controller/rules parse-next-response subject)
+(use controller/timestamp timestamp-seconds)
+
+(def stall-seconds 900)
+
+(def unnotified-path
+  "tests/fixtures/rmap/next-deliver.json")
+
+(def notified-path
+  "tests/fixtures/rmap/next-deliver-notified.json")
+
+(def read-path "tests/fixtures/rmap/next-deliver-read.json")
+
+(def ruling-notice-time "2026-11-30T19:14:45.671Z")
+
+(defn due-at (path now)
+  (due-deliveries (lines-from path)
+                  (->delivery-clock :now now :stall stall-seconds)))
+
+(defn lines-from (path)
+  (let (document (unwrap-ok (parse-json (as-str (unwrap-ok (slurp path))))))
+    (unwrap-ok (parse-next-response document))))
+
+(defn last-notice-seconds ()
+  (unwrap (timestamp-seconds ruling-notice-time)))
+
+(defn decision-delivery ()
+  (->delivery :subject (delivery-subject/decision (str "rm-ab1b"))
+              :title (some (str "Pick"))
+              :manager (str "mgr")))
+
+(defn ruling-delivery ()
+  (->delivery :subject (delivery-subject/ruling (str "rm-8c8c"))
+              :title (some (str "q2"))
+              :manager (str "mgr")))
+
+(deftest parse-next-response-reads-a-ruling-line-as-a-ruling
+  (let (lines (lines-from unnotified-path))
+    (assert (= (:subject (clone (at lines 1)))
+               (subject/ruling (str "rm-8c8c"))))))
+
+(deftest parse-next-response-rejects-a-notice-time-that-is-not-a-timestamp
+  (let (text (str "{\"next\":[{\"decision\":\"rm-d1\",\"actions\":["
+                  "{\"action\":\"deliver-decision\",\"actor\":\"controller\","
+                  "\"notified_at\":\"yesterday\",\"session\":\"mgr\"}]}]}")
+        document (unwrap-ok (parse-json (as-str text))))
+    (assert (= (parse-next-response document)
+               (err (str "`notified_at` is not a timestamp"))))))
+
+(deftest due-deliveries-lists-a-decision-and-a-ruling-never-notified
+  (assert (= (due-at unnotified-path 0)
+             (vec (decision-delivery) (ruling-delivery)))))
+
+(deftest due-deliveries-holds-a-notice-before-the-stall-time
+  (assert (empty? (due-at notified-path
+                          (+ (last-notice-seconds) (- stall-seconds 1))))))
+
+(deftest due-deliveries-lists-a-notice-again-at-the-stall-time
+  (assert (= (due-at notified-path
+                     (+ (last-notice-seconds) stall-seconds))
+             (vec (decision-delivery) (ruling-delivery)))))
+
+(deftest due-deliveries-ends-once-the-manager-read-it
+  (assert (empty? (due-at read-path 0))))
+
+(deftest delivery-message-names-the-decision-read-command
+  (assert (= (delivery-message (decision-delivery))
+             (str "Decision rm-ab1b was settled. Run "
+                  "`rmap decision read rm-ab1b --session mgr` "
+                  "and apply it to work in flight."))))
+
+(deftest delivery-message-names-the-ruling-read-command
+  (assert (= (delivery-message (ruling-delivery))
+             (str "Ruling rm-8c8c was settled. Run "
+                  "`rmap ruling read rm-8c8c --session mgr` "
+                  "and apply it to work in flight."))))
+
+(deftest read-command-names-the-manager-session
+  (assert (= (read-command (ruling-delivery))
+             (str "rmap ruling read rm-8c8c --session mgr"))))
+
+(deftest notify-command-records-the-notice-for-the-manager
+  (assert (= (:args (notify-command (decision-delivery)))
+             (vec (str "decision")
+                  (str "notify")
+                  (str "rm-ab1b")
+                  (str "--session")
+                  (str "mgr")
+                  (str "--json")))))

@@ -4,8 +4,16 @@
 (use knave-commandant switch-state)
 (use controller/agents check-agents)
 (use controller/cap read-cap set-command)
-(use controller/cleanup ->cleanup-route clean-sessions)
+
+(use controller/cleanup ->cleanup-route clean-sessions
+                        cleanup-route)
+
 (use controller/cleanup-plan fresh-cleanup-memory)
+(use controller/delivery ->delivery-clock due-deliveries)
+
+(use controller/delivery-send ->delivery-route
+                              deliver-notices)
+
 (use controller/dispatch dispatch)
 
 (use controller/failure ->action-failure ->failure-report
@@ -30,10 +38,14 @@
 (use controller/log-lines log-item)
 (use controller/manager ensure-manager)
 
-(use controller/log-report merge-log-item print-events
-                           print-failure print-signal-stop
-                           print-start print-stop
-                           print-stop-raised
+(use controller/log-mark ->pass-marks last-line later-line
+                         pass-marks)
+
+(use controller/log-report merge-log-item print-alive
+                           print-events print-failure
+                           print-signal-stop print-start
+                           print-stop print-stop-raised
+                           printed-progress
                            readable-log-items
                            review-log-item
                            sent-back-log-item
@@ -43,25 +55,34 @@
                       start-merge)
 
 (use controller/merge-check check-merges merge-pass)
+
+(use controller/quiet-clock heard-at line-age poll-wait
+                            poll-wait-of quiet-after-line
+                            quiet-after-pass quiet-check
+                            quiet-check-of quiet-clock)
+
 (use controller/merge-commands next-command)
 
 (use controller/merge-target conflict-resolution merge-event
                              merge-outcome merge-report
                              merge-target)
 
-(use controller/notice ->notice-clock notice
-                       waiting-actions)
+(use controller/merge-time read-clock)
+(use controller/notice ->notice-clock notice)
 
-(use controller/notice-delivery ->notice-route send-notices)
+(use controller/notice-delivery ->notice-route notice-route
+                                send-notices)
 
 (use controller/process ->command canonical-path command
                         command-detail execute successful?)
 
 (use controller/remote read-remote)
+(use controller/approval-carry carry-approval carry-outcome)
 
 (use controller/review design-gate design-review-gate
-                       review-approval review-mode
-                       start-review)
+                       review-approval review-mode show-item
+                       start-review
+                       start-review-with-detail)
 
 (use controller/session-restart ->session-route
                                 read-session-view
@@ -88,7 +109,9 @@
                       parse-ready-response roadmap-load
                       roadmap-max-active with-unique-id)
 
-(use controller/stop-wait ->stop-wait wait-unless-stopped)
+(use controller/stop-wait ->stop-wait wait-end
+                          wait-unless-stopped)
+
 (use controller/runner-adapter runner)
 
 (export controller-and-exit)
@@ -114,12 +137,23 @@
   :watch session-watch
   :items (vec log-item)
   :failures (vec failure-report)
-  :kept-failures int)
+  :kept-failures int
+  :marks pass-marks)
 
 (defstruct action-progress
   :outcome pass-outcome
   :items (vec log-item)
-  :failures (vec failure-report))
+  :failures (vec failure-report)
+  :last-line last-line)
+
+(defstruct held-output
+  :items (vec log-item)
+  :failures (vec failure-report)
+  :last-line last-line)
+
+(defstruct checked-sessions
+  :watch session-watch
+  :last-line last-line)
 
 (defenum pass-outcome
   dispatched
@@ -128,7 +162,7 @@
   idle)
 
 (defstruct controller-settings
-  :u32->int int
+  :poll-seconds int
   :stall-seconds int
   :session-check-seconds int
   :started instant
@@ -141,7 +175,8 @@
   :notices (vec notice)
   :watch session-watch
   :progress log-progress
-  :roadmap-scope roadmap-scope)
+  :roadmap-scope roadmap-scope
+  :quiet quiet-clock)
 
 (defenum run-end
   finished
@@ -206,7 +241,7 @@
                                      :retry-delay-seconds (u32->int retry-delay)
                                      :remote (clone remote)
                                      :report ignore-merge-event))
-    (->controller-settings :u32->int pass-seconds
+    (->controller-settings :poll-seconds pass-seconds
                            :stall-seconds (u32->int stall)
                            :session-check-seconds (u32->int session-check)
                            :started (now)
@@ -321,15 +356,17 @@
   (let (remote (clone (:remote settings)))
     (match (poll-roadmap-load repo config)
       ((ok load)
-       (do
-         (print-start remote
-                      (:roadmap config)
-                      (some (clone (:manager config)))
-                      load)
+       (let (start-line (print-start remote
+                                     (:roadmap config)
+                                     (some (clone (:manager config)))
+                                     load))
          (start-controller-with repo config settings mode
-                                (->roadmap-scope
-                                  :roadmap (clone (:roadmap config))
-                                  :max-active (:max-active load)))))
+                                (->roadmap-scope :roadmap (clone (:roadmap
+                                                                   config))
+                                                 :max-active (:max-active load))
+                                (quiet-after-line (heard-at 0)
+                                                  (line-age-of start-line)
+                                                  (elapsed-seconds settings)))))
       ((err failure) (start-end failure (named-roadmap config))))))
 
 (type poll-roadmap-load
@@ -351,10 +388,10 @@
   (fn ((ref str)
        (ref factory-config)
        (ref controller-settings)
-       run-mode roadmap-scope)
+       run-mode roadmap-scope quiet-clock)
     run-end))
 
-(defn start-controller-with (repo config settings mode scope)
+(defn start-controller-with (repo config settings mode scope quiet)
   (match (start-progress repo (:roadmap config))
     ((err failure)
      (start-end (->failure-report :manager (configured-manager config)
@@ -367,7 +404,8 @@
                                                                :watched (vec)
                                                                :cleanup (fresh-cleanup-memory))
                                        :progress progress
-                                       :roadmap-scope scope)))))
+                                       :roadmap-scope scope
+                                       :quiet quiet)))))
 
 (type run-controller-loop
   (fn ((ref str)
@@ -392,7 +430,7 @@
                        (clone (:remote settings))
                        (clone (:progress state))
                        (vec))
-    ((ok progress) progress)
+    ((ok printed) (clone (:progress printed)))
     ((err failure)
      (do
        (print-failure repo
@@ -442,9 +480,8 @@
 (defn run-completed-pass (repo config settings mode state outcome)
   (if (one-pass? mode)
     run-end/finished
-    (do
-      (wait-after settings outcome)
-      (run-controller-loop repo config settings mode state))))
+    (run-controller-loop repo config settings mode
+                         (wait-after settings outcome state))))
 
 (type print-pass-events
   (fn ((ref str)
@@ -459,16 +496,17 @@
                                    (clone (:remote settings))
                                    (clone (:progress state))
                                    (:items progress))
-                     config state progress))
+                     settings config state progress))
 
 (type map-events-result
-  (fn ((result log-progress controller-error)
+  (fn ((result printed-progress controller-error)
+       (ref controller-settings)
        (ref factory-config)
        (ref run-state)
        (ref pass-progress))
     (result run-state run-end)))
 
-(defn map-events-result (result config state progress)
+(defn map-events-result (result settings config state progress)
   (match result
     ((err failure)
      (err (halt-end (failure-halt (->failure-report :manager (configured-manager
@@ -476,12 +514,25 @@
                                                     :error failure))
                     (clone (:progress state))
                     (scoped-roadmap state))))
-    ((ok next-progress)
+    ((ok printed)
      (ok (->run-state :notices (clone (:notices progress))
                       :watch (clone (:watch progress))
-                      :progress (assoc next-progress
+                      :progress (assoc (clone (:progress printed))
                                        :kept-failures (:kept-failures progress))
-                      :roadmap-scope (clone (:roadmap-scope state)))))))
+                      :roadmap-scope (clone (:roadmap-scope state))
+                      :quiet (quiet-after-pass (clone (:quiet state))
+                                               (ref (assoc (clone (:marks
+                                                                    progress))
+                                                           :event-line (clone (:last-line
+                                                                                printed))))
+                                               line-age-of
+                                               (elapsed-seconds settings)))))))
+
+(defn line-age-of (mark)
+  (match mark
+    (silent line-age/silent)
+    ((printed at)
+     (line-age/printed-ago (whole-seconds (elapsed at))))))
 
 (type scoped-roadmap
   (fn ((ref run-state)) stopped-roadmap))
@@ -492,10 +543,11 @@
 (defn one-pass? (mode)
   (match mode (one-pass true) (polling false)))
 
-(defn wait-after (settings outcome)
+(defn wait-after (settings outcome state)
   (match outcome
-    (idle (wait-between-passes settings))
-    (_ (do))))
+    (idle (wait-between-passes settings state
+                               (* millis-per-second (:poll-seconds settings))))
+    (_ (keep-alive settings state))))
 
 (type ignore-merge-event
   (fn (merge-event (ref merge-target) (ref merge-report))
@@ -503,13 +555,38 @@
 
 (defn ignore-merge-event (_event _target _report) (do))
 
-(defn wait-between-passes (settings)
-  (do
-    (wait-unless-stopped (->stop-wait :total-millis (* millis-per-second
-                                                       (:u32->int settings))
-                                      :slice-millis stop-check-millis)
-                         read-stop-signal)
-    (do)))
+(defn wait-between-passes (settings state remaining)
+  (match (poll-wait-of (:quiet state)
+                       (elapsed-seconds settings)
+                       remaining)
+    (poll-over state)
+    (alive-line (wait-between-passes settings
+                                     (print-alive-at settings state)
+                                     remaining))
+    ((wait-for slice)
+     (sleep-in-wait settings state remaining slice))))
+
+(defn sleep-in-wait (settings state remaining slice)
+  (match (wait-unless-stopped (->stop-wait :total-millis slice
+                                           :slice-millis stop-check-millis)
+                              read-stop-signal)
+    (elapsed (wait-between-passes settings state (- remaining slice)))
+    ((stopped _) state)))
+
+(defn keep-alive (settings state)
+  (match (quiet-check-of (:quiet state) (elapsed-seconds settings))
+    (quiet state)
+    (alive (print-alive-at settings state))))
+
+(type print-alive-at
+  (fn ((ref controller-settings) run-state) run-state))
+
+(defn print-alive-at (settings state)
+  (let (mark (print-alive (:remote settings) (:progress state)))
+    (assoc state
+           :quiet (quiet-after-line (clone (:quiet state))
+                                    (line-age-of mark)
+                                    (elapsed-seconds settings)))))
 
 (type u32->int (fn (u32) int))
 
@@ -618,7 +695,7 @@
        (ref controller-settings)
        (ref session-watch)
        (ref (vec next-line)))
-    (result session-watch failure-report)))
+    (result checked-sessions failure-report)))
 
 (defn pass-sessions (repo config settings watch lines)
   (map-err (watch-sessions repo config settings watch lines)
@@ -632,7 +709,7 @@
        (ref controller-settings)
        (ref session-watch)
        (ref (vec next-line)))
-    (result session-watch controller-error)))
+    (result checked-sessions controller-error)))
 
 (defn watch-sessions (repo config settings watch lines)
   (let (now (elapsed-seconds settings))
@@ -640,21 +717,34 @@
       (check-sessions (session-route-of repo config settings)
                       (cleanup-route-of repo config settings)
                       settings watch lines now)
-      (ok (clone watch)))))
+      (ok (->checked-sessions :watch (clone watch)
+                              :last-line last-line/silent)))))
+
+(type check-sessions
+  (fn ((ref session-route)
+       (ref cleanup-route)
+       (ref controller-settings)
+       (ref session-watch)
+       (ref (vec next-line))
+       int)
+    (result checked-sessions controller-error)))
 
 (defn check-sessions (route cleanup settings watch lines now)
   (let-try (view (read-session-view route)
             turns (read-turn-starts route (session-turns lines)))
-    (ok (->session-watch
-          :checked-at (some now)
-          :watched (restart-stuck route
-                                  (:watched watch)
-                                  (ref turns)
-                                  (ref view)
-                                  (ref (->idle-clock :now now
-                                                     :stall (:stall-seconds
-                                                              settings))))
-          :cleanup (clean-sessions cleanup view (:cleanup watch))))))
+    (let (restarted (restart-stuck route
+                                   (:watched watch)
+                                   (ref turns)
+                                   (ref view)
+                                   (ref (->idle-clock :now now
+                                                      :stall (:stall-seconds
+                                                               settings)))))
+      (ok (->checked-sessions
+            :watch (->session-watch
+                     :checked-at (some now)
+                     :watched (clone (:watched restarted))
+                     :cleanup (clean-sessions cleanup view (:cleanup watch)))
+            :last-line (clone (:last-line restarted)))))))
 
 (type session-route-of
   (fn ((ref str)
@@ -723,40 +813,81 @@
        (ref (vec notice))
        (ref (vec next-line))
        (ref merge-pass)
-       session-watch)
+       checked-sessions)
     (result pass-progress failure-report)))
 
-(defn run-pass-from (repo config settings notices lines merged watch)
-  (let (waiting (waiting-actions lines)
-        sent (send-notices (notice-route-of repo config settings)
-                           notices waiting)
-        manager (configured-manager config))
-    (with-notices (with-earlier-items (sent-back-items merged)
-                                      (continue-from-next
-                                        repo config manager
-                                        settings lines
-                                        (clone (:skip-ids merged))))
-                  sent watch)))
+(defn run-pass-from (repo config settings notices lines merged checked)
+  (let-try (now (pass-clock config))
+    (let (sent (send-notices (notice-route-of repo config settings)
+                             notices lines)
+          manager (configured-manager config)
+          delivered (deliver-due-notices repo config settings lines now))
+      (with-notices (with-earlier-items
+                      (sent-back-output merged)
+                      (continue-from-next
+                        repo config manager settings lines
+                        (clone (:skip-ids merged))))
+                    (assoc sent
+                           :last-line (later-line (clone (:last-line sent))
+                                                  delivered))
+                    checked))))
 
-(defn sent-back-items (merged)
-  (collect (map (:sent-back merged) sent-back-log-item)))
+(defn pass-clock (config)
+  (map-err (read-clock)
+    (fn (failure)
+      (->failure-report :manager (configured-manager config)
+                        :error failure))))
+
+(type deliver-due-notices
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref (vec next-line))
+       int)
+    last-line))
+
+(defn deliver-due-notices (repo config settings lines now)
+  (deliver-notices (->delivery-route :repo (str repo)
+                                     :runner (:runner config)
+                                     :remote (clone (:remote settings)))
+                   (due-deliveries lines
+                                   (->delivery-clock :now now
+                                                     :stall (:stall-seconds
+                                                              settings)))))
+
+(defn sent-back-output (merged)
+  (->held-output :items (collect (map (:sent-back merged) sent-back-log-item))
+                 :failures (vec)
+                 :last-line last-line/silent))
+
+(type notice-route-of
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings))
+    notice-route))
 
 (defn notice-route-of (repo config settings)
   (->notice-route :repo (str repo)
                   :manager (clone (:manager config))
                   :runner (:runner config)
+                  :remote (clone (:remote settings))
                   :clock (->notice-clock :now (elapsed-seconds settings)
                                          :stall (:stall-seconds settings))))
 
-(defn with-notices (outcome notices watch)
+(defn with-notices (outcome sent checked)
   (match outcome
-    ((ok done)
-     (ok (->pass-progress :outcome (clone (:outcome done))
-                          :notices notices
-                          :watch watch
-                          :items (clone (:items done))
-                          :failures (clone (:failures done))
-                          :kept-failures 0)))
+    ((ok actions)
+     (ok (->pass-progress :outcome (clone (:outcome actions))
+                          :notices (clone (:notices sent))
+                          :watch (clone (:watch checked))
+                          :items (clone (:items actions))
+                          :failures (clone (:failures actions))
+                          :kept-failures 0
+                          :marks (->pass-marks
+                                   :session-line (clone (:last-line checked))
+                                   :notice-line (clone (:last-line sent))
+                                   :action-line (clone (:last-line actions))
+                                   :event-line last-line/silent))))
     ((err report) (err report))))
 
 (type continue-from-next
@@ -772,7 +903,9 @@
   (let (actions (controller-actions-skipping lines skipped))
     (loop (index 0
            passed skipped
-           held (held-progress))
+           held (->held-output :items (vec)
+                               :failures (vec)
+                               :last-line last-line/silent))
       (let (outcome (action-outcome-at repo config
                                        (clone manager)
                                        settings
@@ -781,45 +914,45 @@
         (if (held-outcome? (ref outcome))
           (recur (inc index)
                  (with-unique-id passed (:item (at actions index)))
-                 (with-held held (ref outcome)))
-          (with-earlier
+                 (with-held-output held (ref outcome)))
+          (with-earlier-items
             held
             (finish-actions repo config manager settings passed outcome)))))))
 
-(defn with-held (held outcome)
+(type with-held-output
+  (fn (held-output (ref (option (result action-progress failure-report))))
+    held-output))
+
+(defn with-held-output (held outcome)
   (match outcome
-    ((some (ok progress)) (joined-progress held progress))
+    ((some (ok progress))
+     (->held-output :items (joined-items (clone (:items held))
+                                         (:items progress))
+                    :failures (joined-failures (clone (:failures held))
+                                               (:failures progress))
+                    :last-line (later-line (clone (:last-line held))
+                                           (clone (:last-line progress)))))
     (_ held)))
 
 (type with-earlier-items
-  (fn ((vec log-item) (result action-progress failure-report))
+  (fn (held-output (result action-progress failure-report))
     (result action-progress failure-report)))
 
-(defn with-earlier-items (items result)
-  (with-earlier (->action-progress :outcome pass-outcome/held
-                                   :items items
-                                   :failures (vec))
-                result))
-
-(type with-earlier
-  (fn (action-progress (result action-progress failure-report))
-    (result action-progress failure-report)))
-
-(defn with-earlier (earlier result)
+(defn with-earlier-items (held result)
   (map-ok result
-    (fn (progress)
-      (assoc (joined-progress (clone earlier) (ref progress))
-             :outcome (clone (:outcome progress))))))
+    (fn (progress) (after-held held progress))))
 
-(type joined-progress
-  (fn (action-progress (ref action-progress)) action-progress))
+(type after-held
+  (fn ((ref held-output) action-progress) action-progress))
 
-(defn joined-progress (earlier later)
-  (assoc earlier
-         :items (joined-items (clone (:items earlier))
-                              (:items later))
-         :failures (joined-failures (clone (:failures earlier))
-                                    (:failures later))))
+(defn after-held (held progress)
+  (assoc progress
+         :items (joined-items (clone (:items held))
+                              (:items progress))
+         :failures (joined-failures (clone (:failures held))
+                                    (:failures progress))
+         :last-line (later-line (clone (:last-line held))
+                                (clone (:last-line progress)))))
 
 (type joined-items
   (fn ((vec log-item) (ref (vec log-item)))
@@ -902,7 +1035,8 @@
 (defn failed-build-progress (report)
   (->action-progress :outcome pass-outcome/held
                      :items (vec)
-                     :failures (vec report)))
+                     :failures (vec report)
+                     :last-line last-line/silent))
 
 (defn recheck-refusal (repo config manager settings skipped action report)
   (match (poll-next repo config)
@@ -940,8 +1074,7 @@
 
 (defn take-controller-action (repo config manager settings action)
   (match (:kind action)
-    (review (start-review-report repo config manager action
-                                 review-mode/review))
+    (review (carry-or-review repo config manager action))
     (verify (start-review-report repo config manager action
                                  review-mode/verify))
     (merge (start-merge-report repo config manager settings action))
@@ -988,15 +1121,14 @@
      (started-review-progress (:item action)
                               started review-mode/design))
     ((raised raised)
-     (do
-       (print-stop-raised (:remote settings) raised)
-       (ok (held-progress))))
-    (held (ok (held-progress)))))
+     (ok (held-progress (print-stop-raised (:remote settings) raised))))
+    (held (ok (held-progress last-line/silent)))))
 
-(defn held-progress ()
+(defn held-progress (mark)
   (->action-progress :outcome pass-outcome/held
                      :items (vec)
-                     :failures (vec)))
+                     :failures (vec)
+                     :last-line mark))
 
 (defn merge-report (repo runner manager settings action)
   (match (start-merge repo runner
@@ -1009,7 +1141,8 @@
                                                  (clone (:item action))
                                                  (:target started))
                                                :hand-back (started-hand-back (:outcome
-                                                                               started)))))))
+                                                                               started))))
+                            :last-line last-line/silent)))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))))
 
@@ -1017,12 +1150,14 @@
   (match outcome
     (merge-outcome/started pass-outcome/merge-started)
     (merge-outcome/waiting pass-outcome/idle)
-    ((merge-outcome/conflicted _) pass-outcome/held)))
+    ((merge-outcome/conflicted _) pass-outcome/held)
+    ((merge-outcome/checks-failed _) pass-outcome/held)))
 
 (defn started-hand-back (outcome)
   (match outcome
     ((merge-outcome/conflicted resolution)
      (resolution-hand-back resolution))
+    ((merge-outcome/checks-failed back) (some (clone back)))
     (_ none)))
 
 (defn resolution-hand-back (resolution)
@@ -1030,8 +1165,37 @@
     (conflict-resolution/updated none)
     ((handed-back back) (some (clone back)))))
 
+(defn carry-or-review (repo config manager action)
+  (match (show-item repo review-mode/review (:item action))
+    ((ok detail)
+     (carry-or-review-detail repo config manager action detail))
+    ((err failure)
+     (err (->failure-report :manager manager :error failure)))))
+
+(defn carry-or-review-detail (repo config manager action detail)
+  (match (carry-approval repo (:item action) (ref detail))
+    (carry-outcome/carried (ok (carried-progress)))
+    (carry-outcome/not-carried (review-report manager action
+                                              (start-review-with-detail
+                                                repo config
+                                                (:item action)
+                                                review-mode/review
+                                                detail)
+                                              review-mode/review))))
+
+(defn carried-progress ()
+  (->action-progress :outcome pass-outcome/dispatched
+                     :items (vec)
+                     :failures (vec)
+                     :last-line last-line/silent))
+
 (defn start-review-report (repo config manager action mode)
-  (match (start-review repo config (:item action) mode)
+  (review-report manager action
+                 (start-review repo config (:item action) mode)
+                 mode))
+
+(defn review-report (manager action started mode)
+  (match started
     ((ok result)
      (started-review-progress (:item action) result mode))
     ((err failure)
@@ -1047,7 +1211,8 @@
                                        (clone (:branch (:detail result)))
                                        (clone (:pr (:detail result)))
                                        (clone (:head (:detail result)))
-                                       (review-approval mode))))))
+                                       (review-approval mode)))
+                         :last-line last-line/silent)))
 
 (defn out-of-scope-report (config manager action)
   (err (->failure-report :manager manager
@@ -1076,14 +1241,16 @@
 (defn idle-progress ()
   (->action-progress :outcome pass-outcome/idle
                      :items (vec)
-                     :failures (vec)))
+                     :failures (vec)
+                     :last-line last-line/silent))
 
 (defn dispatch-ready (repo config manager item)
   (match (dispatch repo config item)
     ((ok _)
      (ok (->action-progress :outcome pass-outcome/dispatched
                             :items (readable-log-items repo (:id item))
-                            :failures (vec))))
+                            :failures (vec)
+                            :last-line last-line/silent)))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))))
 

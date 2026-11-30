@@ -4,16 +4,18 @@
 (use controller/fields field-error field-error->message
                        required-field)
 
+(use controller/item-status item-status text->item-status)
 (use controller/json json json-array json-field json-text)
+(use controller/timestamp timestamp-seconds)
 
-(export ->item-action ->ready-item ->roadmap-load
-        action-kind action-kind->text actor
+(export ->item-action ->line-detail ->ready-item
+        ->roadmap-load action-kind action-kind->text actor
         controller-actions controller-actions-skipping
         first-dispatch first-dispatch-skipping item-action
-        item-kind item-kind-of lists-action? next-action
-        next-line parse-next-response parse-ready-response
-        ready-item roadmap-load roadmap-max-active subject
-        with-unique-id)
+        item-kind item-kind-of line-detail lists-action?
+        next-action next-line parse-next-response
+        parse-ready-response ready-item roadmap-load
+        roadmap-max-active subject with-unique-id)
 
 (defstruct roadmap-load
   :active int
@@ -21,16 +23,24 @@
 
 (defstruct next-line
   :subject subject
+  :title (option string)
   :actions (vec next-action))
 
 (defenum subject
-  (item string)
-  (decision string))
+  (item string line-detail)
+  (decision string)
+  (ruling string))
+
+(defstruct line-detail
+  :kind item-kind
+  :status item-status
+  :title string)
 
 (defstruct next-action
   :kind action-kind
   :actor (option actor)
-  :session (option string))
+  :session (option string)
+  :notified-at (option int))
 
 (defenum actor
   controller
@@ -52,6 +62,8 @@
   merge
   send-fixes
   wait
+  deliver-decision
+  deliver-ruling
   (other string))
 
 (defstruct ready-item
@@ -101,6 +113,8 @@
     (merge (str "merge"))
     (send-fixes (str "send-fixes"))
     (wait (str "wait"))
+    (deliver-decision (str "deliver-decision"))
+    (deliver-ruling (str "deliver-ruling"))
     ((other text) (clone text))))
 
 (defn parse-next-response (document)
@@ -203,11 +217,21 @@
 
 (defn parse-next-line (value)
   (let-try (subject (required-subject value)
+            title (optional-text value "title")
             action-values (required-array value "actions")
             actions (parse-next-actions action-values))
-    (ok (->next-line :subject subject :actions actions))))
+    (ok (->next-line :subject subject :title title :actions actions))))
 
 (defn required-subject (value)
+  (match (json-field value "ruling")
+    ((some found) (ruling-subject found))
+    (none (decision-or-item-subject value))))
+
+(defn ruling-subject (found)
+  (let-try (id (field-text found "ruling"))
+    (ok (subject/ruling id))))
+
+(defn decision-or-item-subject (value)
   (match (json-field value "decision")
     ((some found) (decision-subject found))
     (none (item-subject value))))
@@ -217,8 +241,17 @@
     (ok (subject/decision id))))
 
 (defn item-subject (value)
-  (let-try (id (required-text value "item"))
-    (ok (subject/item id))))
+  (let-try (id (required-text value "item")
+            detail (required-line-detail value))
+    (ok (subject/item id detail))))
+
+(defn required-line-detail (value)
+  (let-try (kind (required-text value "kind")
+            status (required-text value "status")
+            title (required-text value "title"))
+    (ok (->line-detail :kind (item-kind-of kind)
+                       :status (text->item-status status)
+                       :title title))))
 
 (defn required-array (value key)
   (let-try (found (required-field-value value key))
@@ -262,20 +295,28 @@
 (defn parse-next-action (value)
   (let-try (text (required-text value "action")
             actor-value (optional-actor value)
-            session (optional-session value))
+            session (optional-text value "session")
+            notified-at (optional-notice-time value))
     (ok (->next-action :kind (action-kind-of text)
                        :actor actor-value
-                       :session session))))
+                       :session session
+                       :notified-at notified-at))))
 
-(defn optional-session (value)
-  (match (json-field value "session")
+(defn optional-text (value key)
+  (match (json-field value key)
     (none (ok none))
-    ((some found) (session-field found))))
+    ((some found) (map-ok (field-text found key) some))))
 
-(defn session-field (found)
-  (match (json-text found)
-    ((some text) (ok (some text)))
-    (none (err (str "`session` is not text")))))
+(defn optional-notice-time (value)
+  (match (json-field value "notified_at")
+    ((some (null)) (ok none))
+    ((some found) (notice-time found))
+    (none (ok none))))
+
+(defn notice-time (found)
+  (let-try (text (field-text found "notified_at"))
+    (ok-or (map-some (timestamp-seconds (as-str text)) some)
+           (str "`notified_at` is not a timestamp"))))
 
 (defn action-kind-of (text)
   (cond
@@ -287,6 +328,9 @@
     ((= text (str "merge")) action-kind/merge)
     ((= text (str "send-fixes")) action-kind/send-fixes)
     ((= text (str "wait")) action-kind/wait)
+    ((= text (str "deliver-decision"))
+     action-kind/deliver-decision)
+    ((= text (str "deliver-ruling")) action-kind/deliver-ruling)
     (else (action-kind/other text))))
 
 (defn optional-actor (value)
@@ -317,8 +361,8 @@
 
 (defn line-step-of (line)
   (match (:subject line)
-    ((item id) (item-step id (controller-action-in line)))
-    ((decision _) line-step/absent)))
+    ((item id _) (item-step id (controller-action-in line)))
+    (_ line-step/absent)))
 
 (defn item-step (id found)
   (match found
@@ -362,8 +406,8 @@
 
 (defn line-of-item? (line item-id)
   (match (:subject line)
-    ((item id) (= id item-id))
-    ((decision _) false)))
+    ((subject/item id _) (= id item-id))
+    (_ false)))
 
 (defn controller-action-of? (listed kind)
   (and (= (:kind listed) kind)
@@ -418,8 +462,8 @@
 
 (defn line-skipped? (line skipped)
   (match (:subject line)
-    ((item id) (contains? skipped (clone id)))
-    ((decision _) false)))
+    ((subject/item id _) (contains? skipped (clone id)))
+    (_ false)))
 
 (defn named-roadmap (roadmaps roadmap)
   (ok-or (roadmap-in roadmaps roadmap)

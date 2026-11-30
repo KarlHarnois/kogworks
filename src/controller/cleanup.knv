@@ -11,15 +11,19 @@
 (use controller/process ->command command command-detail
                         execute successful?)
 
-(use controller/runner ->send-request delete-request
+(use controller/runner ->send-request delete-force
+                       delete-request delete-result
                        runner-request)
 
-(use controller/runner-adapter command-for runner
-                               runner-error->message
+(use controller/runner-adapter command-for delete-result-of
+                               runner runner-error->message
                                send-command-for)
 
 (use controller/session-watch repo-sessions session-view)
 (use controller/signal stop-pending?)
+
+(use controller/worktree check-worktree worktree-check
+                         worktree-check->text)
 
 (export ->cleanup-route clean-sessions cleanup-route)
 
@@ -33,6 +37,10 @@
 (defenum cleanup-error
   clock-unreadable
   (read-failed string string))
+
+(defstruct planned-delete
+  :request delete-request
+  :worktree (option string))
 
 (defenum delete-outcome
   deleted
@@ -48,8 +56,9 @@
 (defn clean-sessions (route view memory)
   (match (planned-deletes route (listed-names view memory))
     ((ok requests)
-     (->cleanup-memory :refused (refused-after route requests memory)
-                       :failure-notice failure-notice/unsent))
+     (->cleanup-memory
+       :refused (refused-after route (planned-for view requests) memory)
+       :failure-notice failure-notice/unsent))
     ((err failure) (failed-cleanup route memory failure))))
 
 (defn listed-names (view memory)
@@ -93,11 +102,26 @@
              :args (vec (str "export"))
              :label (str "rmap export")))
 
-(defn refused-after (route requests memory)
-  (reduce (iter requests) (clone (:refused memory))
-    (fn (refused request)
-      (with-refused refused request
-                    (delete-session route request)))))
+(defn planned-for (view requests)
+  (-> (iter requests)
+      (map (fn (request)
+             (->planned-delete :request (clone request)
+                               :worktree (listed-worktree view request))))
+      collect))
+
+(defn listed-worktree (view request)
+  (-> (repo-sessions view)
+      (find (fn (session)
+              (= (:name session) (:session request))))
+      (then-some (fn (session)
+                   (clone (:worktree session))))))
+
+(defn refused-after (route planned memory)
+  (reduce (iter planned) (clone (:refused memory))
+    (fn (refused plan)
+      (with-refused refused
+                    (:request plan)
+                    (delete-session route plan)))))
 
 (defn with-refused (refused request outcome)
   (match outcome
@@ -119,27 +143,45 @@
   (->cleanup-memory :refused (clone (:refused memory))
                     :failure-notice failure-notice/sent))
 
-(defn delete-session (route request)
-  (if (stop-pending?)
-    delete-outcome/stopped
-    (delete-listed-session route request)))
-
-(defn delete-listed-session (route request)
-  (match (command-for (:runner route)
-                      (runner-request/delete-session (clone request)))
-    ((ok command) (run-delete route request command))
-    ((err failure)
-     (refuse route request (runner-error->message failure)))))
-
-(type run-delete
-  (fn ((ref cleanup-route) (ref delete-request) command)
+(type delete-session
+  (fn ((ref cleanup-route) (ref planned-delete))
     delete-outcome))
 
-(defn run-delete (route request command)
-  (let (outcome (execute (as-str (:repo route)) command))
-    (if (successful? outcome)
-      delete-outcome/deleted
-      (refuse route request (command-detail outcome)))))
+(defn delete-session (route plan)
+  (if (stop-pending?)
+    delete-outcome/stopped
+    (delete-listed-session route plan)))
+
+(defn delete-listed-session (route plan)
+  (match (command-for (:runner route)
+                      (runner-request/delete-session (clone (:request plan))))
+    ((ok command) (run-delete route plan command))
+    ((err failure)
+     (refuse route
+             (:request plan)
+             (runner-error->message failure)))))
+
+(type run-delete
+  (fn ((ref cleanup-route) (ref planned-delete) command)
+    delete-outcome))
+
+(defn run-delete (route plan command)
+  (match (delete-result-of (:request plan)
+                           (execute (as-str (:repo route)) command))
+    (deleted delete-outcome/deleted)
+    (held-for-work (delete-unless-work route plan))
+    ((failed detail) (refuse route (:request plan) detail))))
+
+(defn delete-unless-work (route plan)
+  (let (check (check-worktree (as-str (:repo route))
+                              (clone (:worktree plan))))
+    (if (= check worktree-check/clean)
+      (delete-session route (forced plan))
+      (refuse route (:request plan) (worktree-check->text check)))))
+
+(defn forced (plan)
+  (assoc (clone plan)
+         :request (assoc (clone (:request plan)) :force delete-force/forced)))
 
 (type refuse
   (fn ((ref cleanup-route) (ref delete-request) string)
