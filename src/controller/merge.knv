@@ -23,8 +23,8 @@
                                update-branch-command)
 
 (use controller/merge-poll auto-merge-state close-item
-                           disarm-and-stop disarm-once
-                           head-change-error
+                           disarm disarm-and-stop
+                           disarm-once head-change-error
                            item-fixing-error merge-state
                            read-resume-state
                            timed-out-error)
@@ -145,8 +145,7 @@
 (defn disarm-unreadable-item (repo settings item failure)
   (match (read-item-pull-request repo settings item)
     ((ok pull-request)
-     (disarm-and-stop repo settings item
-                      (target-with-pull-request item pull-request)
+     (disarm-and-stop repo settings item pull-request
                       (clone failure)))
     ((err _) (err (clone failure)))))
 
@@ -157,16 +156,6 @@
       (if (successful? outcome)
         (parse-pull-request-number item command (:stdout outcome))
         (err (merge-command-failure item command outcome))))))
-
-(defn target-with-pull-request (item pull-request)
-  (->merge-target :id (clone item)
-                  :pull-request pull-request
-                  :head (str)
-                  :item-status merge-item-status/other
-                  :approval merge-approval/not-approved
-                  :title (str)
-                  :kind (str)
-                  :branch none))
 
 (defn parse-pull-request-number (item command text)
   (match (parse-json (as-str text))
@@ -193,21 +182,26 @@
 (defn check-fixing-merge (repo settings item target)
   (match (read-resume-state repo settings item target)
     ((err failure)
-     (disarm-and-stop repo settings item target failure))
+     (disarm-and-stop repo settings item
+                      (:pull-request target)
+                      failure))
     ((ok state)
      (check-fixing-armed repo settings item target state))))
 
 (defn check-fixing-armed (repo settings item target state)
   (match (:auto-merge state)
     (auto-merge-state/armed (disarm-and-stop repo settings
-                                             item target
+                                             item
+                                             (:pull-request target)
                                              (item-fixing-error item target)))
     (auto-merge-state/not-armed (ok merge-outcome/waiting))))
 
 (defn check-in-review-merge (repo settings item target)
   (match (read-resume-state repo settings item target)
     ((err failure)
-     (disarm-and-stop repo settings item target failure))
+     (disarm-and-stop repo settings item
+                      (:pull-request target)
+                      failure))
     ((ok state)
      (check-in-review-armed repo settings item target state))))
 
@@ -219,7 +213,8 @@
 
 (defn check-in-review-approval (repo settings item target state)
   (match (:approval target)
-    (not-approved (disarm-and-stop repo settings item target
+    (not-approved (disarm-and-stop repo settings item
+                                   (:pull-request target)
                                    (not-approved-error item target)))
     (approved (check-in-review-head repo settings item target state))))
 
@@ -233,32 +228,37 @@
 
 (defn check-in-review-head (repo settings item target state)
   (if (= (:head state) (:head target))
-    (disarm-quietly repo target)
-    (disarm-and-stop repo settings item target
+    (disarm-and-wait repo settings item (:pull-request target))
+    (disarm-and-stop repo settings item
+                     (:pull-request target)
                      (head-change-error item target state))))
 
-(defn disarm-quietly (repo target)
-  (do
-    (disarm-once repo (:pull-request target))
-    (ok merge-outcome/waiting)))
+(defn disarm-and-wait (repo settings item pull-request)
+  (match (disarm repo settings item pull-request)
+    ((err failure) (err failure))
+    ((ok _) (ok merge-outcome/waiting))))
 
 (defn check-target-approval (repo config settings item target)
   (match (:approval target)
-    (not-approved (disarm-and-stop repo settings item target
+    (not-approved (disarm-and-stop repo settings item
+                                   (:pull-request target)
                                    (not-approved-error item target)))
     (approved (check-target-state repo config settings item target))))
 
 (defn check-target-state (repo config settings item target)
   (match (read-resume-state repo settings item target)
     ((err failure)
-     (disarm-and-stop repo settings item target failure))
+     (disarm-and-stop repo settings item
+                      (:pull-request target)
+                      failure))
     ((ok state)
      (check-state-verdict repo config settings item target state))))
 
 (defn check-state-verdict (repo config settings item target state)
   (match (state-verdict-of target state)
     (merged (close-item repo settings item target))
-    (moved (disarm-and-stop repo settings item target
+    (moved (disarm-and-stop repo settings item
+                            (:pull-request target)
                             (head-change-error item target state)))
     ((open verdict)
      (check-state-timeout repo config settings item target
@@ -267,9 +267,12 @@
 (defn check-state-timeout (repo config settings item target verdict)
   (match (merge-timed-out? repo settings item target)
     ((err failure)
-     (disarm-and-stop repo settings item target failure))
+     (disarm-and-stop repo settings item
+                      (:pull-request target)
+                      failure))
     ((ok true)
-     (disarm-and-stop repo settings item target
+     (disarm-and-stop repo settings item
+                      (:pull-request target)
                       (timed-out-error item target settings)))
     ((ok false)
      (apply-state-verdict repo config settings item target
@@ -301,14 +304,16 @@
 
 (defn guard-merge-target (repo config settings item target)
   (match (:item-status target)
-    (fixing (disarm-and-stop repo settings item target
+    (fixing (disarm-and-stop repo settings item
+                             (:pull-request target)
                              (item-fixing-error item target)))
     (_ (guard-approval repo config settings item target))))
 
 (defn guard-approval (repo config settings item target)
   (match (:approval target)
     (approved (prepare-merge repo config settings item target))
-    (not-approved (disarm-and-stop repo settings item target
+    (not-approved (disarm-and-stop repo settings item
+                                   (:pull-request target)
                                    (not-approved-error item target)))))
 
 (defn prepare-merge (repo config settings item target)
