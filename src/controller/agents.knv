@@ -1,9 +1,12 @@
 (module
   "Checks that each factory role names an agent the session runner knows.")
 
-(use controller/failure ->action-failure controller-error
-                        runner-failure)
+(use controller/failure ->action-failure
+                        ->unknown-agent-failure
+                        controller-error runner-failure)
 
+(use controller/factory role)
+(use factory/types role-name)
 (use controller/process command-detail execute successful?)
 
 (use controller/runner-adapter agents-from-output
@@ -12,6 +15,10 @@
 (use controller/runner runner-request)
 
 (export check-agents)
+
+(defstruct configured-role
+  :name role-name
+  :role (option role))
 
 (defn check-agents (repo config)
   (match (agents-command config)
@@ -41,36 +48,39 @@
     (check-roles config agents)))
 
 (defn check-roles (config agents)
-  (let-try (_ (check-optional-role "manager"
-                                   (:manager-role config)
-                                   agents)
-            _ (check-role (str "worker")
-                          (:agent (:worker config))
-                          agents)
-            _ (check-role (str "reviewer")
-                          (:agent (:reviewer config))
-                          agents))
-    (check-optional-role "design_reviewer"
-                         (:design-reviewer config)
-                         agents)))
+  (reduce (configured-roles config) (ok (do))
+    (fn (checked entry) (check-next checked entry agents))))
 
-(defn check-optional-role (name role agents)
-  (match role
+(defn configured-roles (config)
+  (vec (->configured-role :name role-name/manager
+                          :role (clone (:manager-role config)))
+       (->configured-role :name role-name/worker
+                          :role (some (clone (:worker config))))
+       (->configured-role :name role-name/reviewer
+                          :role (some (clone (:reviewer config))))
+       (->configured-role :name role-name/design-reviewer
+                          :role (clone (:design-reviewer config)))))
+
+(defn check-next (checked entry agents)
+  (match checked
+    ((err failure) (err failure))
+    ((ok _) (check-entry entry agents))))
+
+(defn check-entry (entry agents)
+  (match (:role entry)
     (none (ok (do)))
-    ((some named) (check-role (str name) (:agent named) agents))))
+    ((some role)
+     (check-role (:name entry)
+                 (as-str (:agent role))
+                 agents))))
 
-(type check-role
-  (fn ((ref string)
-       (ref string)
-       (ref (vec string)))
-    (result unit controller-error)))
-
-(defn check-role (role agent agents)
+(defn check-role (name agent agents)
   (if (agent-known? agent agents)
     (ok (do))
-    (err (controller-error/unknown-agent (clone role)
-                                         (clone agent)
-                                         (clone agents)))))
+    (err (controller-error/unknown-agent (->unknown-agent-failure :role (clone
+                                                                          name)
+                                                                  :agent (str agent)
+                                                                  :known (clone agents))))))
 
 (type agent-known?
   (fn ((ref str) (ref (vec string))) bool))
