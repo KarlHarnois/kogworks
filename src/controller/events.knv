@@ -8,11 +8,11 @@
 (export ->event-log ->item-count advanced-status
         bump-fixing-count closed-status event-entry
         event-error event-error->message event-log
-        fixing-baselines fixing-count-of item-count
-        latest-id lifecycle-change parse-event-log
-        reported-status review-verdict roadmap-id-of
-        roadmap-link skipped-after skipped-event
-        skipped-event->message)
+        field-error fixing-baselines fixing-count-of
+        item-count latest-id lifecycle-change
+        parse-event-log reported-status review-verdict
+        roadmap-id-of roadmap-link roadmap-lookup
+        skipped-after skipped-event skipped-event->message)
 
 (defstruct event-log
   :entries (vec event-entry)
@@ -22,14 +22,16 @@
 
 (defstruct skipped-event
   :id (option int)
-  :reason event-error)
+  :roadmap-id (option string)
+  :reason field-error)
 
 (defenum event-error
   (json json-error)
   (missing-events)
-  (non-array-events)
+  (non-array-events))
+
+(defenum field-error
   (missing-field string)
-  (missing-change string)
   (non-text-field string)
   (non-number-field string)
   (non-object-field string))
@@ -71,8 +73,14 @@
   :count int)
 
 (defstruct roadmap-link
+  :event-id int
   :id string
-  :name string)
+  :name (option string))
+
+(defenum roadmap-lookup
+  (found string)
+  (unnamed int)
+  missing)
 
 (defstruct parsed-event
   :id int
@@ -88,7 +96,9 @@
 
 (defn roadmap-id-of (log name)
   (let (links (:roadmaps log))
-    (find-roadmap links 0 name)))
+    (match (find-roadmap links 0 name)
+      ((some id) (roadmap-lookup/found id))
+      (none (unnamed-roadmap links)))))
 
 (defn fixing-baselines (log)
   (let (entries (:entries log))
@@ -104,24 +114,33 @@
     ((some index) (replace-count counts index item))
     (none (push-count counts item))))
 
-(defn skipped-after (log event-id)
-  (collect (map (filter (:skipped log)
-                  (fn (skipped) (skipped-after? skipped event-id)))
-                (fn (skipped) (clone skipped)))))
+(type skipped-after
+  (fn ((ref event-log)
+       int
+       (ref (option string)))
+    (vec skipped-event)))
+
+(defn skipped-after (log event-id roadmap-id)
+  (-> (:skipped log)
+      (filter (fn (skipped) (skipped-wanted? skipped event-id roadmap-id)))
+      (map (fn (skipped) (clone skipped)))
+      collect))
 
 (defn skipped-event->message (skipped)
   (str (skipped-event-name (:id skipped))
        ": "
-       (event-error->message (:reason skipped))))
+       (field-error->message (:reason skipped))))
 
 (defn event-error->message (failure)
   (match failure
     ((json cause)
      (str "invalid JSON: " (json-error->message cause)))
     (missing-events (str "`events` is missing"))
-    (non-array-events (str "`events` is not an array"))
+    (non-array-events (str "`events` is not an array"))))
+
+(defn field-error->message (failure)
+  (match failure
     ((missing-field path) (str "`" path "` is missing"))
-    ((missing-change key) (str "`changes." key "` is missing"))
     ((non-text-field path) (str "`" path "` is not text"))
     ((non-number-field path) (str "`" path "` is not a number"))
     ((non-object-field path)
@@ -132,10 +151,42 @@
     ((some found) (str "event " found))
     (none (str "an event with no `id`"))))
 
+(type skipped-wanted?
+  (fn ((ref skipped-event)
+       int
+       (ref (option string)))
+    bool))
+
+(defn skipped-wanted? (skipped event-id roadmap-id)
+  (and (skipped-after? skipped event-id)
+       (skipped-roadmap? skipped roadmap-id)))
+
 (defn skipped-after? (skipped event-id)
   (match (:id skipped)
     ((some id) (> id event-id))
     (none true)))
+
+(type skipped-roadmap?
+  (fn ((ref skipped-event)
+       (ref (option string)))
+    bool))
+
+(defn skipped-roadmap? (skipped roadmap-id)
+  (match (:roadmap-id skipped)
+    ((some found) (= (some (clone found)) roadmap-id))
+    (none true)))
+
+(defn unnamed-roadmap (links)
+  (match (find-unnamed links 0)
+    ((some event-id) (roadmap-lookup/unnamed event-id))
+    (none roadmap-lookup/missing)))
+
+(defn find-unnamed (links index)
+  (cond
+    ((>= index (len links)) none)
+    ((none? (:name (at links index)))
+     (some (:event-id (at links index))))
+    (else (recur links (inc index)))))
 
 (defn parse-log-document (document)
   (let-try (items (events-array document))
@@ -212,36 +263,41 @@
     (result parsed-event skipped-event)))
 
 (defn read-event (value)
-  (match (event-id value)
-    ((ok id) (read-identified-event id value))
+  (match (object-value (clone value) (str "event"))
+    ((ok record) (read-record record))
     ((err failure)
-     (err (->skipped-event :id none :reason failure)))))
+     (err (->skipped-event :id none :roadmap-id none :reason failure)))))
 
-(defn event-id (value)
-  (let-try (record (object-value (clone value) (str "event")))
-    (int-field record "id")))
+(defn read-record (record)
+  (match (int-field record "id")
+    ((ok id) (read-identified-event id record))
+    ((err failure) (err (skipped-of none record failure)))))
 
-(defn read-identified-event (id value)
-  (match (parse-event-item id value)
+(defn read-identified-event (id record)
+  (match (parse-event-item id record)
     ((ok parsed) (ok parsed))
-    ((err failure) (unreadable-event id failure))))
+    ((err failure) (err (skipped-of (some id) record failure)))))
 
-(defn unreadable-event (id failure)
-  (match failure
-    ((missing-change _) (ok (unchanged-event id)))
-    (_ (err (->skipped-event :id (some id) :reason failure)))))
+(defn skipped-of (id record failure)
+  (->skipped-event :id id
+                   :roadmap-id (readable-roadmap record)
+                   :reason failure))
 
-(defn parse-event-item (id value)
-  (let-try (record (object-value (clone value) (str "event"))
-            type (text-field record "type")
-            roadmap (text-field record "roadmap_id"))
-    (let-try (payload (object-field record "payload")
-              changes (object-field payload "changes"))
-      (parse-change id type roadmap record changes))))
+(defn readable-roadmap (record)
+  (match (text-field record "roadmap_id")
+    ((ok roadmap) (some roadmap))
+    ((err _) none)))
+
+(defn parse-event-item (id record)
+  (let-try (type (text-field record "type")
+            roadmap (text-field record "roadmap_id")
+            payload (object-field record "payload")
+            changes (object-field payload "changes"))
+    (parse-change id type roadmap record changes)))
 
 (type parse-change
   (fn (int string string (ref json) (ref json))
-    (result parsed-event event-error)))
+    (result parsed-event field-error)))
 
 (defn parse-change (id type roadmap record changes)
   (cond
@@ -267,14 +323,17 @@
 
 (defn claimed-change (id roadmap record changes)
   (let-try (item (item-field record)
-            _status (change-new changes "status"))
-    (ok (changed-event id roadmap (lifecycle-change/claimed item)))))
+            status (change-new changes "status"))
+    (ok (known-change id roadmap
+                      (map-some status
+                        (fn (_)
+                          (lifecycle-change/claimed (clone item))))))))
 
 (defn reported-change (id roadmap record changes)
   (let-try (item (item-field record)
             status (change-new changes "status"))
     (ok (known-change id roadmap
-                      (map-some (reported-status-of status)
+                      (map-some (parsed-text status reported-status-of)
                         (fn (known)
                           (lifecycle-change/reported (clone item) known)))))))
 
@@ -289,14 +348,17 @@
 (defn review-started-change (id roadmap record changes)
   (let-try (item (item-field record)
             session (change-new changes "session"))
-    (ok (changed-event id roadmap
-                       (lifecycle-change/review-started item session)))))
+    (ok (known-change id roadmap
+                      (map-some session
+                        (fn (name)
+                          (lifecycle-change/review-started (clone item)
+                                                           name)))))))
 
 (defn reviewed-change (id roadmap record changes)
   (let-try (item (item-field record)
             verdict (change-new changes "verdict"))
     (ok (known-change id roadmap
-                      (map-some (review-verdict-of verdict)
+                      (map-some (parsed-text verdict review-verdict-of)
                         (fn (known)
                           (lifecycle-change/reviewed (clone item) known)))))))
 
@@ -312,7 +374,7 @@
   (let-try (item (item-field record)
             status (change-new changes "status"))
     (ok (known-change id roadmap
-                      (map-some (advanced-status-of status)
+                      (map-some (parsed-text status advanced-status-of)
                         (fn (known)
                           (lifecycle-change/advanced (clone item) known)))))))
 
@@ -326,14 +388,21 @@
 
 (defn head-recorded-change (id roadmap record changes)
   (let-try (item (item-field record)
-            _head (change-new changes "head_sha"))
-    (ok (changed-event id roadmap
-                       (lifecycle-change/head-recorded item)))))
+            head (change-new changes "head_sha"))
+    (ok (known-change id roadmap
+                      (map-some head
+                        (fn (_)
+                          (lifecycle-change/head-recorded (clone item))))))))
 
 (defn session-ended-change (id roadmap record changes)
   (let-try (item (item-field record)
-            reason (change-new changes "end_reason")
-            payload (object-field record "payload")
+            reason (change-new changes "end_reason"))
+    (match reason
+      ((some text) (ended-session id roadmap record item text))
+      (none (ok (unchanged-event id))))))
+
+(defn ended-session (id roadmap record item reason)
+  (let-try (payload (object-field record "payload")
             kind (text-field payload "session_kind"))
     (ended-review-session id roadmap item reason kind payload)))
 
@@ -348,9 +417,12 @@
 (defn closed-change (id roadmap record changes)
   (let-try (item (item-field record)
             status (change-new changes "status"))
-    (ok (changed-event id roadmap
-                       (lifecycle-change/closed item
-                                                (closed-status-of status))))))
+    (ok (known-change id roadmap
+                      (map-some status
+                        (fn (text)
+                          (lifecycle-change/closed (clone item)
+                                                   (closed-status-of
+                                                     text))))))))
 
 (defn closed-status-of (text)
   (cond
@@ -362,8 +434,14 @@
   (let-try (name (change-new changes "name"))
     (ok (->parsed-event :id id
                         :entry none
-                        :roadmap (some (->roadmap-link :id (str roadmap)
+                        :roadmap (some (->roadmap-link :event-id id
+                                                       :id (str roadmap)
                                                        :name name))))))
+
+(defn parsed-text (text parse)
+  (match text
+    ((some found) (parse found))
+    (none none)))
 
 (defn changed-event (id roadmap change)
   (->parsed-event :id id
@@ -384,7 +462,7 @@
   (cond
     ((>= index (len links)) none)
     ((= (:name (at links index))
-        (as-str name))
+        (some (str name)))
      (some (clone (:id (at links index)))))
     (else (recur links (inc index) name))))
 
@@ -430,21 +508,22 @@
   (let-try (found (field-of record "item_id"))
     (match (json-text found)
       ((some item) (ok item))
-      (none (err (event-error/non-text-field (str "item_id")))))))
+      (none (err (field-error/non-text-field (str "item_id")))))))
 
 (defn change-new (changes key)
-  (let-try (change (change-field changes key))
-    (text-field change "new")))
-
-(defn change-field (changes key)
   (match (json-field changes key)
-    (none (err (event-error/missing-change (str key))))
-    ((some found) (object-value found key))))
+    (none (ok none))
+    ((some found) (present-change-new found key))))
+
+(defn present-change-new (found key)
+  (let-try (change (object-value (clone found) key)
+            text (text-field change "new"))
+    (ok (some text))))
 
 (defn object-value (value path)
   (if (json-object? value)
     (ok value)
-    (err (event-error/non-object-field (str path)))))
+    (err (field-error/non-object-field (str path)))))
 
 (defn object-field (record key)
   (let-try (found (field-of record key))
@@ -454,21 +533,21 @@
   (let-try (found (field-of record key))
     (match (json-text found)
       ((some text) (ok text))
-      (none (err (event-error/non-text-field (str key)))))))
+      (none (err (field-error/non-text-field (str key)))))))
 
 (defn int-field (record key)
   (let-try (found (field-of record key))
     (match found
       ((number text) (int-text text key))
-      (_ (err (event-error/non-number-field (str key)))))))
+      (_ (err (field-error/non-number-field (str key)))))))
 
 (defn int-text (text key)
   (match (the (result int parse-int-error)
               (parse (as-str text)))
     ((ok value) (ok value))
-    ((err _) (err (event-error/non-number-field (str key))))))
+    ((err _) (err (field-error/non-number-field (str key))))))
 
 (defn field-of (record key)
   (match (json-field record key)
-    (none (err (event-error/missing-field (str key))))
+    (none (err (field-error/missing-field (str key))))
     ((some found) (ok found))))
