@@ -146,8 +146,8 @@ The controller merges at most one pull request in a pass, because each merge mov
 The controller also reads the pull request's mergeable state, before it moves a build to `merging` and on each pass for each build in `merging`. The mergeable state `CONFLICTING` comes before the merge timeout:
 
 1. The controller runs `gh pr update-branch <n>`.
-2. When the update succeeds and the head moved, the controller records the new head with `rmap pr head`, which returns the build to `in_review` for a fresh review. When the head has not moved yet, the controller reads the pull request again on the next pass. Neither case prints a line.
-3. When the update fails, the controller sends the worker session a rebase message with `ringleader send`, then moves the item to `fixing`, in that order, and prints `sent back`. If the controller stops between the two steps, the next start finds the same conflict and sends the message again.
+2. When the update succeeds, the controller reads the pull request up to 5 times, `--merge-retry-delay` apart, until the head moves. It then records the new head with `rmap pr head`, which returns the build to `in_review` for a fresh review, and prints no line. When the head has not moved after 5 reads, the controller takes step 3.
+3. When the update fails, or the head did not move, the controller sends the worker session a rebase message with `ringleader send`, then moves the item to `fixing`, in that order, and prints `sent back`. If the controller stops between the two steps, the next start finds the same conflict and sends the message again.
 
 A hand back does not stop the controller, and the controller takes the next action of another item. An item with no worker session to message fails as `refused`. The mergeable state `UNKNOWN` is not a conflict: the build waits for the next pass.
 

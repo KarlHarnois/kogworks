@@ -22,10 +22,15 @@
 
 (export resolve-conflict)
 
+(def head-reads 5)
+
 (defstruct branch-conflict
   :base string
-  :code int
-  :detail string)
+  :failure update-failure)
+
+(defenum update-failure
+  (refused int string)
+  (stalled int))
 
 (type resolve-conflict
   (fn ((ref str)
@@ -41,18 +46,35 @@
         outcome (execute-github repo command
                                 (:retry-delay-seconds settings)))
     (if (successful? outcome)
-      (record-updated-head repo settings item target)
+      (record-updated-head repo runner settings item target state)
       (hand-back repo runner settings item target
                  (->branch-conflict :base (clone (:base state))
-                                    :code (:code outcome)
-                                    :detail (command-detail outcome))))))
+                                    :failure (update-failure/refused
+                                               (:code outcome)
+                                               (command-detail outcome)))))))
 
-(defn record-updated-head (repo settings item target)
+(defn record-updated-head (repo runner settings item target state)
+  (let-try (moved (read-moved-head repo settings item target 1))
+    (match moved
+      ((some head)
+       (change-ledger repo item (record-head-command item head)))
+      (none (hand-back repo runner settings item target
+                       (->branch-conflict :base (clone (:base state))
+                                          :failure (update-failure/stalled
+                                                     head-reads)))))))
+
+(defn read-moved-head (repo settings item target read)
   (let-try (state (read-merge-state repo settings item target))
     (if (= (:head state) (:head target))
-      (ok (do))
-      (change-ledger repo item
-                     (record-head-command item (:head state))))))
+      (wait-for-head repo settings item target read)
+      (ok (some (clone (:head state)))))))
+
+(defn wait-for-head (repo settings item target read)
+  (if (>= read head-reads)
+    (ok none)
+    (do
+      (sleep (seconds (:retry-delay-seconds settings)))
+      (read-moved-head repo settings item target (inc read)))))
 
 (type hand-back
   (fn ((ref str)
@@ -100,16 +122,25 @@
 (defn rebase-message (item target conflict)
   (str "rebase: " item ": PR "
        (:pull-request target)
-       " has merge conflicts and `gh pr update-branch "
-       (:pull-request target)
-       "` exited "
-       (:code conflict)
-       (detail-suffix (:detail conflict))
+       " has merge conflicts and "
+       (update-failure->text (:failure conflict)
+                             (:pull-request target))
        ". Rebase the pull request branch on "
        (:base conflict)
        ", push it, and record"
        " a fixed report with the new head. A fresh review is needed"
        " at the new head."))
+
+(defn update-failure->text (failure pull-request)
+  (match failure
+    ((refused code detail)
+     (str "`gh pr update-branch " pull-request "` exited "
+          code
+          (detail-suffix detail)))
+    ((stalled reads)
+     (str "its head did not move in " reads
+          " reads after `gh pr update-branch " pull-request
+          "`"))))
 
 (defn detail-suffix (detail)
   (if (empty? detail)
