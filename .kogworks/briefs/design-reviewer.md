@@ -42,7 +42,7 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 4. Merge that base into the last design-reviewed head without touching the worktree with `git merge-tree --write-tree {{last-design-head}} "$base"`. The first line of its output is a tree id.
 5. If `git merge-tree` exits 0, read the repeat diff with `git diff <tree id> HEAD`.
 6. If `git merge-tree` exits 1, read `git diff {{last-design-head}} HEAD` instead. Leave out of the repeat diff every change that `git diff {{last-design-head}} "$base"` also shows.
-7. If `git merge-tree` exits with any other code, read `git diff {{last-design-head}} HEAD` and record the failure as a follow-up suggestion.
+7. If `git merge-tree` exits with any other code, read `git diff {{last-design-head}} HEAD` and record the failure as a review note.
 8. Review only the repeat diff for new design problems, with the `writing-knave` skill.
 9. Do not review the behavior against the acceptance criteria. Another reviewer owns that.
 
@@ -56,7 +56,7 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 
 **A lesser new finding on code an earlier round already saw is a follow-up suggestion.** Code an earlier round already saw is code that the repeat diff does not change. A follow-up suggestion does not change the design verdict.
 
-**NEVER reopen an owner decision or a ruling.** If a finding conflicts with an owner decision or a ruling, the conflict is a question for the manager. A conflict does not change the design verdict.
+**NEVER reopen an owner decision or a ruling.** If a finding conflicts with an owner decision or a ruling, record the conflict as a review note. A conflict does not change the design verdict.
 
 ### Earlier design findings
 
@@ -78,9 +78,15 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 
 ## Design findings
 
-**A design problem blocks the design verdict.** A follow-up suggestion and a question do not block the design verdict.
+**A design problem blocks the design verdict.** A follow-up suggestion and a review note do not block the design verdict.
 
-**Write every design problem to `{{findings-file}}` in both findings modes.** Create the directory of that file first with `mkdir -p`. For each design problem, name the source file and what to change. Leave follow-up suggestions and questions out of that file. If the write fails, name the failed write to the manager as a block in one `{{message-manager}}` message and continue.
+**A review note is any of these:**
+
+- a question for the manager that does not stop the review
+- a failed write of `{{findings-file}}`
+- a `git merge-tree` failure
+
+**Write every design problem to `{{findings-file}}` in both findings modes.** Create the directory of that file first with `mkdir -p`. For each design problem, name the source file and what to change. Leave follow-up suggestions and review notes out of that file. If the write fails, record the failed write as a review note and continue.
 
 **If no design problem stands, delete `{{findings-file}}` with `rm -f`.** An earlier design review of the same head can leave that file behind.
 
@@ -105,15 +111,17 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 
 **If no finding stands, write the findings document as `{"findings": []}`.**
 
-**NEVER send a finding to the manager by message.** The `{{message-manager}}` message is only for a question or a block. If the send exits nonzero, retry it once. If it still fails, record the design verdict and stop.
+**NEVER send a finding to the manager by message.**
+
+**Send every review note to the manager in one `{{message-manager}}` message before you record the design verdict.** Then record the design verdict. If no review note stands, send no message. If the send exits nonzero, retry it once. If it still fails, record the design verdict and stop.
 
 ## Notes and messages
 
 **Follow this section only when the findings mode is notes and messages.**
 
-**Send the design problem message before you record the design verdict.** The design problem message is one `{{message-manager}}` message to the manager with every design problem, follow-up suggestion and question. For each design problem, name the source file and what to change. If the send exits nonzero, retry it once. If it still fails, record the design verdict and stop.
+**Send the design problem message before you record the design verdict.** The design problem message is one `{{message-manager}}` message to the manager with every design problem, follow-up suggestion and review note. For each design problem, name the source file and what to change. If the send exits nonzero, retry it once. If it still fails, record the design verdict and stop.
 
-**If no design problem, follow-up suggestion or question stands, send no design problem message.**
+**If no design problem, follow-up suggestion or review note stands, send no design problem message.**
 
 ## Design verdict
 
@@ -149,6 +157,6 @@ rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}
 - NEVER decide an open question.
 - NEVER ask the user a question.
 
-**Contact the manager with one `{{message-manager}}` for a question or a block that stops the review.** Send one message and stop. If the send exits nonzero, retry it once. If it still fails, stop.
+**If a question or a block stops the review, contact the manager with one `{{message-manager}}` message and stop.** A review note does not stop the review. If the send exits nonzero, retry it once. If it still fails, stop.
 
 **When you finish, send no chat message.** The controller reads the design verdict from rmap and the design problems from `{{findings-file}}`.
