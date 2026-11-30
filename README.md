@@ -1,6 +1,6 @@
 # Kogworks
 
-Kogworks synthesizes a factory file for a repository. Its controller advances the roadmap of that repository through rmap, ringleader and GitHub.
+Kogworks synthesizes a factory file for a repository, then its controller advances the roadmap through rmap and ringleader.
 
 ## Install
 
