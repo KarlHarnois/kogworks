@@ -20,7 +20,8 @@
         event-line event-report fixing-round-for item-event
         item-review last-review-of log-progress
         remember-items report-events review-approval
-        review-outcome starting-progress)
+        review-outcome review-session review-session-of
+        starting-progress)
 
 (def fixing-round-offset (inc current-fixing-move))
 
@@ -41,7 +42,8 @@
   :merged int
   :accepted int
   :running (vec running-item)
-  :reviews (vec item-review))
+  :reviews (vec item-review)
+  :open-reviews (vec string))
 
 (defstruct item-review
   :item string
@@ -51,6 +53,10 @@
   unreviewed
   changes
   approved)
+
+(defenum review-session
+  active
+  inactive)
 
 (defn empty-progress ()
   (starting-progress 0 none (vec)))
@@ -62,7 +68,8 @@
                   :merged 0
                   :accepted 0
                   :running (vec)
-                  :reviews (vec)))
+                  :reviews (vec)
+                  :open-reviews (vec)))
 
 (type report-events
   (fn (log-progress (ref (vec item-event))
@@ -92,6 +99,15 @@
   (let (owned (collect (map items (fn (item) (clone item)))))
     (remember-items-from owned additional 0)))
 
+(defn advance-progress (progress change log-item)
+  (let (session (review-session-of progress (event-item-id change)))
+    (-> progress
+        (advance-fixing change)
+        (advance-review change)
+        (advance-close change)
+        (advance-running change session log-item)
+        (advance-review-session change))))
+
 (defn event-item-id (change)
   (match change
     ((claimed item) (str item))
@@ -114,7 +130,11 @@
     ((some found) (:outcome found))
     (none review-outcome/unreviewed)))
 
-(defn event-line (time last-review fixing-round change log-item)
+(defn review-session-of (progress item)
+  (if (contains? (:open-reviews progress) (str item))
+    review-session/active review-session/inactive))
+
+(defn event-line (time last-review fixing-round session change log-item)
   (match change
     ((claimed item) (claim-line time log-item))
     ((reported item status)
@@ -125,16 +145,9 @@
     ((advanced item status)
      (advanced-line time last-review fixing-round status
                     log-item))
-    ((head-recorded item) (head-line time log-item))
+    ((head-recorded item) (head-line time session log-item))
     ((abandoned item _session) (abandoned-line time log-item))
     ((closed item status) (closed-line time status log-item))))
-
-(defn advance-progress (progress change log-item)
-  (-> progress
-      (advance-fixing change)
-      (advance-review change)
-      (advance-close change)
-      (advance-running change log-item)))
 
 (type report-event
   (fn (event-report (ref str) (ref item-event))
@@ -147,6 +160,7 @@
         line (event-line time
                          (last-review-of progress item)
                          (fixing-round-for progress change)
+                         (review-session-of progress item)
                          change
                          (:item event)))
     (->event-report
@@ -240,10 +254,12 @@
                                  (merging-track)
                                  log-status/merging)))))
 
-(defn head-line (time log-item)
-  (some (item-line-of time log-item
-                      (review-reset-track)
-                      log-status/new-head)))
+(defn head-line (time session log-item)
+  (match session
+    (review-session/active (some (item-line-of time log-item
+                                               (review-reset-track)
+                                               log-status/new-head)))
+    (inactive none)))
 
 (defn abandoned-line (time log-item)
   (some (item-line-of time log-item
@@ -389,11 +405,13 @@
     (other progress)))
 
 (type advance-running
-  (fn (log-progress (ref lifecycle-change) (ref log-item))
+  (fn (log-progress (ref lifecycle-change)
+                    review-session
+                    (ref log-item))
     log-progress))
 
-(defn advance-running (progress change log-item)
-  (match (running-status-of change log-item)
+(defn advance-running (progress change session log-item)
+  (match (running-status-of change session log-item)
     ((some status)
      (assoc progress
             :running (set-running (:running progress)
@@ -401,7 +419,7 @@
                                   status)))
     (none progress)))
 
-(defn running-status-of (change log-item)
+(defn running-status-of (change session log-item)
   (match change
     ((claimed _) (some (claim-running-status (:kind log-item))))
     ((reported _ status)
@@ -410,9 +428,40 @@
     ((reviewed _ verdict) (verdict-running-status verdict))
     ((advanced _ status)
      (some (advanced-running-status status)))
-    ((head-recorded _) (some running-status/new-head))
+    ((head-recorded _) (head-running-status session))
     ((abandoned _ _) (some running-status/abandoned))
     ((closed _ _) none)))
+
+(defn head-running-status (session)
+  (match session
+    (review-session/active (some running-status/new-head))
+    (inactive none)))
+
+(defn advance-review-session (progress change)
+  (match change
+    ((review-started item) (open-review progress item))
+    ((reviewed item _) (close-review progress item))
+    ((abandoned item _) (close-review progress item))
+    ((closed item _) (close-review progress item))
+    (_ progress)))
+
+(defn open-review (progress item)
+  (let (open (close-review-of (:open-reviews progress) item))
+    (assoc progress
+           :open-reviews (do (push! open (clone item)) open))))
+
+(defn close-review (progress item)
+  (let (open (close-review-of (:open-reviews progress) item))
+    (assoc progress :open-reviews open)))
+
+(type close-review-of
+  (fn ((ref (vec string)) (ref string))
+    (vec string)))
+
+(defn close-review-of (open item)
+  (collect (map (filter open
+                  (fn (found) (not= found item)))
+                (fn (found) (clone found)))))
 
 (defn claim-running-status (kind)
   (match kind
