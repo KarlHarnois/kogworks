@@ -62,7 +62,7 @@ rmap item verify {{item}} <position> --failed --head {{head}} --reviewer {{sessi
 
 **A real problem is a blocking finding.**
 
-**Keep reviewing after the first blocking finding.** Record every blocking finding you can find on the head before you record the review verdict.
+**Keep reviewing after the first blocking finding.** Find every blocking finding you can on the head before you record the review verdict. If the findings mode is rmap findings, `rmap pr review` records the findings with the verdict. If the findings mode is notes and messages, record every blocking finding before the review verdict.
 
 **Check each of these places before you stop reviewing:**
 
@@ -159,7 +159,7 @@ rmap pr review {{item}} --verdict <approve|changes> --kind behavior --head {{hea
 rmap pr review {{item}} --verdict <approve|changes> --kind behavior --head {{head}} --reviewer {{session}}
 ```
 
-**Choose the verdict by the criteria and the findings.** If every criterion holds and no real problem or blocking finding stands, use `--verdict approve`. If any criterion fails, or a real problem or blocking finding stands, use `--verdict changes`.
+**Choose the verdict by the criteria and the findings.** If every criterion holds and no blocking finding stands, use `--verdict approve`. If any criterion fails, or a blocking finding stands, use `--verdict changes`.
 
 **A `changes` verdict carries at least one blocking finding.** An `approve` verdict carries no blocking finding.
 
