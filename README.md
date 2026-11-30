@@ -171,6 +171,10 @@ A turn starts at one rmap event:
 
 While `rmap next` names the same turn, the count holds, even when the session works between two checks. The count starts over at the next turn, such as a second fix round.
 
+Before it dispatches an item, the controller looks for the worker session name in the listing of the last check. A session of that name can be left over from an earlier claim of the same item, after the item went back to open. When rmap recorded that session for the same item, the controller deletes it by the rules of Session cleanup, then claims the item and starts the new session. When the worktree holds an uncommitted change or an unpushed commit, or when rmap recorded no such session for the item, the controller keeps the session, sends the manager one notice that names it and what it holds, leaves the item as it is and dispatches the next ready item.
+
+If `ringleader new` fails for a worker or a reviewer, the controller ends the session in rmap, prints a failure line for the item and moves on to the next action. It sends the manager the failure once for each session name in one run.
+
 If `ringleader restart`, `ringleader new` or `ringleader send` fails, the controller sends the manager a notice and keeps running. A failed nudge counts as the nudge. If a notice to the manager fails, the controller logs the failure. The controller sends the notice again at the next check. If one of the commands of a check fails, the controller stops. If no repo has the `--repo` path, the controller stops.
 
 The controller does not restart, start, nudge or prompt a session that is off its turn.

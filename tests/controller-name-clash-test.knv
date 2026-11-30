@@ -1,0 +1,155 @@
+(use fixtures/controller-fixture absolute-path
+                                 default-settings exit-code
+                                 prepare-repo read-text
+                                 run-controller stderr-text
+                                 write-fakes write-text)
+
+(use fixtures/worktree-fixture pushed-worktree run-shell
+                               uncommitted-change)
+
+(def no-next (str "{\"next\":[]}"))
+
+(def clashing-session "build-rm-c59c")
+
+(def fake-worktree
+  "/fake/worktrees/fake-repo/build-rm-c59c")
+
+(def no-recorded-sessions
+  (str "{\"items\":[],\"sessions\":[]}"))
+
+(def kept-notice-start
+  "ringleader send fake-manager kogworks controller could not start session `build-rm-c59c` for item `rm-c59c`: the runner already lists a session of that name, and ")
+
+(defn setup-with-work (name)
+  (let-try (root (setup name)
+            _ (run-shell (as-str root) (as-str pushed-worktree))
+            _ (run-shell (as-str root) uncommitted-change)
+            worktree (absolute-path (as-str (str root "/work")))
+            _ (point-at-worktree root worktree)
+            _ (write-text (as-str (str root "/held-deletes"))
+                          (as-str (str clashing-session "\n"))))
+    (ok root)))
+
+(defn setup (name)
+  (let (root (str "target/knave/controller-tests/" name))
+    (let-try (_ (prepare-repo (as-str root))
+              ready (read-text "tests/fixtures/rmap/ready-clash.json")
+              _ (write-fakes (as-str root)
+                             (default-settings (clone no-next) ready))
+              _ (copy-fixture root "rmap/export-clash.json" "export.json")
+              _ (copy-fixture root
+                              "ringleader/sessions-clash.json"
+                              "sessions.json")
+              _ (write-text (as-str (str root "/repo-name")) "fake-repo"))
+      (ok root))))
+
+(defn point-at-worktree (root worktree)
+  (let-try (sessions (read-text (as-str (str root "/sessions.json"))))
+    (write-text (as-str (str root "/sessions.json"))
+                (as-str (-> sessions as-str
+                            (split fake-worktree)
+                            collect
+                            (join (as-str worktree)))))))
+
+(defn copy-fixture (root fixture target)
+  (let-try (text (read-text (as-str (str "tests/fixtures/" fixture))))
+    (write-text (as-str (str root "/" target))
+                (as-str text))))
+
+(defn run-once (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--once"))))
+
+(defn run-passes (root)
+  (do
+    (unwrap-ok (write-fakes (as-str root)
+                            (assoc (default-settings (clone no-next)
+                                                     (unwrap-ok (read-text "tests/fixtures/rmap/ready-clash.json")))
+                                   :stop-after 3)))
+    (run-controller (as-str (str root "/bin"))
+                    (as-str (str root "/repo"))
+                    (vec (str "--poll")
+                         (str "0")
+                         (str "--session-check")
+                         (str "0")))))
+
+(defn runner-lines (root prefix)
+  (-> (sequence-text root)
+      as-str lines
+      (filter (fn (line) (starts-with? line prefix)))
+      (map (fn (line) (str line)))
+      collect))
+
+(defn sequence-text (root)
+  (match (read-text (as-str (str root "/sequence")))
+    ((ok text) text)
+    ((err _) (str))))
+
+(defn clash-lines (root)
+  (-> (sequence-text root)
+      as-str lines
+      (filter (fn (line) (contains? line clashing-session)))
+      (map (fn (line)
+             (str (at (collect (split line " --repo")) 0))))
+      collect))
+
+(deftest deletes-an-empty-session-of-the-same-item-and-starts-the-new-one
+  (let (root (unwrap-ok (setup "clash-empty")))
+    (assert (= (exit-code (unwrap-ok (run-once root)))
+               0))
+    (assert (= (clash-lines root)
+               (vec (str "ringleader delete build-rm-c59c")
+                    (str "rmap item claim rm-c59c --session build-rm-c59c --branch build-rm-c59c")
+                    (str "ringleader new --name build-rm-c59c"))))
+    (assert (= (runner-lines root "ringleader send") (vec)))))
+
+(deftest keeps-a-session-with-work-and-moves-on-to-the-next-item
+  (let (root (unwrap-ok (setup-with-work "clash-work")))
+    (assert (= (exit-code (unwrap-ok (run-once root)))
+               0))
+    (assert (= (runner-lines root "ringleader delete")
+               (vec (str "ringleader delete build-rm-c59c"))))
+    (assert (= (runner-lines root "rmap item claim rm-c59c") (vec)))
+    (assert (= (len (runner-lines
+                      root
+                      "rmap item claim rm-bf02 --session build-rm-bf02"))
+               1))))
+
+(deftest tells-the-manager-what-the-kept-session-holds
+  (let (root (unwrap-ok (setup-with-work "clash-work-notice")))
+    (unwrap-ok (run-once root))
+    (let (worktree (unwrap-ok (absolute-path (as-str (str root "/work")))))
+      (assert (= (runner-lines root "ringleader send")
+                 (vec (str kept-notice-start
+                           "its worktree `" worktree
+                           "` has 1 uncommitted change; it keeps the session and leaves the item as it is.")))))))
+
+(deftest tells-the-manager-once-of-a-session-it-keeps
+  (let (root (unwrap-ok (setup-with-work "clash-work-once")))
+    (let (output (unwrap-ok (run-passes root)))
+      (assert (contains? (stderr-text output) "poll limit"))
+      (assert (= (len (runner-lines root kept-notice-start)) 1))
+      (assert (= (len (runner-lines root "ringleader delete build-rm-c59c"))
+                 1))
+      (assert (= (runner-lines root "rmap item claim rm-c59c") (vec))))))
+
+(deftest keeps-a-session-that-rmap-did-not-record-for-the-item
+  (let (root (unwrap-ok (setup "clash-unrecorded")))
+    (unwrap-ok (write-text (as-str (str root "/export.json"))
+                           (as-str no-recorded-sessions)))
+    (assert (= (exit-code (unwrap-ok (run-once root)))
+               0))
+    (assert (= (runner-lines root "ringleader delete") (vec)))
+    (assert (= (runner-lines root "ringleader send")
+               (vec (str kept-notice-start
+                         "rmap recorded no session of that name for the item; it keeps the session and leaves the item as it is."))))))
+
+(deftest starts-a-session-whose-name-the-runner-does-not-list
+  (let (root (unwrap-ok (setup "clash-unlisted")))
+    (unwrap-ok (write-text (as-str (str root "/sessions.json"))
+                           "{\"result\":{\"sessions\":[]}}"))
+    (unwrap-ok (run-once root))
+    (assert (= (clash-lines root)
+               (vec (str "rmap item claim rm-c59c --session build-rm-c59c --branch build-rm-c59c")
+                    (str "ringleader new --name build-rm-c59c"))))))

@@ -16,7 +16,10 @@
 (use controller/delivery-send ->delivery-route
                               deliver-notices)
 
-(use controller/dispatch dispatch)
+(use controller/dispatch dispatch worker-session-name)
+
+(use controller/name-clash ->start-guard check-session-name
+                           name-clash start-guard)
 
 (use controller/failure ->action-failure ->failure-report
                         ->manager-contact command-effect
@@ -150,7 +153,8 @@
 (defstruct action-progress
   :outcome pass-outcome
   :items (vec log-item)
-  :last-line last-line)
+  :last-line last-line
+  :kept (vec string))
 
 (defstruct held-output
   :items (vec log-item)
@@ -428,7 +432,8 @@
                                :notices (vec)
                                :watch (->session-watch :checked-at none
                                                        :watched (vec)
-                                                       :cleanup (fresh-cleanup-memory))
+                                                       :cleanup (fresh-cleanup-memory)
+                                                       :listing none)
                                :progress (clone (:progress opening))
                                :roadmap-scope scope
                                :quiet (quiet-after-line (heard-at 0)
@@ -706,7 +711,8 @@
             :watch (->session-watch
                      :checked-at (some now)
                      :watched (clone (:watched restarted))
-                     :cleanup (clean-sessions cleanup view (:cleanup watch)))
+                     :cleanup (clean-sessions cleanup view (:cleanup watch))
+                     :listing (some (clone view)))
             :last-line (clone (:last-line restarted)))))))
 
 (type session-route-of
@@ -785,15 +791,16 @@
                              notices lines)
           manager (configured-manager config)
           delivered (deliver-due-notices repo config settings lines now))
-      (with-notices (with-earlier-items
-                      (sent-back-output merged)
-                      (continue-from-next
-                        repo config manager settings lines
-                        (clone (:skip-ids merged))))
-                    (assoc sent
-                           :last-line (later-line (clone (:last-line sent))
-                                                  delivered))
-                    checked))))
+      (with-notices
+        (with-earlier-items (sent-back-output merged)
+                            (continue-from-next
+                              repo config manager settings
+                              (start-guard-of repo config settings checked)
+                              lines
+                              (clone (:skip-ids merged))))
+        (assoc sent
+               :last-line (later-line (clone (:last-line sent)) delivered))
+        checked))))
 
 (defn pass-clock (config)
   (map-err (read-clock)
@@ -841,7 +848,8 @@
     ((ok actions)
      (ok (->pass-progress :outcome (clone (:outcome actions))
                           :notices (clone (:notices sent))
-                          :watch (clone (:watch checked))
+                          :watch (with-kept-sessions (clone (:watch checked))
+                                                     (:kept actions))
                           :items (clone (:items actions))
                           :marks (->pass-marks
                                    :session-line (clone (:last-line checked))
@@ -850,32 +858,58 @@
                                    :event-line last-line/silent))))
     ((err report) (err report))))
 
+(type with-kept-sessions
+  (fn (session-watch (ref (vec string)))
+    session-watch))
+
+(defn with-kept-sessions (watch kept)
+  (let (refused (clone (:refused (:cleanup watch))))
+    (for-each (iter kept)
+      (fn (session)
+        (push! refused (clone session))))
+    (assoc (clone watch)
+           :cleanup (assoc (clone (:cleanup watch)) :refused refused))))
+
+(type start-guard-of
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref checked-sessions))
+    start-guard))
+
+(defn start-guard-of (repo config settings checked)
+  (->start-guard :cleanup (cleanup-route-of repo config settings)
+                 :listing (clone (:listing (:watch checked)))
+                 :refused (clone (:refused (:cleanup (:watch checked))))))
+
 (type continue-from-next
   (fn ((ref str)
        (ref factory-config)
        (option manager-contact)
        (ref controller-settings)
+       (ref start-guard)
        (ref (vec next-line))
        (vec string))
     (result action-progress failure-report)))
 
-(defn continue-from-next (repo config manager settings lines skipped)
+(defn continue-from-next (repo config manager settings guard lines skipped)
   (let (actions (controller-actions-skipping lines skipped))
     (loop (index 0
            passed skipped
            held (->held-output :items (vec) :last-line last-line/silent))
       (let (outcome (action-outcome-at repo config
                                        (clone manager)
-                                       settings
+                                       settings guard
                                        (clone passed)
                                        actions index))
         (if (held-outcome? (ref outcome))
           (recur (inc index)
                  (with-unique-id passed (:item (at actions index)))
                  (with-held-output held (ref outcome)))
-          (with-earlier-items
-            held
-            (finish-actions repo config manager settings passed outcome)))))))
+          (with-earlier-items held
+                              (finish-actions
+                                repo config manager settings
+                                guard passed outcome)))))))
 
 (type with-held-output
   (fn (held-output (ref (option (result action-progress failure-report))))
@@ -912,11 +946,12 @@
     (fn (items item)
       (do (push! items (clone item)) items))))
 
-(defn action-outcome-at (repo config manager settings skipped actions index)
+(defn action-outcome-at (repo config manager settings guard
+                              skipped actions index)
   (if (>= index (len actions))
     none
     (some (settled-action-outcome repo config manager
-                                  settings skipped
+                                  settings guard skipped
                                   (at actions index)))))
 
 (defn held-outcome? (outcome)
@@ -927,65 +962,117 @@
 (defn held? (outcome)
   (match outcome (pass-outcome/held true) (_ false)))
 
-(defn finish-actions (repo config manager settings skipped outcome)
+(defn finish-actions (repo config manager settings guard skipped outcome)
   (match outcome
     ((some progress) progress)
-    (none (run-ready repo config manager settings skipped))))
+    (none (run-ready repo config manager settings guard skipped))))
 
-(defn settled-action-outcome (repo config manager settings skipped action)
+(defn settled-action-outcome (repo config manager settings guard skipped action)
   (let (outcome (take-controller-action repo config
                                         (clone manager)
                                         settings action))
-    (settle-refusal repo config manager settings skipped
-                    action outcome)))
+    (settle-refusal repo config manager settings guard
+                    skipped action outcome)))
 
 (type settle-refusal
   (fn ((ref str)
        (ref factory-config)
        (option manager-contact)
        (ref controller-settings)
+       (ref start-guard)
        (vec string)
        (ref item-action)
        (result action-progress failure-report))
     (result action-progress failure-report)))
 
-(defn settle-refusal (repo config manager settings skipped action outcome)
+(defn settle-refusal (repo config manager settings guard skipped action outcome)
   (match outcome
     ((ok done) (ok done))
     ((err report)
-     (settle-failure repo config manager settings skipped
-                     action report))))
+     (settle-failure repo config manager settings guard
+                     skipped action report))))
 
-(defn settle-failure (repo config manager settings skipped action report)
+(defn settle-failure (repo config manager settings guard skipped action report)
+  (match (failed-start-session (:error report))
+    ((some session)
+     (skip-failed-start repo config manager settings guard
+                        skipped action report session))
+    (none (settle-other-failure repo config manager settings
+                                guard skipped action
+                                report))))
+
+(defn settle-other-failure (repo config manager settings
+                                 guard skipped action
+                                 report)
   (if (stale-read? (:error report))
-    (recheck-stale-read repo config manager settings skipped
-                        action report)
+    (recheck-stale-read repo config manager settings guard
+                        skipped action report)
     (err report)))
 
-(defn recheck-stale-read (repo config manager settings skipped action report)
+(defn failed-start-session (failure)
+  (match failure
+    ((start-failed start) (some (clone (:session start))))
+    (_ none)))
+
+(defn skip-failed-start (repo config manager settings guard
+                              skipped action report session)
+  (do
+    (tell-manager-once repo manager guard session
+                       (:error report))
+    (print-failure repo
+                   (:remote settings)
+                   (manager-session manager)
+                   (:error report))
+    (with-kept session
+               (continue-after-skip repo config manager
+                                    settings guard
+                                    (with-unique-id skipped (:item action))))))
+
+(defn tell-manager-once (repo manager guard session failure)
+  (if (told-before? guard session)
+    (do)
+    (send-to-manager repo manager (error->message failure))))
+
+(defn told-before? (guard session)
+  (any? (iter (:refused guard))
+    (fn (told) (= told session))))
+
+(defn continue-after-skip (repo config manager settings guard skipped)
   (match (poll-next repo config)
     ((err failure)
      (err (->failure-report :manager manager :error failure)))
     ((ok lines)
-     (drop-stale-action repo config manager settings skipped
-                        action report lines))))
+     (continue-from-next repo config manager settings guard
+                         (ref lines)
+                         skipped))))
+
+(defn recheck-stale-read (repo config manager settings guard
+                               skipped action report)
+  (match (poll-next repo config)
+    ((err failure)
+     (err (->failure-report :manager manager :error failure)))
+    ((ok lines)
+     (drop-stale-action repo config manager settings guard
+                        skipped action report lines))))
 
 (type drop-stale-action
   (fn ((ref str)
        (ref factory-config)
        (option manager-contact)
        (ref controller-settings)
+       (ref start-guard)
        (vec string)
        (ref item-action)
        failure-report
        (vec next-line))
     (result action-progress failure-report)))
 
-(defn drop-stale-action (repo config manager settings
+(defn drop-stale-action (repo config manager settings guard
                               skipped action report lines)
   (if (lists-action? lines action)
     (err report)
-    (continue-from-next repo config manager settings lines
+    (continue-from-next repo config manager settings guard
+                        lines
                         (with-unique-id skipped (:item action)))))
 
 (type take-controller-action
@@ -1036,7 +1123,8 @@
                                                  (:target started))
                                                :hand-back (started-hand-back (:outcome
                                                                                started))))
-                            :last-line last-line/silent)))
+                            :last-line last-line/silent
+                            :kept (vec))))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))))
 
@@ -1124,14 +1212,16 @@
 (defn held-progress (mark)
   (->action-progress :outcome pass-outcome/held
                      :items (vec)
-                     :last-line mark))
+                     :last-line mark
+                     :kept (vec)))
 
 (defn conflict-progress (item target resolution)
   (->action-progress :outcome pass-outcome/held
                      :items (vec (assoc (merge-log-item (clone item) target)
                                         :hand-back (resolution-hand-back
                                                      resolution)))
-                     :last-line last-line/silent))
+                     :last-line last-line/silent
+                     :kept (vec)))
 
 (defn start-gated-review (repo config manager action start)
   (match start
@@ -1161,7 +1251,8 @@
 (defn carried-progress ()
   (->action-progress :outcome pass-outcome/dispatched
                      :items (vec)
-                     :last-line last-line/silent))
+                     :last-line last-line/silent
+                     :kept (vec)))
 
 (defn start-review-report (repo config manager action mode)
   (review-report manager action
@@ -1185,27 +1276,59 @@
                                        (clone (:pr (:detail result)))
                                        (clone (:head (:detail result)))
                                        (review-approval mode)))
-                         :last-line last-line/silent)))
+                         :last-line last-line/silent
+                         :kept (vec))))
 
 (defn out-of-scope-report (config manager action)
   (err (->failure-report :manager manager
                          :error (out-of-scope-error config action))))
 
-(defn run-ready (repo config manager settings skipped)
+(defn run-ready (repo config manager settings guard skipped)
   (match (poll-ready repo config)
     ((err failure)
      (err (->failure-report :manager manager :error failure)))
     ((ok items)
-     (dispatch-first repo config manager settings skipped items))))
+     (dispatch-first repo config manager settings guard
+                     skipped items))))
 
-(defn dispatch-first (repo config manager settings skipped items)
+(defn dispatch-first (repo config manager settings guard skipped items)
   (match (first-dispatch-skipping items skipped)
     (none (ok (idle-progress)))
     ((some item)
-     (let (outcome (dispatch-ready repo config (clone manager) item))
-       (settle-refusal repo config manager settings skipped
-                       (dispatch-action item)
-                       outcome)))))
+     (dispatch-unless-kept repo config manager settings
+                           guard skipped items item))))
+
+(defn dispatch-unless-kept (repo config manager settings
+                                 guard skipped items item)
+  (match (check-session-name guard
+                             (as-str (:id item))
+                             (as-str (worker-session-name item)))
+    (start (dispatch-checked repo config manager settings
+                             guard skipped item))
+    ((kept session)
+     (with-kept session
+                (dispatch-first repo config manager settings
+                                guard
+                                (with-unique-id skipped (:id item))
+                                items)))
+    (held (dispatch-first repo config manager settings guard
+                          (with-unique-id skipped (:id item))
+                          items))
+    (stopped (ok (idle-progress)))))
+
+(defn dispatch-checked (repo config manager settings guard skipped item)
+  (let (outcome (dispatch-ready repo config (clone manager) item))
+    (settle-refusal repo config manager settings guard
+                    skipped
+                    (dispatch-action item)
+                    outcome)))
+
+(defn with-kept (session result)
+  (map-ok result
+    (fn (progress)
+      (let (kept (clone (:kept progress)))
+        (push! kept session)
+        (assoc progress :kept kept)))))
 
 (defn dispatch-action (item)
   (->item-action :item (clone (:id item))
@@ -1214,14 +1337,16 @@
 (defn idle-progress ()
   (->action-progress :outcome pass-outcome/idle
                      :items (vec)
-                     :last-line last-line/silent))
+                     :last-line last-line/silent
+                     :kept (vec)))
 
 (defn dispatch-ready (repo config manager item)
   (match (dispatch repo config item)
     ((ok _)
      (ok (->action-progress :outcome pass-outcome/dispatched
                             :items (readable-log-items repo (:id item))
-                            :last-line last-line/silent)))
+                            :last-line last-line/silent
+                            :kept (vec))))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))))
 

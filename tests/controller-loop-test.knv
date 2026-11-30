@@ -157,6 +157,12 @@
                      args
                      (as-str (repo-of root))))
 
+(defn sequence-lines (root prefix)
+  (-> (sequence-text root)
+      as-str lines
+      (filter (fn (line) (starts-with? line prefix)))
+      count))
+
 (defn sequence-text (root)
   (unwrap-ok (read-text (as-str (str root "/sequence")))))
 
@@ -175,12 +181,12 @@
   (let (repo (absolute-repo-of root))
     (str (dispatch-actions root)
          "rmap session end build-rm-0001 --reason abandoned\n"
-         "rmap item show rm-0001 --json\n"
          (send-line (str "dispatch: rm-0001: `ringleader new --name build-rm-0001 --repo "
                          repo
                          " --agent fake-agent --prompt <filled brief>` "
                          "exited 4: cannot start session"))
-         (str "rmap item show rm-0001 --json\n"))))
+         "rmap item show rm-0001 --json\n"
+         (next-line (str "fake-roadmap")))))
 
 (defn dispatch-sequence (root)
   (dispatch-sequence-for root
@@ -235,8 +241,7 @@
   (let (repo (absolute-repo-of root))
     (str (review-sequence root)
          "rmap session end " review-session
-         " --reason abandoned\n" "rmap item show "
-         review-item " --json\n"
+         " --reason abandoned\n"
          (send-line (str "review: " review-item
                          ": `ringleader new --name "
                          review-session " --repo " repo
@@ -244,7 +249,8 @@
                          " --base-branch " review-branch
                          " --prompt <filled brief>` "
                          "exited 4: cannot start session"))
-         "rmap item show " review-item " --json\n")))
+         "rmap item show " review-item " --json\n"
+         (next-line (str "fake-roadmap")))))
 
 (defn review-sequence (root)
   (str (review-preface) (reviewer-start-line root)))
@@ -504,7 +510,7 @@
                       "branch=design-rm-design "
                       "base=main\n"))))))
 
-(deftest ends-the-session-when-ringleader-new-fails
+(deftest ends-the-session-and-moves-on-when-ringleader-new-fails
   (let (root (unwrap-ok (setup "new-fails"
                                (assoc (default-settings (clone ignored-next)
                                                         (clone build-ready))
@@ -512,24 +518,27 @@
                                       :new-error (str
                                                    "cannot start session")))))
     (let (output (unwrap-ok (run root (vec (str "--once")))))
-      (assert (= (exit-code output) 1))
-      (assert (= (sequence-text root) (new-failure-sequence root)))
+      (assert (= (exit-code output) 0))
+      (assert (starts-with? (as-str (sequence-text root))
+                            (as-str (new-failure-sequence root))))
+      (assert (contains? (sequence-text root)
+                         "rmap item claim rm-0002 --session build-rm-0002"))
       (assert (contains? (stderr-text output) "building"))
-      (assert (contains? (stderr-text output) "cannot start session")))))
+      (assert (contains? (stderr-text output) "cannot start session"))
+      (assert (not (contains? (stderr-text output) "controller stopped"))))))
 
 (deftest reports-a-failed-event-log-read-on-the-stop-path
-  (let (root (unwrap-ok (setup "new-fails-log-fails"
+  (let (root (unwrap-ok (setup "claim-fails-log-fails"
                                (assoc (default-settings (clone ignored-next)
                                                         (clone build-ready))
-                                      :new-exit 4
-                                      :new-error (str
-                                                   "cannot start session")))))
+                                      :claim-exit 4
+                                      :claim-error (str "cannot claim")))))
     (unwrap-ok (write-text (as-str (str root "/log-fail-later")) ""))
     (let (output (unwrap-ok (run root (vec (str "--once")))))
       (assert (= (exit-code output) 1))
       (assert (contains? (stderr-text output) "controller  log failed"))
       (assert (contains? (stderr-text output) "log refused later"))
-      (assert (contains? (stderr-text output) "cannot start session"))
+      (assert (contains? (stderr-text output) "cannot claim"))
       (assert (contains? (stderr-text output) "controller stopped")))))
 
 (deftest explains-the-empty-track-of-an-unreadable-failed-item
@@ -542,7 +551,7 @@
     (unwrap-ok (write-text (as-str (str root "/show-fail")) ""))
     (let (output (unwrap-ok (run root (vec (str "--once"))))
           text (stderr-text output))
-      (assert (= (exit-code output) 1))
+      (assert (= (exit-code output) 0))
       (assert (contains?
                 text
                 "rm-0001                            failed       rm-0001"))
@@ -586,7 +595,7 @@
                                       :new-error (str
                                                    "cannot start session")))))
     (let (output (unwrap-ok (run-colored root (vec (str "--once")))))
-      (assert (= (exit-code output) 1))
+      (assert (= (exit-code output) 0))
       (assert (stderr-has? output
                            (str "\u{1b}]8;;https://github.com/fake-owner/fake-repo/pull/12"
                                 "\u{1b}\\")))
@@ -639,10 +648,25 @@
                                       :new-error (str
                                                    "cannot start session")))))
     (let (output (unwrap-ok (run root (vec (str "--once")))))
-      (assert (= (exit-code output) 1))
-      (assert (= (sequence-text root) (review-new-failure-sequence root)))
+      (assert (= (exit-code output) 0))
+      (assert (starts-with? (as-str (sequence-text root))
+                            (as-str (review-new-failure-sequence root))))
       (assert (contains? (stderr-text output) "cannot start session"))
       (assert (stderr-has? output (str "#12  build-rm-0009 @ abcdef0"))))))
+
+(deftest tells-the-manager-once-of-a-review-start-that-keeps-failing
+  (let (root (unwrap-ok (setup "review-new-fails-twice"
+                               (assoc (review-settings (next-with (str "review")
+                                                                  review-item))
+                                      :new-exit 4
+                                      :new-error (str "cannot start session")
+                                      :stop-after 3))))
+    (let (output (unwrap-ok (run root
+                                 (vec (str "--poll") (str "0")))))
+      (assert (contains? (stderr-text output) "poll limit"))
+      (assert (> (sequence-lines root "ringleader new") 1))
+      (assert (= (sequence-lines root "ringleader send fake-manager review:")
+                 1)))))
 
 (deftest stops-when-the-item-detail-is-missing
   (let (root (unwrap-ok (setup "review-no-pull"
