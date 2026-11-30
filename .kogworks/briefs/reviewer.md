@@ -12,6 +12,14 @@
 1. Invoke the `reviewing-prs` skill first.
 2. Read the description and acceptance criteria with `rmap item show {{item}}`.
 3. Read `AGENTS.md`.
+4. Choose the findings mode with `rmap pr review --help`.
+
+## Findings mode
+
+**The findings mode is how this review records its findings.** Run `rmap pr review --help` before you review.
+
+- If the help lists `--findings`, the findings mode is rmap findings. Follow the section Rmap findings.
+- Otherwise, the findings mode is notes and messages. Follow the section Notes and messages.
 
 ## Review
 
@@ -46,11 +54,13 @@ rmap item verify {{item}} <position> --failed --head {{head}} --reviewer {{sessi
 - a broken repository rule
 - a wrong test or no test for a criterion
 
-**A nitpick is a style, wording or naming issue that does not break the work.** A nitpick does not force the verdict `changes`. When only nitpicks remain, record the verdict `approve` and list the nitpicks in one `{{message-manager}}` message.
+**A nitpick is a style, wording or naming issue that does not break the work.** A nitpick does not force the verdict `changes`.
 
-**A finding about code the pull request did not touch is a follow-up suggestion.** Send the follow-up suggestion to the manager with one `{{message-manager}}` before the review verdict. A follow-up suggestion does not change the verdict. If the send exits nonzero, retry it once. If it still fails, re-run the last criterion verdict with the same `--met` or `--failed`. Put the findings and the send failure in the re-run's `--note`. Record the review verdict either way.
+**A finding about code the pull request did not touch is a follow-up suggestion.** A follow-up suggestion does not change the verdict.
 
 **Anything that makes the code or the brief under review not work as intended is blocking.** A blocking finding stands even when no acceptance criterion names it. NEVER notice a defect and approve anyway.
+
+**A real problem is a blocking finding.**
 
 **Keep reviewing after the first blocking finding.** Record every blocking finding you can find on the head before you record the review verdict.
 
@@ -61,12 +71,48 @@ rmap item verify {{item}} <position> --failed --head {{head}} --reviewer {{sessi
 - each error path and each stop path
 - each input format the change reads
 
+**If a criterion already has a verdict, run `rmap item verify` for that criterion again with the whole note.** The latest verdict on a criterion counts.
+
+## Rmap findings
+
+**Follow this section only when the findings mode is rmap findings.** The manager reads every finding only from rmap.
+
+**The findings document is `target/scratch/{{session}}-findings.json`.** Create its directory with `mkdir -p target/scratch`. Write the findings document in this format:
+
+```json
+{"findings": [{"kind": "blocking", "text": "<what is wrong and what to change>", "file": "src/x.knv", "line": 12}]}
+```
+
+**Write every finding as one entry of the findings document.** Every finding is a blocking finding, a nitpick or a follow-up suggestion.
+
+| Finding | `kind` |
+| --- | --- |
+| blocking finding | `blocking` |
+| nitpick | `non-blocking` |
+| follow-up suggestion | `non-blocking` |
+
+**Give every finding a `text` that is not blank.** If the finding has a place in the code, give its `file`, and MAY give its `line`. NEVER give a `line` without a `file`.
+
+**If a finding makes an acceptance criterion fail, record that criterion as `--failed`.** Write that finding as a `blocking` finding too.
+
+**A criterion note states only why that criterion is met or failed.** NEVER write a `BLOCKING:` sentence in a criterion note.
+
+**If no finding stands, write the findings document as `{"findings": []}`.**
+
+**NEVER send a finding to the manager by message.** The `{{message-manager}}` message is only for a question or a block.
+
+## Notes and messages
+
+**Follow this section only when the findings mode is notes and messages.**
+
+**When only nitpicks remain, record the verdict `approve` and list the nitpicks in one `{{message-manager}}` message.**
+
+**Send the follow-up suggestion to the manager with one `{{message-manager}}` before the review verdict.** If the send exits nonzero, retry it once. If it still fails, re-run the last criterion verdict with the same `--met` or `--failed`. Put the findings and the send failure in the re-run's `--note`. Record the review verdict either way.
+
 **Record in rmap every finding that forces the verdict `changes`, before you record the review verdict.** The manager reads these findings only from rmap.
 
 - If the finding makes an acceptance criterion fail, record that criterion as `--failed`. State the finding in the `--note` of that criterion.
 - Otherwise, state the finding in the `--note` of the last acceptance criterion, in a sentence that starts with `BLOCKING:`. Keep the verdict that the evidence for that criterion gives.
-
-**If the criterion already has a verdict, run `rmap item verify` for that criterion again with the whole note.** The latest verdict on a criterion counts.
 
 ## Rulings
 
@@ -99,7 +145,15 @@ rmap ruling list --item {{item}}
 
 ## Review verdict
 
-**Record the review LAST, after every criterion verdict.** `rmap pr review` ends the live review session. Run:
+**Record the review LAST, after every criterion verdict.** `rmap pr review` ends the live review session.
+
+**If the findings mode is rmap findings, run:**
+
+```sh
+rmap pr review {{item}} --verdict <approve|changes> --kind behavior --head {{head}} --reviewer {{session}} --findings target/scratch/{{session}}-findings.json
+```
+
+**If the findings mode is notes and messages, run:**
 
 ```sh
 rmap pr review {{item}} --verdict <approve|changes> --kind behavior --head {{head}} --reviewer {{session}}
@@ -107,9 +161,13 @@ rmap pr review {{item}} --verdict <approve|changes> --kind behavior --head {{hea
 
 **Choose the verdict by the criteria and the findings.** If every criterion holds and no real problem or blocking finding stands, use `--verdict approve`. If any criterion fails, or a real problem or blocking finding stands, use `--verdict changes`.
 
+**A `changes` verdict carries at least one blocking finding.** An `approve` verdict carries no blocking finding.
+
+**If rmap refuses the review, fix the findings document or the verdict as the error says and rerun `rmap pr review`.** A refused review writes nothing and leaves the review session live. If rmap still refuses after two reruns, send the refusal to the manager as a block and stop.
+
 ## Limits
 
-- Change nothing.
+- Change no file except the findings document.
 - Open no pull request.
 - Post no GitHub review.
 - NEVER merge a pull request.
