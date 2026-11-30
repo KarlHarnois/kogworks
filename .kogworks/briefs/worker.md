@@ -59,7 +59,7 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 
 ## Real output
 
-**If the change reads the output of `rmap`, `gh` or `ringleader`, check the change against real output of that command.** Run the check before the done or fixed report.
+**If the change reads the output of `rmap`, `gh` or `{{runner}}`, check the change against real output of that command.** Run the check before the done or fixed report.
 
 **If the change reads rmap output, check the change against a scratch ledger.**
 
@@ -70,7 +70,7 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 
 **NEVER run an rmap command for this check without `--db target/scratch/<name>.db`:** without `--db`, the command writes to the repository's own ledger.
 
-**If the change reads `gh` or `ringleader` output, capture a real sample of that output under `target/scratch/`.** Capture the sample with a command that changes no pull request and no session. If no real sample can be captured, state why in the report body.
+**If the change reads `gh` or `{{runner}}` output, capture a real sample of that output under `target/scratch/`.** Capture the sample with a command that changes no pull request and no session. If no real sample can be captured, state why in the report body.
 
 **Build each test fixture from captured real output.** NEVER write a fixture from the format the change expects.
 
