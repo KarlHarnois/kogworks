@@ -22,7 +22,7 @@
                         failure-report manager-contact)
 
 (use controller/factory factory-config read-factory
-                        read-manager read-runner role)
+                        read-manager read-runner)
 
 (use controller/fields field-error->message)
 
@@ -43,7 +43,6 @@
                            print-events print-failure
                            print-replay print-signal-stop
                            print-start print-stop
-                           print-stop-raised
                            printed-progress
                            readable-log-items
                            review-log-item
@@ -81,12 +80,12 @@
 
 (use controller/remote read-remote)
 (use controller/approval-carry carry-approval carry-outcome)
-(use controller/item item-detail)
+(use controller/item item-detail review-kind)
 
-(use controller/review design-gate design-review-gate
-                       review-approval review-mode show-item
-                       start-design-review start-review
-                       start-review-with-detail)
+(use controller/review design-seat review-approval
+                       review-mode show-item start-review
+                       start-review-with-detail
+                       start-review-with-role)
 
 (use controller/review-gate check-review-gate review-gate)
 
@@ -162,7 +161,7 @@
 (defenum review-start
   (review item-detail)
   verify
-  (design role item-detail))
+  (design item-detail))
 
 (defenum pass-outcome
   dispatched
@@ -757,7 +756,8 @@
 (defn merge-still-listed? (lines refusal)
   (lists-action? lines
                  (->item-action :item (clone (:item refusal))
-                                :kind action-kind/merge)))
+                                :kind action-kind/merge
+                                :review-kind none)))
 
 (defn pass-next (repo config)
   (map-err (poll-next repo config)
@@ -995,57 +995,35 @@
 
 (defn take-controller-action (repo config manager settings action)
   (match (:kind action)
-    (review (carry-or-review repo config manager settings action))
+    (review (review-of-kind repo config manager settings action))
     (verify (gated-review-report repo config manager
                                  settings action
                                  review-start/verify))
-    (merge (start-merge-report repo config manager settings action))
+    (merge (merge-report repo (:runner config) manager settings action))
     (_ (out-of-scope-report config manager action))))
 
-(defn start-merge-report (repo config manager settings action)
-  (match (:design-reviewer config)
-    (none (merge-report repo (:runner config) manager settings action))
-    ((some role)
-     (design-gated-merge repo config manager settings action
-                         role))))
+(defn review-of-kind (repo config manager settings action)
+  (match (:review-kind action)
+    ((some review-kind/design)
+     (design-review-report repo config manager settings action))
+    (_ (carry-or-review repo config manager settings action))))
 
-(type design-gated-merge
+(type design-review-report
   (fn ((ref str)
        (ref factory-config)
        (option manager-contact)
        (ref controller-settings)
-       (ref item-action)
-       (ref role))
+       (ref item-action))
     (result action-progress failure-report)))
 
-(defn design-gated-merge (repo config manager settings action role)
-  (match (design-review-gate repo config (:item action))
-    ((err failure)
-     (err (->failure-report :manager manager :error failure)))
-    ((ok gate)
-     (design-gate-outcome repo config manager settings
-                          action role gate))))
-
-(type design-gate-outcome
-  (fn ((ref str)
-       (ref factory-config)
-       (option manager-contact)
-       (ref controller-settings)
-       (ref item-action)
-       (ref role)
-       design-gate)
-    (result action-progress failure-report)))
-
-(defn design-gate-outcome (repo config manager settings action role gate)
-  (match gate
-    (merge (merge-report repo (:runner config) manager settings action))
-    ((due detail)
+(defn design-review-report (repo config manager settings action)
+  (match (show-item repo review-mode/design (:item action))
+    ((ok detail)
      (gated-review-report repo config manager settings
                           action
-                          (review-start/design (clone role) detail)))
-    ((raised raised)
-     (ok (held-progress (print-stop-raised (:remote settings) raised))))
-    (held (ok (held-progress last-line/silent)))))
+                          (review-start/design detail)))
+    ((err failure)
+     (err (->failure-report :manager manager :error failure)))))
 
 (defn held-progress (mark)
   (->action-progress :outcome pass-outcome/held
@@ -1167,13 +1145,18 @@
     (review-start/verify (start-review-report repo config
                                               manager action
                                               review-mode/verify))
-    ((review-start/design role detail)
-     (review-report manager action
-                    (start-design-review repo config
-                                         (:item action)
-                                         (ref role)
-                                         (ref detail))
-                    review-mode/design))))
+    ((review-start/design detail)
+     (design-start-report repo config manager action detail))))
+
+(defn design-start-report (repo config manager action detail)
+  (let (seat (design-seat config))
+    (review-report manager action
+                   (start-review-with-role repo config
+                                           (:item action)
+                                           (clone (:review-mode seat))
+                                           (ref (:role seat))
+                                           (ref detail))
+                   (clone (:review-mode seat)))))
 
 (defn carried-progress ()
   (->action-progress :outcome pass-outcome/dispatched
@@ -1226,7 +1209,8 @@
 
 (defn dispatch-action (item)
   (->item-action :item (clone (:id item))
-                 :kind action-kind/dispatch))
+                 :kind action-kind/dispatch
+                 :review-kind none))
 
 (defn idle-progress ()
   (->action-progress :outcome pass-outcome/idle
