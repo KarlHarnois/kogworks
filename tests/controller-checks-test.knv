@@ -1,0 +1,167 @@
+(use fixtures/controller-fixture exit-code stderr-text
+                                 write-fakes)
+
+(use fixtures/hand-back-fixture fixing-line gh-fixture
+                                item-file item-log-file
+                                merge-settings occurrences
+                                position replace-text run
+                                sequence-text setup
+                                view-file view-line)
+
+(def merging-item (str "rm-7cab"))
+
+(def merging-worker (str "build-rm-7cab"))
+
+(def merging-head
+  (str "e782aff863507662449283a1084cd917ab9f30e4"))
+
+(def approved-item (str "rm-54b5"))
+
+(def approved-worker (str "build-rm-54b5"))
+
+(def approved-head
+  (str "4f7095b93061bd72e2936089bce0ff25b64b1b31"))
+
+(def review-item (str "rm-d5c7"))
+
+(def failed-checks-head
+  (str "53d7f6e91c00ae834c490511921906bd5beb721d"))
+
+(def passed-checks-head
+  (str "6fdd3f000d8da9d50b2e8324c46c39bfc8576e6f"))
+
+(def running-checks-head
+  (str "a06fa79bfab2323ef67d9e6899bd07e3bda1499f"))
+
+(defn merging-settings ()
+  (merge-settings "conflict-merging-next"
+                  "conflict-merging-items"))
+
+(defn merging-files (view)
+  (vec (item-file merging-item "conflict-merging-item")
+       (view-file (str "92") view)
+       (item-log-file)))
+
+(defn kept-files (view)
+  (vec (item-file merging-item "conflict-merging-item")
+       (view-file (str "92") view)))
+
+(defn failed-view (head)
+  (replace-text (gh-fixture "pr-view-93-failed-checks")
+                failed-checks-head head))
+
+(defn passed-view ()
+  (replace-text (gh-fixture "pr-view-93-passed-checks")
+                passed-checks-head merging-head))
+
+(defn running-view ()
+  (replace-text (gh-fixture "pr-view-97-running-checks")
+                running-checks-head merging-head))
+
+(defn send-line (worker item pr short-head)
+  (str "ringleader send " worker " fix checks: " item
+       ": PR " pr " has failed checks on head " short-head
+       ": check, factory. Fix them, push, and record a fixed report"
+       " with the new head. A fresh review is needed at the new head.\n"))
+
+(defn merging-send-line ()
+  (send-line merging-worker merging-item "92" "e782aff"))
+
+(defn hand-back-printed? (log worker)
+  (let (fixing (position log (str "fixing ("))
+        error (position log
+                        (str "error        checks failed: check, factory"))
+        sent (position log (str "worker       message sent to " worker)))
+    (and (= (occurrences log (str "fixing (")) 1)
+         (= (occurrences log (str "checks failed:")) 1)
+         (< fixing error)
+         (< error sent))))
+
+(defn sent-back? (sequence)
+  (or (contains? (as-str sequence) "ringleader send")
+      (contains? (as-str sequence) "fixing")))
+
+(deftest sends-back-a-merging-build-whose-check-failed
+  (let (root (unwrap-ok (setup "checks-merging"
+                               (merging-settings)
+                               (merging-files (failed-view merging-head))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (= (sequence-text root)
+               (str "rmap item show " merging-item
+                    " --json\n"
+                    (view-line "92")
+                    (merging-send-line)
+                    (fixing-line merging-item)
+                    "rmap next --roadmap fake-roadmap --json\n"
+                    "rmap ready --roadmap fake-roadmap --json\n")))))
+
+(deftest prints-one-fixing-line-with-the-failed-checks-and-the-worker
+  (let (root (unwrap-ok (setup "checks-log"
+                               (merging-settings)
+                               (merging-files (failed-view merging-head))))
+        output (unwrap-ok (run root)))
+    (assert (hand-back-printed? (stderr-text output) merging-worker))))
+
+(deftest leaves-a-merging-build-whose-checks-still-run
+  (let (root (unwrap-ok (setup "checks-running"
+                               (merging-settings)
+                               (kept-files (running-view))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (not (sent-back? (sequence-text root))))
+    (assert (not (contains? (sequence-text root) "gh pr merge")))))
+
+(deftest ignores-a-failed-check-on-an-older-head
+  (let (root (unwrap-ok (setup "checks-older-head"
+                               (merging-settings)
+                               (kept-files (passed-view))))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (not (sent-back? sequence)))
+    (assert (contains? (as-str sequence) "gh pr merge 92"))))
+
+(deftest sends-back-a-build-whose-check-failed-before-merging
+  (let (settings (merge-settings "conflict-next" "conflict-items")
+        root (unwrap-ok
+               (setup "checks-before-merging" settings
+                      (vec (item-file approved-item "conflict-approved-item")
+                           (item-file review-item "conflict-review-item")
+                           (view-file (str "91") (failed-view approved-head))
+                           (item-log-file))))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (contains?
+              (as-str sequence)
+              (as-str (str
+                        (view-line "91")
+                        (send-line approved-worker approved-item "91" "4f7095b")
+                        (fixing-line approved-item)))))
+    (assert (not (contains? (as-str sequence)
+                            (as-str (str "rmap item advance "
+                                         approved-item
+                                         " merging")))))
+    (assert (contains? (as-str sequence)
+                       (as-str (str "rmap review start " review-item))))
+    (assert (hand-back-printed? (stderr-text output) approved-worker))))
+
+(deftest sends-the-failed-checks-again-after-a-stop-before-the-move
+  (let (files (merging-files (failed-view merging-head))
+        root (unwrap-ok (setup "checks-restart"
+                               (assoc (merging-settings)
+                                      :advance-exit 2
+                                      :advance-error (str "database is locked"))
+                               files))
+        stopped (unwrap-ok (run root))
+        after-stop (sequence-text root)
+        _fakes (unwrap-ok (write-fakes (as-str root) (merging-settings)))
+        restarted (unwrap-ok (run root))
+        after-restart (sequence-text root))
+    (assert (= (exit-code stopped) 1))
+    (assert (< (position after-stop (merging-send-line))
+               (position after-stop (fixing-line merging-item))))
+    (assert (= (exit-code restarted) 0))
+    (assert (= (occurrences after-restart (merging-send-line)) 2))
+    (assert (= (occurrences after-restart (fixing-line merging-item)) 2))))
