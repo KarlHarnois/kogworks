@@ -15,27 +15,68 @@
 
 ## Review
 
-The worktree is already at the pull request head.
+<!-- first-review -->
+This review is the first design review of the pull request. The scope of this review is the whole pull request. The worktree is already at the pull request head.
 
 1. Fetch the base and the pull request head with `git fetch origin`.
 2. Read every changed line with `git diff origin/{{base}}...HEAD`.
 3. Review only the design of the pull request, with the `{{skill}}` skill.
 4. Do not review the behavior against the acceptance criteria. Another reviewer owns that.
+<!-- /first-review -->
+<!-- repeat-review -->
+This review is a repeat design review. The last design-reviewed head is `{{last-design-head}}`. The worktree is already at the pull request head.
 
-## Design findings
+**The repeat diff is the change the build branch made since the last design review.** The repeat diff leaves out the code the build branch merged from `origin/{{base}}`. The scope of this review is the repeat diff and the earlier design findings.
 
-**Keep reviewing after the first design problem.** Find every design problem on the head before you record the design verdict.
+1. Fetch the base and the pull request head with `git fetch origin`.
+2. Check each earlier design finding in the list below. Decide whether the head fixed the finding or a ruling below dismissed the finding.
+3. Find the base commit the build branch last merged with `base=$(git merge-base origin/{{base}} HEAD)`.
+4. Merge that base into the last design-reviewed head without touching the worktree with `git merge-tree --write-tree {{last-design-head}} "$base"`. The first line of its output is a tree id.
+5. If `git merge-tree` exits 0, read the repeat diff with `git diff <tree id> HEAD`.
+6. If `git merge-tree` exits 1, read `git diff {{last-design-head}} HEAD` instead. Leave out of the repeat diff every change that `git diff {{last-design-head}} "$base"` also shows.
+7. If `git merge-tree` exits with any other code, read `git diff {{last-design-head}} HEAD` and name the failure in the design problem message.
+8. Review only the repeat diff for new design problems, with the `{{skill}}` skill.
+9. Do not review the behavior against the acceptance criteria. Another reviewer owns that.
 
-**Check the design of each of these places before you stop reviewing:**
+**A design problem in a repeat design review is any of these:**
+
+- an earlier design finding that the head did not fix and that no ruling dismissed
+- a new design problem in the repeat diff
+- a correctness bug anywhere in the pull request
+
+**A correctness bug blocks wherever you find it, in new code or in code an earlier round already saw.** A correctness bug is code that gives a wrong result, crashes, loses data or never finishes.
+
+**A lesser new finding on code an earlier round already saw is a follow-up suggestion.** Code an earlier round already saw is code that the repeat diff does not change. Send each follow-up suggestion to the manager in the design problem message. A follow-up suggestion does not change the design verdict.
+
+**NEVER reopen an owner decision or a ruling.** If a finding conflicts with an owner decision or a ruling, ask the manager about the conflict. Put the question in the design problem message. A conflict does not change the design verdict.
+
+### Earlier design findings
+
+{{design-findings}}
+
+### Rulings on this item
+
+{{rulings}}
+<!-- /repeat-review -->
+
+**Keep reviewing after the first design problem.** Find every design problem in the scope of this review before you record the design verdict.
+
+**Check the design of each of these places in the scope of this review before you stop reviewing:**
 
 - the code that delivers each acceptance criterion
 - each state or branch the change adds
 - each error path and each stop path
 - each input format the change reads
 
-**Send every design problem to the manager in one `ringleader send {{manager}}` message before you record the design verdict.** Name the file and what to change for each design problem. If `ringleader send` exits nonzero, retry it once. If it still fails, record the design verdict and stop.
+## Design findings
 
-**If no design problem stands, send no design problem message.**
+**Write every design problem to `{{findings-file}}` before you send the design problem message.** Create the directory of that file first with `mkdir -p`. For each design problem, name the source file and what to change. Leave follow-up suggestions and questions out of that file. If the write fails, send the design problem message anyway and name the failed write in it.
+
+**Send every design problem to the manager in one `{{message-manager}}` message before you record the design verdict.** For each design problem, name the source file and what to change. If the send exits nonzero, retry it once. If it still fails, record the design verdict and stop.
+
+**If no design problem stands, delete `{{findings-file}}` with `rm -f`.** An earlier design review of the same head can leave that file behind.
+
+**If no design problem, follow-up suggestion or question stands, send no design problem message.**
 
 ## Design verdict
 
@@ -51,7 +92,7 @@ rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}
 
 ## Limits
 
-- Change nothing.
+- Change no file except `{{findings-file}}`.
 - Open no pull request.
 - Post no GitHub review.
 - NEVER merge a pull request.
@@ -59,6 +100,6 @@ rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}
 - NEVER decide an open question.
 - NEVER ask the user a question.
 
-**Contact the manager with one `ringleader send {{manager}}` for a question or a block.** Send one message and stop. If `ringleader send` exits nonzero, retry it once. If it still fails, stop.
+**Contact the manager with one `{{message-manager}}` for a question or a block that stops the review.** Send one message and stop. If the send exits nonzero, retry it once. If it still fails, stop.
 
-**When you finish, send no chat message.** The controller reads the design verdict from rmap and the design problems from your `ringleader send` message.
+**When you finish, send no chat message.** The controller reads the design verdict from rmap and the design problems from `{{findings-file}}`. The manager reads your `{{message-manager}}` message.

@@ -2,15 +2,17 @@
   "Runs the controller loop.")
 
 (use knave-commandant switch-state)
+(use controller/agents check-agents)
 (use controller/cap read-cap set-command)
 (use controller/dispatch dispatch)
 
 (use controller/failure ->action-failure ->failure-report
-                        controller-error error->message
-                        failure-report manager-message?)
+                        ->manager-contact controller-error
+                        error->message failure-report
+                        manager-contact manager-message?)
 
 (use controller/factory factory-config read-factory
-                        read-manager)
+                        read-manager read-runner role)
 
 (use controller/fields field-error->message)
 (use controller/json json-error->message parse-json)
@@ -24,8 +26,6 @@
 
 (use controller/merge ->merge-settings merge-settings
                       start-merge)
-
-(use controller/merge-commands send-command)
 
 (use controller/merge-target ->merge-report ignore-report
                              merge-outcome)
@@ -46,10 +46,12 @@
 (use controller/rules ->roadmap-load action-kind
                       action-kind->text active-count
                       first-controller-action first-dispatch
-                      item-action next-line
-                      parse-next-response
+                      item-action parse-next-response
                       parse-ready-response roadmap-load
                       roadmap-max-active)
+
+(use controller/runner ->send-request)
+(use controller/runner-adapter send-command-for)
 
 (export controller-and-exit)
 
@@ -133,14 +135,11 @@
       ((ok _) (do))
       ((err failed) (fail-stop repo failed rerun settings)))))
 
-(type run-controller
-  (fn ((ref str) (ref controller-settings) run-mode)
-    (result unit failed-run)))
-
 (defn run-controller (repo settings mode)
   (match (read-factory repo)
     ((err failure)
-     (err (failed-before-start (->failure-report :manager (read-manager repo)
+     (err (failed-before-start (->failure-report :manager (read-manager-contact
+                                                            repo)
                                                  :error (controller-error/factory-failed
                                                           failure)))))
     ((ok config)
@@ -151,23 +150,20 @@
 (defn failed-before-start (report)
   (->failed-run :report report :merged 0 :max-active none))
 
-(type prepare-start
-  (fn ((ref str) (ref factory-config))
-    (result unit failure-report)))
-
 (defn prepare-start (repo config)
-  (let-try (_ (set-start-cap repo config))
+  (let-try (_ (check-start-agents repo config)
+            _ (set-start-cap repo config))
     (map-err (ensure-manager repo config)
       (fn (failure) (start-failure config failure)))))
 
-(type set-start-cap
-  (fn ((ref str) (ref factory-config))
-    (result unit failure-report)))
+(defn check-start-agents (repo config)
+  (map-err (check-agents repo config)
+    (fn (failure) (start-failure config failure))))
 
 (defn set-start-cap (repo config)
   (match (read-cap repo)
     ((err failure)
-     (err (->failure-report :manager (some (clone (:manager config)))
+     (err (->failure-report :manager (configured-manager config)
                             :error (controller-error/factory-failed failure))))
     ((ok cap) (run-set-cap repo config cap))))
 
@@ -176,7 +172,7 @@
         outcome (execute repo command))
     (if (successful? outcome)
       (ok (do))
-      (err (->failure-report :manager (some (clone (:manager config)))
+      (err (->failure-report :manager (configured-manager config)
                              :error (cap-command-failed command outcome))))))
 
 (defn cap-command-failed (command outcome)
@@ -201,7 +197,7 @@
        (do
          (print-start remote
                       (:roadmap config)
-                      (configured-manager config)
+                      (some (clone (:manager config)))
                       load)
          (run-controller-loop repo config settings mode
                               (->run-state :notices (vec)
@@ -279,7 +275,7 @@
 (defn run-pass (repo settings notices)
   (match (read-factory repo)
     ((err failure)
-     (err (->failure-report :manager (read-manager repo)
+     (err (->failure-report :manager (read-manager-contact repo)
                             :error (controller-error/factory-failed failure))))
     ((ok config) (run-pass-with repo config settings notices))))
 
@@ -290,14 +286,6 @@
                             :error failure)))
     ((ok lines)
      (run-pass-from repo config settings notices lines))))
-
-(type run-pass-from
-  (fn ((ref str)
-       (ref factory-config)
-       (ref controller-settings)
-       (ref (vec notice))
-       (ref (vec next-line)))
-    (result pass-progress failure-report)))
 
 (defn run-pass-from (repo config settings notices lines)
   (let (waiting (waiting-actions lines)
@@ -312,6 +300,7 @@
 (defn notice-route-of (repo config settings)
   (->notice-route :repo (str repo)
                   :manager (clone (:manager config))
+                  :runner (:runner config)
                   :clock (->notice-clock :now (whole-seconds (elapsed (:started settings)))
                                          :stall (:stall-seconds settings))))
 
@@ -330,7 +319,7 @@
 (type take-controller-action
   (fn ((ref str)
        (ref factory-config)
-       (option string)
+       (option manager-contact)
        (ref controller-settings)
        (ref item-action))
     (result pass-outcome failure-report)))
@@ -352,6 +341,15 @@
     ((some role)
      (design-gated-merge repo config manager settings action
                          role))))
+
+(type design-gated-merge
+  (fn ((ref str)
+       (ref factory-config)
+       (option manager-contact)
+       (ref controller-settings)
+       (ref item-action)
+       (ref role))
+    (result pass-outcome failure-report)))
 
 (defn design-gated-merge (repo config manager settings action role)
   (match (design-review-gate repo config (:item action) role)
@@ -602,16 +600,38 @@
                     :error failure))
 
 (defn configured-manager (config)
-  (some (clone (:manager config))))
+  (some (->manager-contact :session (clone (:manager config))
+                           :runner (:runner config))))
+
+(defn read-manager-contact (repo)
+  (match (read-runner repo)
+    ((some runner) (manager-contact-with repo runner))
+    (none none)))
+
+(defn manager-contact-with (repo runner)
+  (map-some (read-manager repo)
+    (fn (session)
+      (->manager-contact :session session :runner runner))))
 
 (defn messaged-manager (report)
   (if (manager-message? (:error report))
-    (clone (:manager report))
+    (manager-session (:manager report))
     none))
+
+(defn manager-session (manager)
+  (map-some (clone manager)
+    (fn (contact)
+      (clone (:session contact)))))
 
 (defn send-to-manager (repo manager message)
   (match manager
-    ((some name)
-     (let (_outcome (execute repo (send-command name message)))
-       (do)))
+    ((some contact) (send-to-session repo contact message))
     (none (do))))
+
+(defn send-to-session (repo contact message)
+  (let (command (send-command-for (:runner contact)
+                                  (->send-request :session (clone (:session
+                                                                    contact))
+                                                  :message (clone message)))
+        _outcome (execute repo command))
+    (do)))

@@ -2,7 +2,7 @@
 
 A deterministic controller that runs a software factory of agents from a roadmap ledger.
 
-Kogworks synthesizes a factory file for a repository, then its controller advances the roadmap through rmap and ringleader.
+Kogworks synthesizes a factory file for a repository. Its controller advances the roadmap of that repository through rmap, a session runner and GitHub. The factory names its runner with `:runner`; `ringleader` is the only runner today, and a role's `:agent` is the runner's name for an agent.
 
 ## Install
 
@@ -28,6 +28,23 @@ A repository describes its factory in `.kogworks/factory.knv`. Each clause of th
 ```
 
 A role without `:brief` gets the brief `.kogworks/briefs/<role name>.md`, so the `worker` role above gets `.kogworks/briefs/worker.md`.
+
+## Design reviews
+
+If the factory has a `design-reviewer` role, the controller starts a design reviewer before it merges a build. The first design review of a build covers the whole pull request. Each later design review covers only the change the build branch made since the last design-reviewed head. Design reviews then converge. That change leaves out the code the branch merged from the base branch.
+
+The controller fills these placeholders into the design reviewer brief:
+
+| Placeholder | Value |
+| --- | --- |
+| `{{findings-file}}` | `<git common dir>/kogworks/design-findings/<item>/<head>.md`, where the design reviewer writes its design problems |
+| `{{last-design-head}}` | the head of the last design review |
+| `{{design-findings}}` | the findings file of each earlier design-reviewed head, once per head |
+| `{{rulings}}` | the item rulings from `rmap ruling list` |
+
+The brief keeps the lines between `<!-- first-review -->` and `<!-- /first-review -->` for the first design review. It keeps the lines between `<!-- repeat-review -->` and `<!-- /repeat-review -->` for each later design review.
+
+A repeat design reviewer checks that the head fixed each earlier finding or that a ruling dismissed it. A correctness bug blocks wherever the reviewer finds it. A lesser new finding on code an earlier round already saw goes to the manager as a follow-up suggestion. A repeat design reviewer does not reopen an owner decision or a ruling.
 
 ## Usage
 
