@@ -19,11 +19,26 @@
   :title string
   :kind string
   :design-approval design-approval
-  :design-reviews (vec design-review))
+  :design-reviews (vec design-review)
+  :design-changes (vec design-review))
 
 (defstruct design-review
   :head string
   :reviewer string)
+
+(defstruct pull-review
+  :kind review-kind
+  :verdict review-verdict
+  :reviewer string
+  :head string)
+
+(defenum review-kind
+  behavior
+  design)
+
+(defenum review-verdict
+  approve
+  changes)
 
 (defenum design-approval
   design-approved
@@ -33,7 +48,11 @@
   (field field-error)
   (non-array-criteria string)
   (empty-criteria string)
-  (non-text-criterion int))
+  (non-text-criterion int)
+  (non-array-reviews string)
+  (invalid-review int field-error)
+  (unknown-review-kind int string)
+  (unknown-review-verdict int string))
 
 (defn item-error->message (failure)
   (match failure
@@ -42,7 +61,16 @@
      (str "`" path "` is not an array"))
     ((empty-criteria path) (str "`" path "` is empty"))
     ((non-text-criterion index)
-     (str "`item.criteria[" index "]` is not text"))))
+     (str "`item.criteria[" index "]` is not text"))
+    ((non-array-reviews path)
+     (str "`" path "` is not an array"))
+    ((invalid-review _ cause) (field-error->message cause))
+    ((unknown-review-kind index kind)
+     (str "`pull_request.reviews[" index "].kind` is `" kind
+          "`, not `behavior` or `design`"))
+    ((unknown-review-verdict index verdict)
+     (str "`pull_request.reviews[" index "].verdict` is `"
+          verdict "`, not `approve` or `changes`"))))
 
 (type parse-item-detail
   (fn ((ref json))
@@ -56,15 +84,16 @@
             session (required-object item "session" "item.session")
             branch (required-text session "branch" "item.session.branch")
             criteria (required-criteria item)
-            design-reviews (earlier-design-reviews pull head))
+            reviews (required-reviews pull))
     (ok (->item-detail :pr pr
                        :head (clone head)
                        :branch branch
                        :criteria criteria
                        :title (optional-text item "title" "")
                        :kind (optional-text item "kind" "build")
-                       :design-approval (design-approval-of pull head)
-                       :design-reviews design-reviews))))
+                       :design-approval (design-approval-of reviews head)
+                       :design-reviews (earlier-design-reviews reviews head)
+                       :design-changes (design-changes-of reviews)))))
 
 (type criteria->text
   (fn ((ref (vec string))) string))
@@ -88,11 +117,6 @@
       ((some items) (criterion-texts items 0 (vec)))
       (none (err (item-error/non-array-criteria (str "item.criteria")))))))
 
-(defn optional-text (value key default)
-  (match (json-field value key)
-    (none (str default))
-    ((some found) (unwrap-or (json-text found) (str default)))))
-
 (defn criterion-texts (items index texts)
   (if (>= index (len items))
     (checked-criteria texts)
@@ -112,73 +136,136 @@
 (defn with-text! (texts text)
   (do (push! texts text) texts))
 
-(defn design-approval-of (pull head)
-  (match (json-field pull "reviews")
-    (none design-approval/design-missing)
-    ((some value) (reviews-design-approval value head))))
+(type required-reviews
+  (fn ((ref json))
+    (result (vec pull-review) item-error)))
 
-(defn reviews-design-approval (value head)
-  (match (json-array value)
-    (none design-approval/design-missing)
-    ((some reviews) (design-approval-among reviews head 0))))
+(defn required-reviews (pull)
+  (let-try (found (required-field pull "reviews" "pull_request.reviews"))
+    (match (json-array found)
+      ((some items) (review-records items 0 (vec)))
+      (none (err (item-error/non-array-reviews (str
+                                                 "pull_request.reviews")))))))
 
-(defn design-approval-among (reviews head index)
+(defn review-records (items index reviews)
+  (if (>= index (len items))
+    (ok reviews)
+    (let-try (review (review-record (at items index) index))
+      (review-records items
+                      (inc index)
+                      (with-review! reviews review)))))
+
+(type review-record
+  (fn ((ref json) int)
+    (result pull-review item-error)))
+
+(defn review-record (value index)
+  (let-try (kind-text (review-text value "kind" index)
+            verdict-text (review-text value "verdict" index)
+            kind (text->review-kind kind-text index)
+            verdict (text->review-verdict verdict-text index)
+            reviewer (review-text value "reviewer" index)
+            head (review-text value "head" index))
+    (ok (->pull-review :kind kind
+                       :verdict verdict
+                       :reviewer reviewer
+                       :head head))))
+
+(defn review-text (value key index)
+  (map-err (required-text value key
+                          (as-str (str "pull_request.reviews[" index "]." key)))
+           (fn (cause) (item-error/invalid-review index cause))))
+
+(defn text->review-kind (text index)
   (cond
-    ((>= index (len reviews)) design-approval/design-missing)
-    ((approving-design-review? (at reviews index) head)
-     design-approval/design-approved)
-    (else (design-approval-among reviews head (inc index)))))
+    ((= text (str "behavior")) (ok review-kind/behavior))
+    ((= text (str "design")) (ok review-kind/design))
+    (else (err (item-error/unknown-review-kind index (clone text))))))
+
+(defn text->review-verdict (text index)
+  (cond
+    ((= text (str "approve")) (ok review-verdict/approve))
+    ((= text (str "changes")) (ok review-verdict/changes))
+    (else (err (item-error/unknown-review-verdict index (clone text))))))
+
+(defn with-review! (reviews review)
+  (do (push! reviews review) reviews))
+
+(type design-approval-of
+  (fn ((ref (vec pull-review)) (ref string))
+    design-approval))
+
+(defn design-approval-of (reviews head)
+  (if (any? reviews
+        (fn (review) (approving-design-review? review head)))
+    design-approval/design-approved
+    design-approval/design-missing))
+
+(type design-changes-of
+  (fn ((ref (vec pull-review)))
+    (vec design-review)))
+
+(defn design-changes-of (reviews)
+  (-> reviews
+      (filter (fn (review)
+                (design-changes-review? (deref review))))
+      (map design-review-of)
+      collect))
+
+(type approving-design-review?
+  (fn ((ref pull-review) (ref string))
+    bool))
 
 (defn approving-design-review? (review head)
-  (and (review-field-is? review "kind" (str "design"))
-       (review-field-is? review "verdict" (str "approve"))
-       (review-field-is? review "head" head)))
+  (and (design-review? review)
+       (approving? review)
+       (= (:head review) (clone head))))
 
-(defn review-field-is? (review key expected)
-  (match (json-field review key)
-    (none false)
-    ((some value) (text-is? value expected))))
+(type design-changes-review?
+  (fn ((ref pull-review)) bool))
 
-(defn text-is? (value expected)
-  (match (json-text value)
-    ((some text) (= text (as-str expected)))
-    (none false)))
-
-(defn earlier-design-reviews (pull head)
-  (let-try (reviews (parsed-design-reviews (review-list pull) 0 (vec)))
-    (ok (-> reviews
-            (filter (fn (review) (not= (:head review) head)))
-            (map clone)
-            collect))))
-
-(defn review-list (pull)
-  (match (json-field pull "reviews")
-    (none (vec))
-    ((some value) (unwrap-or (json-array value) (vec)))))
-
-(defn parsed-design-reviews (reviews index parsed)
-  (cond
-    ((>= index (len reviews)) (ok parsed))
-    ((design-review? (at reviews index))
-     (let-try (found (parse-design-review (at reviews index) index))
-       (parsed-design-reviews reviews
-                              (inc index)
-                              (with-design-review! parsed found))))
-    (else (parsed-design-reviews reviews (inc index) parsed))))
+(defn design-changes-review? (review)
+  (and (design-review? review) (asks-for-changes? review)))
 
 (defn design-review? (review)
-  (review-field-is? review "kind" (str "design")))
+  (match (:kind review)
+    (design true)
+    (behavior false)))
 
-(type parse-design-review
-  (fn ((ref json) int)
-    (result design-review item-error)))
+(defn approving? (review)
+  (match (:verdict review)
+    (approve true)
+    (changes false)))
 
-(defn parse-design-review (review index)
-  (let (path (str "pull_request.reviews[" index "]"))
-    (let-try (head (required-text review "head" (as-str (str path ".head")))
-              reviewer (required-text review "reviewer"
-                                      (as-str (str path ".reviewer"))))
-      (ok (->design-review :head head :reviewer reviewer)))))
+(defn asks-for-changes? (review)
+  (match (:verdict review)
+    (approve false)
+    (changes true)))
 
-(defn with-design-review! (parsed found)
-  (do (push! parsed found) parsed))
+(type earlier-design-reviews
+  (fn ((ref (vec pull-review)) (ref string))
+    (vec design-review)))
+
+(defn earlier-design-reviews (reviews head)
+  (-> reviews
+      (filter (fn (review)
+                (earlier-design-review? (deref review) head)))
+      (map design-review-of)
+      collect))
+
+(type earlier-design-review?
+  (fn ((ref pull-review) (ref string))
+    bool))
+
+(defn earlier-design-review? (review head)
+  (and (design-review? review)
+       (not= (:head review) (clone head))))
+
+(defn design-review-of (review)
+  (->design-review :reviewer (clone (:reviewer review))
+                   :head (clone (:head review))))
+
+(defn optional-text (value key default)
+  (match (json-field value key)
+    (none (str default))
+    ((some found) (unwrap-or (json-text found) (str default)))))
