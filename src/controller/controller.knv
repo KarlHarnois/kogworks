@@ -72,11 +72,14 @@
 
 (use controller/remote read-remote)
 (use controller/approval-carry carry-approval carry-outcome)
+(use controller/item item-detail)
 
 (use controller/review design-gate design-review-gate
                        review-approval review-mode show-item
-                       start-review
+                       start-design-review start-review
                        start-review-with-detail)
+
+(use controller/review-gate check-review-gate review-gate)
 
 (use controller/session-restart ->session-route
                                 read-session-view
@@ -108,7 +111,7 @@
 (use controller/stop-wait ->stop-wait wait-end
                           wait-unless-stopped)
 
-(use controller/runner-adapter runner send-command-for)
+(use controller/runner-adapter send-command-for)
 
 (export controller-and-exit)
 
@@ -146,6 +149,11 @@
 (defstruct checked-sessions
   :watch session-watch
   :last-line last-line)
+
+(defenum review-start
+  (review item-detail)
+  verify
+  (design role item-detail))
 
 (defenum pass-outcome
   dispatched
@@ -946,9 +954,10 @@
 
 (defn take-controller-action (repo config manager settings action)
   (match (:kind action)
-    (review (carry-or-review repo config manager action))
-    (verify (start-review-report repo config manager action
-                                 review-mode/verify))
+    (review (carry-or-review repo config manager settings action))
+    (verify (gated-review-report repo config manager
+                                 settings action
+                                 review-start/verify))
     (merge (start-merge-report repo config manager settings action))
     (_ (out-of-scope-report config manager action))))
 
@@ -969,29 +978,30 @@
     (result action-progress failure-report)))
 
 (defn design-gated-merge (repo config manager settings action role)
-  (match (design-review-gate repo config (:item action) role)
+  (match (design-review-gate repo config (:item action))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))
     ((ok gate)
-     (design-gate-outcome repo
-                          (:runner config)
-                          manager settings action gate))))
+     (design-gate-outcome repo config manager settings
+                          action role gate))))
 
 (type design-gate-outcome
   (fn ((ref str)
-       runner
+       (ref factory-config)
        (option manager-contact)
        (ref controller-settings)
        (ref item-action)
+       (ref role)
        design-gate)
     (result action-progress failure-report)))
 
-(defn design-gate-outcome (repo runner manager settings action gate)
+(defn design-gate-outcome (repo config manager settings action role gate)
   (match gate
-    (merge (merge-report repo runner manager settings action))
-    ((started started)
-     (started-review-progress (:item action)
-                              started review-mode/design))
+    (merge (merge-report repo (:runner config) manager settings action))
+    ((due detail)
+     (gated-review-report repo config manager settings
+                          action
+                          (review-start/design (clone role) detail)))
     ((raised raised)
      (ok (held-progress (print-stop-raised (:remote settings) raised))))
     (held (ok (held-progress last-line/silent)))))
@@ -1035,23 +1045,94 @@
     (conflict-resolution/updated none)
     ((handed-back back) (some (clone back)))))
 
-(defn carry-or-review (repo config manager action)
+(type carry-or-review
+  (fn ((ref str)
+       (ref factory-config)
+       (option manager-contact)
+       (ref controller-settings)
+       (ref item-action))
+    (result action-progress failure-report)))
+
+(defn carry-or-review (repo config manager settings action)
   (match (show-item repo review-mode/review (:item action))
     ((ok detail)
-     (carry-or-review-detail repo config manager action detail))
+     (carry-or-review-detail repo config manager settings
+                             action detail))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))))
 
-(defn carry-or-review-detail (repo config manager action detail)
+(type carry-or-review-detail
+  (fn ((ref str)
+       (ref factory-config)
+       (option manager-contact)
+       (ref controller-settings)
+       (ref item-action)
+       item-detail)
+    (result action-progress failure-report)))
+
+(defn carry-or-review-detail (repo config manager settings action detail)
   (match (carry-approval repo (:item action) (ref detail))
     (carry-outcome/carried (ok (carried-progress)))
-    (carry-outcome/not-carried (review-report manager action
-                                              (start-review-with-detail
-                                                repo config
-                                                (:item action)
-                                                review-mode/review
-                                                detail)
-                                              review-mode/review))))
+    (carry-outcome/not-carried (gated-review-report
+                                 repo config manager
+                                 settings action
+                                 (review-start/review detail)))))
+
+(type gated-review-report
+  (fn ((ref str)
+       (ref factory-config)
+       (option manager-contact)
+       (ref controller-settings)
+       (ref item-action)
+       review-start)
+    (result action-progress failure-report)))
+
+(defn gated-review-report (repo config manager settings action start)
+  (match (check-review-gate repo
+                            (:runner config)
+                            (:merge-wait settings)
+                            (:item action))
+    ((ok gated)
+     (gated-review-progress repo config manager action start
+                            gated))
+    ((err failure)
+     (err (->failure-report :manager manager :error failure)))))
+
+(defn gated-review-progress (repo config manager action start gated)
+  (match (:gate gated)
+    (review-gate/open (start-gated-review repo config manager action start))
+    ((review-gate/conflicted resolution)
+     (ok (conflict-progress (:item action)
+                            (:target gated)
+                            resolution)))
+    (review-gate/pending (ok (held-progress last-line/silent)))))
+
+(defn conflict-progress (item target resolution)
+  (->action-progress :outcome pass-outcome/held
+                     :items (vec (assoc (merge-log-item (clone item) target)
+                                        :hand-back (resolution-hand-back
+                                                     resolution)))
+                     :last-line last-line/silent))
+
+(defn start-gated-review (repo config manager action start)
+  (match start
+    ((review-start/review detail)
+     (review-report manager action
+                    (start-review-with-detail repo config
+                                              (:item action)
+                                              review-mode/review
+                                              detail)
+                    review-mode/review))
+    (review-start/verify (start-review-report repo config
+                                              manager action
+                                              review-mode/verify))
+    ((review-start/design role detail)
+     (review-report manager action
+                    (start-design-review repo config
+                                         (:item action)
+                                         (ref role)
+                                         (ref detail))
+                    review-mode/design))))
 
 (defn carried-progress ()
   (->action-progress :outcome pass-outcome/dispatched
