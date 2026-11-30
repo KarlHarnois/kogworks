@@ -1,0 +1,179 @@
+(module
+  "Builds the roadmap status screen from the items, pull requests and decisions that rmap and gh report.")
+
+(use controller/item-list item-status listed-item
+                          status->text)
+
+(use status/rmap-output mergeable-state proposed-decision)
+
+(export ->active-item ->roadmap-status ->target-wait
+        active-item build-progress chain-of done?
+        report-lines roadmap-status target-wait waiting-ids)
+
+(defstruct roadmap-status
+  :roadmap string
+  :roadmap-items (vec listed-item)
+  :active (vec active-item)
+  :decisions (vec proposed-decision)
+  :target (option target-wait))
+
+(defstruct target-wait
+  :target string
+  :waiting (vec string)
+  :chain (vec string))
+
+(defstruct active-item
+  :item listed-item
+  :progress build-progress)
+
+(defenum build-progress
+  not-a-build
+  no-pull-request
+  (pull-request int mergeable-state))
+
+(type done?
+  (fn ((ref item-status)) bool))
+
+(defn done? (status)
+  (match status
+    (merged true)
+    (accepted true)
+    (_ false)))
+
+(defn waiting-ids (graph target)
+  (collect (map (filter (iter graph)
+                  (fn (node) (waiting-node? node target)))
+                (fn (node) (clone (:id node))))))
+
+(defn chain-of (graph id)
+  (match (node-of graph id)
+    ((some node) (longest-chain graph node))
+    (none (vec))))
+
+(defn report-lines (status)
+  (let (lines (vec (done-line status)
+                   (str)
+                   (str "Active items")))
+    (-> lines
+        (append! (active-lines (ref (:active status))))
+        (append! (vec (str) (str "Proposed decisions")))
+        (append! (decision-lines (ref (:decisions status))))
+        (append! (target-lines (ref (:target status)))))))
+
+(defn waiting-node? (node target)
+  (and (not= (as-str (:id node)) target)
+       (not (done? (:status node)))))
+
+(defn longest-chain (graph node)
+  (let (chains (collect (map (filter (iter (:blockers node))
+                               (fn (blocker)
+                                 (unfinished? graph (as-str blocker))))
+                             (fn (blocker)
+                               (chain-through graph (as-str blocker))))))
+    (unwrap-or (map-some (max-by-key chains
+                           (fn (chain) (len chain)))
+                         (fn (chain) (clone chain)))
+               (vec))))
+
+(defn chain-through (graph id)
+  (append! (chain-of graph id)
+           (vec (str id))))
+
+(defn unfinished? (graph id)
+  (match (node-of graph id)
+    ((some node) (not (done? (:status node))))
+    (none false)))
+
+(defn node-of (graph id)
+  (map-some (find (iter graph)
+              (fn (node) (= (as-str (:id node)) id)))
+            (fn (node) (clone node))))
+
+(defn append! (lines more)
+  (do
+    (for-each (iter more)
+      (fn (line) (push! lines (clone line))))
+    lines))
+
+(defn done-line (status)
+  (let (counted (collect (filter (iter (:roadmap-items status))
+                           (fn (item) (counted? (:status item)))))
+        total (len counted)
+        done (count (filter (iter counted)
+                      (fn (item) (done? (:status item))))))
+    (str "Roadmap "
+         (:roadmap status)
+         ": " done " of " total " items done ("
+         (percent done total)
+         "%)")))
+
+(defn counted? (status)
+  (match status (dropped false) (_ true)))
+
+(defn percent (done total)
+  (if (= total 0)
+    0
+    (/ (* done 100) total)))
+
+(defn active-lines (active)
+  (if (empty? active)
+    (vec (str "  none"))
+    (collect (map (iter active) active-line))))
+
+(type active-line
+  (fn ((ref active-item)) string))
+
+(defn active-line (active)
+  (let (item (:item active))
+    (str "  "
+         (:id item)
+         "  "
+         (status->text (:status item))
+         "  p"
+         (:priority item)
+         "  "
+         (:title item)
+         (progress-text (:progress active)))))
+
+(defn progress-text (progress)
+  (match progress
+    (not-a-build (str))
+    (no-pull-request (str "  no pull request"))
+    ((pull-request number state)
+     (str "  #" number " " (mergeable->text state)))))
+
+(defn mergeable->text (state)
+  (match state
+    (mergeable (str "mergeable"))
+    (conflicting (str "conflicting"))
+    (unknown (str "unknown"))))
+
+(defn decision-lines (decisions)
+  (if (empty? decisions)
+    (vec (str "  none"))
+    (collect (map (iter decisions)
+               (fn (decision)
+                 (str "  " (:id decision) "  " (:title decision)))))))
+
+(defn target-lines (target)
+  (match target
+    ((some wait) (wait-lines wait))
+    (none (vec))))
+
+(defn wait-lines (wait)
+  (if (empty? (:waiting wait))
+    (vec (str)
+         (str (:target wait) " waits on no items"))
+    (vec (str)
+         (str (:target wait)
+              " waits on "
+              (item-count (len (:waiting wait)))
+              ": "
+              (join (:waiting wait) ", "))
+         (str "Longest chain ("
+              (item-count (len (:chain wait)))
+              "): "
+              (join (:chain wait) " -> ")))))
+
+(defn item-count (count)
+  (str count (if (= count 1) " item" " items")))

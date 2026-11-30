@@ -1,17 +1,19 @@
 (module
-  "Reads the item detail that rmap prints for a review.")
+  "Reads the item detail that rmap prints for a review, with the review kind of each review session.")
 
 (use controller/fields field-error field-error->message
                        required-field required-number
                        required-object required-text)
 
 (use controller/json json json-array json-field json-text)
+(use controller/timestamp timestamp-seconds)
 
-(export ->design-review ->item-detail criteria->text
-        design-approval design-review item-detail item-error
-        item-error->message parse-item-detail pull-review
+(export ->design-review ->item-detail ->record-time
+        criteria->text design-approval design-review
+        item-detail item-error item-error->message
+        parse-item-detail pull-review record-time
         required-criteria required-reviews review-kind
-        review-verdict)
+        review-verdict session-review-kind)
 
 (defstruct item-detail
   :pr string
@@ -22,7 +24,16 @@
   :kind string
   :design-approval design-approval
   :design-reviews (vec design-review)
-  :design-changes (vec design-review))
+  :design-changes (vec design-review)
+  :review-sessions (vec review-session)
+  :design-approved-at (option record-time))
+
+(defstruct record-time
+  :seconds int)
+
+(defstruct review-session
+  :reviewer string
+  :kind (option review-kind))
 
 (defstruct design-review
   :head string
@@ -32,7 +43,8 @@
   :kind review-kind
   :verdict review-verdict
   :reviewer string
-  :head string)
+  :head string
+  :recorded-at record-time)
 
 (defenum review-kind
   behavior
@@ -54,7 +66,8 @@
   (non-array-reviews string)
   (invalid-review int field-error)
   (unknown-review-kind int string)
-  (unknown-review-verdict int string))
+  (unknown-review-verdict int string)
+  (invalid-review-time int string))
 
 (defn item-error->message (failure)
   (match failure
@@ -72,7 +85,11 @@
           "`, not `behavior` or `design`"))
     ((unknown-review-verdict index verdict)
      (str "`pull_request.reviews[" index "].verdict` is `"
-          verdict "`, not `approve` or `changes`"))))
+          verdict "`, not `approve` or `changes`"))
+    ((invalid-review-time index text)
+     (str "`pull_request.reviews[" index
+          "].created_at` is `" text
+          "`, not an RFC 3339 time"))))
 
 (type parse-item-detail
   (fn ((ref json))
@@ -95,7 +112,20 @@
                        :kind (optional-text item "kind" "build")
                        :design-approval (design-approval-of reviews head)
                        :design-reviews (earlier-design-reviews reviews head)
-                       :design-changes (design-changes-of reviews)))))
+                       :design-changes (design-changes-of reviews)
+                       :review-sessions (review-sessions-of pull)
+                       :design-approved-at (latest-design-approval-time
+                                             reviews)))))
+
+(type session-review-kind
+  (fn ((ref item-detail) (ref string))
+    (option review-kind)))
+
+(defn session-review-kind (detail session)
+  (then-some (find (:review-sessions detail)
+               (fn (found)
+                 (= (:reviewer found) (clone session))))
+             (fn (found) (clone (:kind found)))))
 
 (type criteria->text
   (fn ((ref (vec string))) string))
@@ -167,11 +197,19 @@
             kind (text->review-kind kind-text index)
             verdict (text->review-verdict verdict-text index)
             reviewer (review-text value "reviewer" index)
-            head (review-text value "head" index))
+            head (review-text value "head" index)
+            created-text (review-text value "created_at" index)
+            recorded-at (text->record-time created-text index))
     (ok (->pull-review :kind kind
                        :verdict verdict
                        :reviewer reviewer
-                       :head head))))
+                       :head head
+                       :recorded-at recorded-at))))
+
+(defn text->record-time (text index)
+  (match (timestamp-seconds (as-str text))
+    ((some seconds) (ok (->record-time :seconds seconds)))
+    (none (err (item-error/invalid-review-time index (clone text))))))
 
 (defn review-text (value key index)
   (map-err (required-text value key
@@ -208,20 +246,36 @@
     (vec design-review)))
 
 (defn design-changes-of (reviews)
-  (-> reviews
-      (filter (fn (review)
-                (design-changes-review? (deref review))))
-      (map design-review-of)
-      collect))
+  (let (newest-first (-> reviews reverse
+                         (take-while (fn (review)
+                                       (not (design-approval-review? (deref review)))))
+                         (filter (fn (review)
+                                   (design-changes-review? (deref review))))
+                         (map design-review-of)
+                         collect))
+    (do (reverse! newest-first) newest-first)))
+
+(type latest-design-approval-time
+  (fn ((ref (vec pull-review)))
+    (option record-time)))
+
+(defn latest-design-approval-time (reviews)
+  (match (-> reviews reverse
+             (find (fn (review)
+                     (design-approval-review? (deref review)))))
+    ((some review) (some (clone (:recorded-at review))))
+    (none none)))
 
 (type approving-design-review?
   (fn ((ref pull-review) (ref string))
     bool))
 
 (defn approving-design-review? (review head)
-  (and (design-review? review)
-       (approving? review)
+  (and (design-approval-review? review)
        (= (:head review) (clone head))))
+
+(defn design-approval-review? (review)
+  (and (design-review? review) (approving? review)))
 
 (type design-changes-review?
   (fn ((ref pull-review)) bool))
@@ -271,3 +325,30 @@
   (match (json-field value key)
     (none (str default))
     ((some found) (unwrap-or (json-text found) (str default)))))
+
+(defn review-sessions-of (pull)
+  (-> (json-field pull "review_sessions")
+      (then-some (fn (found) (json-array found)))
+      (unwrap-or (vec))
+      (reduce (vec) with-review-session)))
+
+(defn with-review-session (sessions value)
+  (match (review-session-of value)
+    ((some found) (do (push! sessions found) sessions))
+    (none sessions)))
+
+(defn review-session-of (value)
+  (map-some (then-some (json-field value "reviewer")
+              (fn (found) (json-text found)))
+            (fn (reviewer)
+              (->review-session :reviewer reviewer
+                                :kind (then-some (json-field value "kind")
+                                        (fn (found)
+                                          (then-some (json-text found)
+                                                     named-review-kind)))))))
+
+(defn named-review-kind (text)
+  (cond
+    ((= text (str "behavior")) (some review-kind/behavior))
+    ((= text (str "design")) (some review-kind/design))
+    (else none)))
