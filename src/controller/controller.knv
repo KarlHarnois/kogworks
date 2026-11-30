@@ -15,7 +15,8 @@
 (use controller/factory factory-config read-factory
                         read-manager read-runner role)
 
-(use controller/item-list read-item-list running-count)
+(use controller/fields field-error->message)
+(use controller/item-list active-count read-item-list)
 (use controller/json json-error->message parse-json)
 (use controller/log-lines log-action)
 (use controller/manager ensure-manager)
@@ -57,11 +58,13 @@
                        read-stop-signal
                        restore-stop-handlers)
 
-(use controller/rules action-kind action-kind->text
+(use controller/rules ->roadmap-load action-kind
+                      action-kind->text
                       first-controller-action-skipping
                       first-dispatch item-action next-line
                       parse-next-response
-                      parse-ready-response)
+                      parse-ready-response roadmap-load
+                      roadmap-max-active)
 
 (use controller/runner ->send-request)
 (use controller/runner-adapter send-command-for)
@@ -99,11 +102,13 @@
 (defstruct run-state
   :notices (vec notice)
   :watch session-watch
-  :merged int)
+  :merged int
+  :max-active (option int))
 
 (defstruct failed-run
   :report failure-report
-  :merged int)
+  :merged int
+  :max-active (option int))
 
 (defn controller-and-exit (repo poll stall session-check
                                 merge-timeout retry-delay
@@ -120,7 +125,7 @@
     ((err failure)
      (do
        (print-failure repo none none failure)
-       (print-stop none 0 1 rerun)
+       (print-stop none 0 1 rerun none)
        (exit 1)))))
 
 (defn build-controller-settings (poll stall session-check
@@ -150,28 +155,26 @@
   (let (mode (match once (on run-mode/one-pass) (off run-mode/polling)))
     (match (run-controller repo settings mode)
       ((ok _) (do))
-      ((err failed)
-       (fail-stop repo
-                  (:report failed)
-                  (:merged failed)
-                  rerun settings)))))
+      ((err failed) (fail-stop repo failed rerun settings)))))
 
 (defn run-controller (repo settings mode)
   (match (read-factory repo)
     ((err failure)
-     (err (->failed-run :report (->failure-report :manager (read-manager-contact
-                                                             repo)
-                                                  :error (controller-error/factory-failed
-                                                           failure))
-                        :merged 0)))
+     (err (failed-before-start (->failure-report :manager (read-manager-contact
+                                                            repo)
+                                                 :error (controller-error/factory-failed
+                                                          failure)))))
     ((ok config)
      (match (prepare-start repo config)
-       ((err report) (err (->failed-run :report report :merged 0)))
+       ((err report) (err (failed-before-start report)))
        ((ok _)
         (do
           (clean-finished-sessions repo config
                                    (:keep-seconds settings))
           (start-controller repo config settings mode)))))))
+
+(defn failed-before-start (report)
+  (->failed-run :report report :merged 0 :max-active none))
 
 (defn prepare-start (repo config)
   (let-try (_ (check-start-agents repo config)
@@ -215,21 +218,33 @@
 
 (defn start-controller (repo config settings mode)
   (let (remote (clone (:remote settings)))
-    (match (poll-item-list repo config)
-      ((ok running)
+    (match (poll-roadmap-load repo config)
+      ((ok load)
        (do
          (print-start remote
                       (:roadmap config)
                       (some (clone (:manager config)))
-                      running)
-         (run-guarded-loop repo config settings mode)))
-      ((err failure)
-       (err (->failed-run :report (start-failure config
-                                                 (controller-error/item-list-failed
-                                                   failure))
-                          :merged 0))))))
+                      load)
+         (run-guarded-loop repo config settings mode
+                           (:max-active load))))
+      ((err failure) (err (failed-before-start failure))))))
 
-(defn run-guarded-loop (repo config settings mode)
+(type poll-roadmap-load
+  (fn ((ref str) (ref factory-config))
+    (result roadmap-load failure-report)))
+
+(defn poll-roadmap-load (repo config)
+  (let-try (active (map-err (poll-active-count repo config)
+                     (fn (failure) (item-list-start-failure config failure)))
+            max-active (map-err (poll-max-active repo config)
+                         (fn (failure) (start-failure config failure))))
+    (ok (->roadmap-load :active active :max-active max-active))))
+
+(defn item-list-start-failure (config failure)
+  (start-failure config
+                 (controller-error/item-list-failed failure)))
+
+(defn run-guarded-loop (repo config settings mode max-active)
   (do
     (install-stop-handlers)
     (let (result (run-controller-loop
@@ -237,7 +252,8 @@
                    (->run-state :notices (vec)
                                 :watch (->session-watch :checked-at none
                                                         :stuck (vec))
-                                :merged 0)))
+                                :merged 0
+                                :max-active max-active)))
       (restore-stop-handlers)
       result)))
 
@@ -265,7 +281,8 @@
     ((ok progress)
      (->run-state :notices (clone (:notices progress))
                   :watch (clone (:watch progress))
-                  :merged (+ (:merged state) (:merged progress))))
+                  :merged (+ (:merged state) (:merged progress))
+                  :max-active (:max-active state)))
     ((err _) state)))
 
 (defn pass-complete? (mode pass)
@@ -294,7 +311,9 @@
   (match pass
     ((ok _) (ok (do)))
     ((err report)
-     (err (->failed-run :report report :merged (:merged state))))))
+     (err (->failed-run :report report
+                        :merged (:merged state)
+                        :max-active (:max-active state))))))
 
 (type poll-seconds (fn (u32) int))
 
@@ -594,9 +613,39 @@
     ((err reason)
      (err (output-failed (str "ready") command reason)))))
 
-(defn poll-item-list (repo config)
+(defn poll-max-active (repo config)
+  (let (command (roadmap-list-command)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (check-roadmap-list-output command
+                                 (:stdout outcome)
+                                 (:roadmap config))
+      (err (command-failed (str "roadmap list")
+                           (str "-")
+                           command outcome)))))
+
+(type check-roadmap-list-output
+  (fn ((ref command)
+       (ref string)
+       (ref string))
+    (result (option int) controller-error)))
+
+(defn check-roadmap-list-output (command text roadmap)
+  (let-try (document (parse-document (str "roadmap list") command text))
+    (map-err (roadmap-max-active document (as-str roadmap))
+      (fn (failure)
+        (output-failed (str "roadmap list")
+                       command
+                       (field-error->message failure))))))
+
+(defn roadmap-list-command ()
+  (->command :program (str "rmap")
+             :args (vec (str "list") (str "--json"))
+             :label (str "rmap list --json")))
+
+(defn poll-active-count (repo config)
   (map-ok (read-item-list repo (:roadmap config))
-    (fn (items) (running-count items))))
+    (fn (items) (active-count items))))
 
 (defn parse-document (action command text)
   (match (parse-json (as-str text))
@@ -640,8 +689,9 @@
                                      :code 0
                                      :detail (str)))))
 
-(defn fail-stop (repo report merged rerun settings)
-  (let (message (error->message (:error report))
+(defn fail-stop (repo failed rerun settings)
+  (let (report (:report failed)
+        message (error->message (:error report))
         manager (messaged-manager report))
     (if (manager-message? (:error report))
       (send-to-manager repo (:manager report) message)
@@ -650,7 +700,10 @@
                    (:remote settings)
                    manager
                    (:error report))
-    (print-stop (:remote settings) merged 1 rerun)
+    (print-stop (:remote settings)
+                (:merged failed)
+                1 rerun
+                (:max-active failed))
     (exit 1)))
 
 (defn start-failure (config failure)
