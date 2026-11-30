@@ -5,7 +5,8 @@
                        event-error event-error->message
                        event-log fixing-baselines latest-id
                        lifecycle-change parse-event-log
-                       roadmap-id-of)
+                       roadmap-id-of roadmap-lookup
+                       skipped-after skipped-event->message)
 
 (use controller/failure ->action-failure command-effect
                         controller-error)
@@ -19,8 +20,9 @@
                           starting-progress)
 
 (use controller/log ->log-settings ->pr-summary
-                    output-target render-controller-failure
-                    render-item render-start render-stop)
+                    ->skipped-line output-target
+                    render-controller-failure render-item
+                    render-skipped render-start render-stop)
 
 (use controller/log-lines ->log-item ->stop-waiting
                           controller-failure-of
@@ -53,7 +55,8 @@
 
 (defenum log-read-error
   (malformed event-error)
-  (missing-roadmap string))
+  (missing-roadmap string)
+  (unnamed-roadmap int string))
 
 (defenum item-read-error
   (show-failed string int string)
@@ -239,9 +242,13 @@
 
 (defn initial-progress (log roadmap command)
   (match (roadmap-id-of log roadmap)
-    (none (err (invalid-log command
-                            (log-read-error/missing-roadmap (str roadmap)))))
-    ((some id)
+    (missing (err (invalid-log command
+                               (log-read-error/missing-roadmap (str roadmap)))))
+    ((unnamed event-id)
+     (err (invalid-log command
+                       (log-read-error/unnamed-roadmap event-id
+                                                       (str roadmap)))))
+    ((found id)
      (ok (starting-progress (latest-id log)
                             (some id)
                             (fixing-baselines log)
@@ -261,10 +268,14 @@
      (err (invalid-log command (log-read-error/malformed failure))))
     ((ok log)
      (let (entries (wanted-entries progress log)
+           skipped (skipped-after log
+                                  (:event-id progress)
+                                  (:roadmap-id progress))
            events (read-item-events repo items entries)
            time (time-text)
            report (report-events progress events (as-str time)))
        (do
+         (print-skipped-lines remote skipped (as-str time))
          (print-item-lines remote (:lines report))
          (ok (assoc (:progress report)
                     :event-id (max (:event-id (:progress report))
@@ -294,14 +305,29 @@
   (collect (map entries
              (fn (entry) (item-event-for repo items entries entry)))))
 
+(defn print-skipped-lines (remote skipped-events time)
+  (let (settings (settings-for remote))
+    (print-rendered skipped-events
+      (fn (skipped)
+        (render-skipped settings (skipped-line-of skipped time))))))
+
+(defn skipped-line-of (skipped time)
+  (->skipped-line :time (str time)
+                  :event (skipped-event->message skipped)))
+
 (defn print-item-lines (remote lines)
   (let (settings (settings-for remote))
-    (loop (index 0)
-      (if (>= index (len lines))
-        (do)
-        (do
-          (print-lines (render-item settings (clone (at lines index))))
-          (recur (inc index)))))))
+    (print-rendered lines
+      (fn (line)
+        (render-item settings (clone line))))))
+
+(defn print-rendered (values render)
+  (loop (index 0)
+    (if (>= index (len values))
+      (do)
+      (do
+        (print-lines (render (at values index)))
+        (recur (inc index))))))
 
 (type item-event-for
   (fn ((ref str)
@@ -412,7 +438,11 @@
   (match failure
     ((malformed cause) (event-error->message cause))
     ((missing-roadmap name)
-     (str "roadmap \"" name "\" not found in the event log"))))
+     (str "roadmap \"" name "\" not found in the event log"))
+    ((unnamed-roadmap event-id name)
+     (str "event " event-id
+          " creates a roadmap with no `changes.name`, so roadmap \""
+          name "\" cannot be found"))))
 
 (defn log-failure (command outcome)
   (controller-error/command-failed (->action-failure

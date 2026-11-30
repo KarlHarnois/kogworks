@@ -71,6 +71,7 @@ Below 110 columns the track shows glyphs only:
 | Alive | `time  · running <id> <status> <n>m, ... · <n> merged` |
 | Stop | `time  ■ controller stopped  <counts>` followed by sub-lines |
 | Controller failure | `time  controller  <status>` followed by sub-lines |
+| Skipped event | `time  controller  skipped event <id>: <reason>`, with no sub-lines |
 
 Columns are two spaces apart. The time is local wall-clock time as `HH:MM:SS`.
 
@@ -384,6 +385,8 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 | Failures | the controller's own errors |
 
 The controller keeps the ID of the last event it has printed and asks only for later events.
+
+An event that changes no lifecycle status, such as a question report, or whose `changes` lack a field the controller needs, prints no line. At start the controller reads the whole log to count earlier moves to `fixing`, but it skips any event it cannot read with no line. After the start, an event of this roadmap, or of no readable roadmap, that it cannot read prints one skipped event line and the controller keeps running. A `roadmap-created` event with no `changes.name` stops the start with its own error when no event names the roadmap.
 
 ## Not shown
 
