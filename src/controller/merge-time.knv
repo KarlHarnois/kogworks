@@ -5,14 +5,15 @@
                      json-field json-text parse-json)
 
 (use controller/merge-commands log-command)
+(use controller/failure controller-error merge-error)
 
 (use controller/merge-target invalid-output
-                             merge-command-failure)
+                             merge-command-failure
+                             merge-settings merge-target)
 
 (use controller/process execute successful?)
 
-(export merge-start-seconds merge-timed-out?
-        timestamp-seconds)
+(export merge-timed-out? timestamp-seconds)
 
 (def timestamp-seconds
   (rust "{{
@@ -61,23 +62,47 @@
   (rust "std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|duration| i64::try_from(duration.as_secs()).ok())"
     (fn () (option int))))
 
-(defn merge-timed-out? (repo settings item)
-  (match (merge-start-seconds repo item)
-    ((err failure) (err failure))
-    ((ok start)
-     (ok (>= (- (current-seconds) start)
-             (:timeout-seconds settings))))))
+(type merge-timed-out?
+  (fn ((ref str)
+       (ref merge-settings)
+       (ref string)
+       (ref merge-target))
+    (result bool controller-error)))
 
-(defn merge-start-seconds (repo item)
-  (let (command (log-command item))
-    (let (outcome (execute repo command))
-      (if (successful? outcome)
-        (map-err (start-seconds (text-of-outcome outcome))
-          (fn (reason)
-            (invalid-output item command
-                            (str "invalid event JSON")
-                            reason)))
-        (err (merge-command-failure item command outcome))))))
+(defn merge-timed-out? (repo settings item target)
+  (let-try (start (merge-start-seconds repo item target)
+            now (read-clock item target))
+    (ok (>= (- now start) (:timeout-seconds settings)))))
+
+(defn read-clock (item target)
+  (match (now-seconds)
+    ((some seconds) (ok seconds))
+    (none (err (merge-failure (merge-error/clock-unreadable (clone item)
+                                                            (clone (:pull-request
+                                                                     target))))))))
+
+(defn merge-start-seconds (repo item target)
+  (match (read-merge-start repo item)
+    ((ok (some seconds)) (ok seconds))
+    ((ok none)
+     (err (merge-failure (merge-error/no-merge-start (clone item)
+                                                     (clone (:pull-request
+                                                              target))))))
+    ((err failure) (err failure))))
+
+(defn merge-failure (cause)
+  (controller-error/merge-failed cause))
+
+(defn read-merge-start (repo item)
+  (let (command (log-command item)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (map-err (start-seconds (text-of-outcome outcome))
+        (fn (reason)
+          (invalid-output item command
+                          (str "invalid event JSON")
+                          reason)))
+      (err (merge-command-failure item command outcome)))))
 
 (defn text-of-outcome (outcome)
   (str (:stdout outcome)))
@@ -89,7 +114,7 @@
 
 (defn start-seconds-of (document)
   (match (json-field document "events")
-    (none (ok (current-seconds)))
+    (none (ok none))
     ((some value) (events-seconds value))))
 
 (defn events-seconds (value)
@@ -99,7 +124,7 @@
 
 (defn latest-merge-seconds (events index latest)
   (if (>= index (len events))
-    (ok (or-seconds latest))
+    (ok latest)
     (latest-merge-seconds events
                           (inc index)
                           (later-seconds latest
@@ -153,11 +178,3 @@
   (match latest
     (none (some seconds))
     ((some found) (some (if (> found seconds) found seconds)))))
-
-(defn or-seconds (latest)
-  (match latest
-    (none (current-seconds))
-    ((some seconds) seconds)))
-
-(defn current-seconds ()
-  (unwrap-or (now-seconds) 0))
