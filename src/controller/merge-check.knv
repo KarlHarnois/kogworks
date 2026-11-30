@@ -1,6 +1,7 @@
 (module
   "Checks every watched build once per pass and acts on what its pull request shows.")
 
+(use controller/factory factory-config)
 (use controller/failure controller-error)
 
 (use controller/fields field-error->message required-number
@@ -17,7 +18,7 @@
                            disarm disarm-and-stop
                            head-change-error
                            item-fixing-error merge-state
-                           not-approved-error
+                           not-approved-error pr-state
                            read-resume-state
                            timed-out-error)
 
@@ -145,19 +146,41 @@
     (ok number)))
 
 (defn check-target-status (repo config settings item target now)
-  (match (:item-status target)
-    (fixing (check-fixing-merge repo settings item target))
-    (in-review (check-in-review-merge repo settings item target))
-    (_ (check-target-approval repo config settings item target now))))
+  (if (unapproved-merge? target)
+    (disarm-and-stop repo settings item
+                     (:pull-request target)
+                     (not-approved-error item target))
+    (check-with-state repo config settings item target now)))
 
-(defn check-fixing-merge (repo settings item target)
+(defn unapproved-merge? (target)
+  (and (approval-gated-status? (:item-status target))
+       (not-approved? (:approval target))))
+
+(defn approval-gated-status? (status)
+  (match status
+    (fixing false)
+    (in-review false)
+    (_ true)))
+
+(defn not-approved? (approval)
+  (match approval (approved false) (not-approved true)))
+
+(defn check-with-state (repo config settings item target now)
   (match (read-resume-state repo settings item target)
     ((err failure)
      (disarm-and-stop repo settings item
                       (:pull-request target)
                       failure))
     ((ok state)
-     (check-fixing-armed repo settings item target state))))
+     (check-status-with-state repo config settings item
+                              target state now))))
+
+(defn check-status-with-state (repo config settings item target state now)
+  (match (:item-status target)
+    (fixing (check-fixing-armed repo settings item target state))
+    (in-review (check-in-review-armed repo settings item target state))
+    (_ (check-state-verdict repo config settings item target
+                            state now))))
 
 (defn check-fixing-armed (repo settings item target state)
   (match (:auto-merge state)
@@ -166,15 +189,6 @@
                                              (:pull-request target)
                                              (item-fixing-error item target)))
     (auto-merge-state/not-armed (ok merge-outcome/waiting))))
-
-(defn check-in-review-merge (repo settings item target)
-  (match (read-resume-state repo settings item target)
-    ((err failure)
-     (disarm-and-stop repo settings item
-                      (:pull-request target)
-                      failure))
-    ((ok state)
-     (check-in-review-armed repo settings item target state))))
 
 (defn check-in-review-armed (repo settings item target state)
   (match (:auto-merge state)
@@ -209,23 +223,6 @@
     ((err failure) (err failure))
     ((ok _) (ok merge-outcome/waiting))))
 
-(defn check-target-approval (repo config settings item target now)
-  (match (:approval target)
-    (not-approved (disarm-and-stop repo settings item
-                                   (:pull-request target)
-                                   (not-approved-error item target)))
-    (approved (check-target-state repo config settings item target now))))
-
-(defn check-target-state (repo config settings item target now)
-  (match (read-resume-state repo settings item target)
-    ((err failure)
-     (disarm-and-stop repo settings item
-                      (:pull-request target)
-                      failure))
-    ((ok state)
-     (check-state-verdict repo config settings item target
-                          state now))))
-
 (defn check-state-verdict (repo config settings item target state now)
   (match (state-verdict-of target state)
     (merged (close-item repo settings item target))
@@ -243,12 +240,26 @@
                       (:pull-request target)
                       failure))
     ((ok start)
-     (if (merge-timed-out? start now (:timeout-seconds settings))
-       (disarm-and-stop repo settings item
-                        (:pull-request target)
-                        (timed-out-error item target settings))
-       (apply-state-verdict repo config settings item target
-                            verdict)))))
+     (timeout-or-verdict repo config settings item target
+                         verdict start now))))
+
+(type timeout-or-verdict
+  (fn ((ref str)
+       (ref factory-config)
+       (ref merge-settings)
+       (ref string)
+       (ref merge-target)
+       (ref open-verdict)
+       int int)
+    (result merge-outcome controller-error)))
+
+(defn timeout-or-verdict (repo config settings item target verdict start now)
+  (if (merge-timed-out? start now (:timeout-seconds settings))
+    (disarm-and-stop repo settings item
+                     (:pull-request target)
+                     (timed-out-error item target settings))
+    (apply-state-verdict repo config settings item target
+                         verdict)))
 
 (defn apply-state-verdict (repo config settings item target verdict)
   (match verdict
@@ -265,9 +276,10 @@
     state-verdict/moved))
 
 (defn state-of-merge (state auto-merge)
-  (if (= (as-str state) (str "MERGED"))
-    state-verdict/merged
-    (auto-merge-verdict auto-merge)))
+  (match state
+    (pr-state/merged state-verdict/merged)
+    (pr-state/open (auto-merge-verdict auto-merge))
+    (pr-state/closed (auto-merge-verdict auto-merge))))
 
 (defn auto-merge-verdict (auto-merge)
   (match auto-merge
