@@ -346,6 +346,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 | `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status |
 | `<max>` in `<n>/<max> active` | `rmap list --json`, field `max_active` of the roadmap |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
+| Minutes of a running item in the alive line and the stop block | the `at` time of the event that set its status, against the wall clock |
 | The decision under `waiting` | `rmap decision propose --roadmap <roadmap> --item <build> --file - --json`, field `decision.id` |
 | Failures | the controller's own errors |
 
