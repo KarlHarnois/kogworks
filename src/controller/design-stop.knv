@@ -1,0 +1,202 @@
+(module
+  "Decides the next design step of a build from its design changes verdicts, its design-review limit and the owner's answer to its stop decision.")
+
+(use controller/factory design-review-limit)
+(use controller/fields required-number required-text)
+(use controller/item ->design-review design-review)
+(use controller/json json json-array json-field)
+(use factory/json text->json)
+
+(export ->design-stop at-limit? design-step design-step-for
+        design-stop latest-changes stop-answer
+        stop-answer-in stop-document stop-title)
+
+(def merge-option 1)
+
+(def another-round-option 2)
+
+(defstruct design-stop
+  :item string
+  :head string
+  :limit design-review-limit
+  :changes (vec design-review))
+
+(defenum design-step
+  review
+  merge
+  hold
+  raise)
+
+(defenum stop-answer
+  open
+  (accepted int)
+  closed)
+
+(type design-step-for
+  (fn ((ref design-stop) (option stop-answer))
+    design-step))
+
+(defn design-step-for (stop answer)
+  (if (at-limit? stop)
+    (answered-step answer)
+    design-step/review))
+
+(defn at-limit? (stop)
+  (>= (len (:changes stop))
+      (:rounds (:limit stop))))
+
+(type stop-answer-in
+  (fn ((ref json) (ref string))
+    (option stop-answer)))
+
+(defn stop-answer-in (document title)
+  (let (decisions (listed-decisions document))
+    (match (find decisions
+             (fn (decision) (titled? decision title)))
+      ((some decision) (some (decision-answer decision)))
+      (none none))))
+
+(defn stop-document (stop)
+  (let (latest (latest-changes stop))
+    (str "{\"title\":"
+         (text->json (stop-title stop))
+         ",\"context\":"
+         (text->json (stop-context stop latest))
+         ",\"options\":["
+         (option->json (merge-option-title)
+                       (merge-option-description stop))
+         ","
+         (option->json (another-round-title)
+                       (another-round-description))
+         ","
+         (option->json (drop-title stop) (drop-description stop))
+         "],\"recommendation\":{\"option\":" merge-option
+         ",\"reason\":"
+         (text->json (recommendation-reason))
+         "}}")))
+
+(defn stop-title (stop)
+  (str "Choose how "
+       (:item stop)
+       " finishes after "
+       (len (:changes stop))
+       " design reviews asked for changes"))
+
+(defn latest-changes (stop)
+  (match (last (:changes stop))
+    ((some review) (clone review))
+    (none (->design-review :reviewer (str "-") :head (str "-")))))
+
+(defn answered-step (answer)
+  (match answer
+    (none design-step/raise)
+    ((some state) (answer-state-step state))))
+
+(defn answer-state-step (state)
+  (match state
+    ((accepted option) (accepted-step option))
+    (_ design-step/hold)))
+
+(defn accepted-step (option)
+  (cond
+    ((= option merge-option) design-step/merge)
+    ((= option another-round-option) design-step/review)
+    (else design-step/hold)))
+
+(defn listed-decisions (document)
+  (match (json-field document "decisions")
+    (none (vec))
+    ((some value) (unwrap-or (json-array value) (vec)))))
+
+(defn titled? (decision title)
+  (match (required-text decision "title" "title")
+    ((ok text) (= text (clone title)))
+    ((err _) false)))
+
+(defn decision-answer (decision)
+  (match (required-text decision "status" "status")
+    ((ok status) (status-answer decision status))
+    ((err _) stop-answer/closed)))
+
+(defn status-answer (decision status)
+  (cond
+    ((= status (str "proposed")) stop-answer/open)
+    ((= status (str "accepted")) (accepted-answer decision))
+    (else stop-answer/closed)))
+
+(defn accepted-answer (decision)
+  (match (chosen-option decision)
+    ((some option) (stop-answer/accepted option))
+    (none stop-answer/closed)))
+
+(defn chosen-option (decision)
+  (match (json-field decision "outcome")
+    (none none)
+    ((some outcome) (outcome-option outcome))))
+
+(defn outcome-option (outcome)
+  (match (required-number outcome "option" "outcome.option")
+    ((ok text) (ok->option (parse-option text)))
+    ((err _) none)))
+
+(type parse-option
+  (fn (string) (result int parse-int-error)))
+
+(defn parse-option (text)
+  (parse (as-str text)))
+
+(defn ok->option (parsed)
+  (match parsed
+    ((ok option) (some option))
+    ((err _) none)))
+
+(defn stop-context (stop latest)
+  (str (:item stop)
+       " has had "
+       (len (:changes stop))
+       " design reviews that asked for changes, which reaches the factory's design-review limit of "
+       (:rounds (:limit stop))
+       ". The controller starts no further design reviewer for it and does not merge it until you decide. "
+       "The behavior review approved head "
+       (:head stop)
+       " and every acceptance criterion is met on it. "
+       "The findings left are in the latest design review that asked for changes, by "
+       (:reviewer latest)
+       " at head "
+       (:head latest)
+       ", which sent them to the manager."))
+
+(defn option->json (title description)
+  (str "{\"title\":"
+       (text->json title)
+       ",\"description\":"
+       (text->json description)
+       "}"))
+
+(defn merge-option-title ()
+  (str "Accept the remaining findings as follow-ups and merge on the next approvals"))
+
+(defn merge-option-description (stop)
+  (str "The manager turns the findings left into follow-up items, and the controller merges "
+       (:item stop)
+       " on its next merge action without another design review."))
+
+(defn another-round-title ()
+  (str "Run one more design round"))
+
+(defn another-round-description ()
+  (str
+    "The controller starts one more design reviewer on the current head. "
+    "If that review asks for changes, the controller raises a new decision."))
+
+(defn drop-title (stop)
+  (str "Drop " (:item stop)))
+
+(defn drop-description (stop)
+  (str "The owner or the manager drops "
+       (:item stop)
+       " with `rmap item drop`, and the controller holds it until then."))
+
+(defn recommendation-reason ()
+  (str "The behavior review approved the head and every acceptance criterion is met, "
+       "so the findings left can ship as follow-ups."))

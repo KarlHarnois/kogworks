@@ -10,7 +10,7 @@
                         failure-report manager-message?)
 
 (use controller/factory factory-config read-factory
-                        read-manager)
+                        read-manager role)
 
 (use controller/json json-error->message parse-json)
 (use controller/log-lines log-action)
@@ -18,8 +18,8 @@
 
 (use controller/log-report print-action print-failure
                            print-merge-line print-start
-                           print-stop read-log-item
-                           review-log-item)
+                           print-stop print-stop-raised
+                           read-log-item review-log-item)
 
 (use controller/merge ->merge-settings merge-settings
                       start-merge)
@@ -39,11 +39,11 @@
 
 (use controller/remote read-remote)
 
-(use controller/review design-review-gate review-mode
-                       start-review)
+(use controller/review design-gate design-review-gate
+                       review-mode start-review)
 
 (use controller/rules action-kind action-kind->text
-                      first-controller-action first-dispatch
+                      controller-actions first-dispatch
                       item-action next-line
                       parse-next-response
                       parse-ready-response running-count)
@@ -66,6 +66,7 @@
   dispatched
   merged
   handed-back
+  held
   idle)
 
 (defstruct controller-settings
@@ -299,7 +300,7 @@
         manager (configured-manager config))
     (with-notices (continue-from-next repo config manager
                                       settings
-                                      (first-controller-action lines))
+                                      (controller-actions lines))
                   sent)))
 
 (defn notice-route-of (repo config settings)
@@ -314,11 +315,21 @@
      (ok (->pass-progress :outcome done :notices notices)))
     ((err report) (err report))))
 
-(defn continue-from-next (repo config manager settings pending)
-  (match pending
-    ((some action)
-     (take-controller-action repo config manager settings action))
-    (none (run-ready repo config manager settings))))
+(defn continue-from-next (repo config manager settings actions)
+  (loop (index 0)
+    (match (action-outcome-at repo config
+                              (clone manager)
+                              settings actions index)
+      ((some (ok pass-outcome/held)) (recur (inc index)))
+      ((some outcome) outcome)
+      (none (run-ready repo config manager settings)))))
+
+(defn action-outcome-at (repo config manager settings actions index)
+  (if (>= index (len actions))
+    none
+    (some (take-controller-action repo config manager
+                                  settings
+                                  (at actions index)))))
 
 (type take-controller-action
   (fn ((ref str)
@@ -346,16 +357,44 @@
      (design-gated-merge repo config manager settings action
                          role))))
 
+(type design-gated-merge
+  (fn ((ref str)
+       (ref factory-config)
+       (option string)
+       (ref controller-settings)
+       (ref item-action)
+       (ref role))
+    (result pass-outcome failure-report)))
+
 (defn design-gated-merge (repo config manager settings action role)
   (match (design-review-gate repo config (:item action) role)
     ((err failure)
      (err (->failure-report :manager manager :error failure)))
-    ((ok none)
-     (merge-report repo config manager settings action))
-    ((ok (some started))
+    ((ok gate)
+     (design-gate-outcome repo config manager settings
+                          action gate))))
+
+(type design-gate-outcome
+  (fn ((ref str)
+       (ref factory-config)
+       (option string)
+       (ref controller-settings)
+       (ref item-action)
+       design-gate)
+    (result pass-outcome failure-report)))
+
+(defn design-gate-outcome (repo config manager settings action gate)
+  (match gate
+    (merge (merge-report repo config manager settings action))
+    ((started started)
      (started-review-progress settings
                               (:item action)
-                              started review-mode/design))))
+                              started review-mode/design))
+    ((raised raised)
+     (do
+       (print-stop-raised (:remote settings) raised)
+       (ok pass-outcome/held)))
+    (held (ok pass-outcome/held))))
 
 (defn merge-report (repo config manager settings action)
   (let (merge-wait (assoc (clone (:merge-wait settings))

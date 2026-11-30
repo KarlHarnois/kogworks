@@ -1,0 +1,121 @@
+(module
+  "Reads the owner's answer to a build's design stop decision from rmap, and raises that decision through rmap.")
+
+(use controller/design-stop design-stop stop-answer
+                            stop-answer-in stop-document
+                            stop-title)
+
+(use controller/failure ->action-failure controller-error)
+
+(use controller/fields field-error->message required-object
+                       required-text)
+
+(use controller/json json-error->message parse-json)
+
+(use controller/process ->command command command-detail
+                        execute execute-with-input
+                        successful?)
+
+(export raise-stop read-stop-answer)
+
+(def stop-action (str "review"))
+
+(type read-stop-answer
+  (fn ((ref str) (ref design-stop))
+    (result (option stop-answer) controller-error)))
+
+(defn read-stop-answer (repo stop)
+  (let (command (list-command (:item stop))
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (answer-from-output stop command (:stdout outcome))
+      (err (command-failure (:item stop) command outcome)))))
+
+(type raise-stop
+  (fn ((ref str)
+       (ref string)
+       (ref design-stop))
+    (result string controller-error)))
+
+(defn raise-stop (repo roadmap stop)
+  (let (command (propose-command roadmap (:item stop))
+        outcome (execute-with-input repo command
+                                    (as-str (stop-document stop))))
+    (if (successful? outcome)
+      (decision-id-from-output stop command (:stdout outcome))
+      (err (command-failure (:item stop) command outcome)))))
+
+(defn answer-from-output (stop command text)
+  (match (parse-json (as-str text))
+    ((ok document)
+     (ok (stop-answer-in document (stop-title stop))))
+    ((err failure)
+     (err (invalid-output (:item stop)
+                          command
+                          (str "invalid JSON: "
+                               (json-error->message failure)))))))
+
+(defn decision-id-from-output (stop command text)
+  (match (parse-json (as-str text))
+    ((ok document) (decision-id-in stop command document))
+    ((err failure)
+     (err (invalid-output (:item stop)
+                          command
+                          (str "invalid JSON: "
+                               (json-error->message failure)))))))
+
+(defn decision-id-in (stop command document)
+  (match (decision-id document)
+    ((ok id) (ok id))
+    ((err failure)
+     (err (invalid-output (:item stop)
+                          command
+                          (field-error->message failure))))))
+
+(defn decision-id (document)
+  (let-try (decision (required-object document "decision" "decision"))
+    (required-text decision "id" "decision.id")))
+
+(defn list-command (item)
+  (->command :program (str "rmap")
+             :args (vec (str "decision")
+                        (str "list")
+                        (str "--item")
+                        (clone item)
+                        (str "--json"))
+             :label (str "rmap decision list --item " item " --json")))
+
+(defn propose-command (roadmap item)
+  (->command :program (str "rmap")
+             :args (vec (str "decision")
+                        (str "propose")
+                        (str "--roadmap")
+                        (clone roadmap)
+                        (str "--item")
+                        (clone item)
+                        (str "--file")
+                        (str "-")
+                        (str "--json"))
+             :label (str "rmap decision propose --roadmap "
+                         roadmap " --item " item
+                         " --file - --json")))
+
+(defn command-failure (item command outcome)
+  (controller-error/command-failed (->action-failure
+                                     :action (clone stop-action)
+                                     :item (clone item)
+                                     :command (clone (:label command))
+                                     :code (:code outcome)
+                                     :detail (command-detail outcome))))
+
+(type invalid-output
+  (fn ((ref string) (ref command) string)
+    controller-error))
+
+(defn invalid-output (item command reason)
+  (controller-error/command-failed (->action-failure :action (clone stop-action)
+                                                     :item (clone item)
+                                                     :command (clone (:label
+                                                                       command))
+                                                     :code 0
+                                                     :detail reason)))
