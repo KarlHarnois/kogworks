@@ -4,6 +4,7 @@
 (use controller/events advanced-status changes-verdict?
                        event-entry event-error
                        event-error->message event-log
+                       event-time event-time->seconds
                        fixing-baselines latest-id
                        lifecycle-change parse-event-log
                        roadmap-id-of roadmap-lookup
@@ -15,14 +16,15 @@
 (use controller/json json json-error->message json-field
                      json-text parse-json)
 
-(use controller/lifecycle ->item-event event-item-id
-                          item-event log-progress
+(use controller/lifecycle ->item-event ->timed-event
+                          event-item-id item-event
+                          log-progress replay-events
                           report-events review-baselines
-                          running-items-at
-                          starting-progress)
+                          running-items-at starting-progress
+                          timed-event)
 
 (use controller/log ->log-settings ->pr-summary
-                    ->skipped-line output-target
+                    ->skipped-line item-line output-target
                     render-alive render-controller-failure
                     render-item render-skipped render-start
                     render-stop)
@@ -40,7 +42,7 @@
                              merge-target sent-back)
 
 (use controller/merge-time read-clock)
-(use controller/log-notice item-notice notice-line)
+(use controller/log-notice notice-line waiting-notice)
 
 (use controller/process ->command command command-detail
                         execute successful?)
@@ -56,15 +58,16 @@
 (use controller/rules item-kind item-kind-of)
 
 (use controller/surroundings local-time local-time->text
-                             read-color-mode
+                             local-time-at read-color-mode
                              stderr-terminal? stderr-width)
 
 (export ->alive-clock ->printed-progress alive-clock
-        merge-log-item print-alive print-delivery
-        print-events print-failure print-notice
-        print-session print-signal-stop print-start
-        print-stop print-stop-raised printed-progress
-        read-log-item readable-log-items review-log-item
+        log-opening merge-log-item print-alive
+        print-delivery print-events print-failure
+        print-notice print-replay print-session
+        print-signal-stop print-start print-stop
+        print-stop-raised printed-progress read-log-item
+        readable-log-items review-log-item
         sent-back-log-item start-progress)
 
 (defstruct alive-clock
@@ -75,10 +78,18 @@
   :progress log-progress
   :last-line last-line)
 
+(defstruct log-opening
+  :progress log-progress
+  :replay (vec item-line))
+
 (defenum log-read-error
   (malformed event-error)
   (missing-roadmap string)
   (unnamed-roadmap int string))
+
+(defstruct item-read
+  :item string
+  :document (result json item-read-error))
 
 (defenum item-read-error
   (show-failed string int string)
@@ -101,7 +112,7 @@
 
 (type print-notice
   (fn ((ref (option string))
-       (ref item-notice))
+       (ref waiting-notice))
     last-line))
 
 (defn print-notice (remote notice)
@@ -148,11 +159,22 @@
                        (:started clock)))
     (print-lines (render-alive (settings-for remote) line))))
 
-(defn start-progress (repo roadmap)
+(defn print-replay (remote lines)
+  (print-item-lines remote lines))
+
+(type start-progress
+  (fn ((ref str)
+       (ref string)
+       (ref (vec string)))
+    (result log-opening controller-error)))
+
+(defn start-progress (repo roadmap active)
   (let (command (log-command none))
     (let (outcome (execute repo command))
       (if (successful? outcome)
-        (start-progress-from roadmap (:stdout outcome) command)
+        (start-progress-from repo roadmap active
+                             (:stdout outcome)
+                             command)
         (err (log-failure command outcome))))))
 
 (type print-events
@@ -283,11 +305,152 @@
                                           (fn (argument) (str argument))))
                                " "))))
 
-(defn start-progress-from (roadmap text command)
+(defn start-progress-from (repo roadmap active text command)
   (match (parse-event-log text)
     ((err failure)
      (err (invalid-log command (log-read-error/malformed failure))))
-    ((ok log) (initial-progress log roadmap command))))
+    ((ok log) (opening-of repo log roadmap active command))))
+
+(type opening-of
+  (fn ((ref str)
+       (ref event-log)
+       (ref string)
+       (ref (vec string))
+       (ref command))
+    (result log-opening controller-error)))
+
+(defn opening-of (repo log roadmap active command)
+  (let-try (progress (initial-progress log roadmap command))
+    (ok (->log-opening
+          :replay (replay-lines repo log (:roadmap-id progress) active)
+          :progress progress))))
+
+(type replay-lines
+  (fn ((ref str)
+       (ref event-log)
+       (ref (option string))
+       (ref (vec string)))
+    (vec item-line)))
+
+(defn replay-lines (repo log roadmap-id active)
+  (let (entries (active-entries log roadmap-id active)
+        reads (read-active-items repo (logged-items active entries)))
+    (replay-events (starting-progress 0
+                                      (clone roadmap-id)
+                                      (vec)
+                                      (vec))
+                   (timed-events repo reads entries))))
+
+(type active-entries
+  (fn ((ref event-log)
+       (ref (option string))
+       (ref (vec string)))
+    (vec event-entry)))
+
+(defn active-entries (log roadmap-id active)
+  (collect (map (filter (:entries log)
+                  (fn (entry) (active-entry? roadmap-id active entry)))
+                (fn (entry) (clone entry)))))
+
+(type active-entry?
+  (fn ((ref (option string))
+       (ref (vec string))
+       (ref event-entry))
+    bool))
+
+(defn active-entry? (roadmap-id active entry)
+  (and (= (some (clone (:roadmap-id entry)))
+          roadmap-id)
+       (contains? active (event-item-id (:change entry)))))
+
+(type logged-items
+  (fn ((ref (vec string))
+       (ref (vec event-entry)))
+    (vec string)))
+
+(defn logged-items (active entries)
+  (collect (map (filter active
+                  (fn (item) (logged-item? entries item)))
+                (fn (item) (clone item)))))
+
+(type logged-item?
+  (fn ((ref (vec event-entry)) (ref string))
+    bool))
+
+(defn logged-item? (entries item)
+  (any? entries
+    (fn (entry)
+      (= (event-item-id (:change entry)) item))))
+
+(type read-active-items
+  (fn ((ref str) (ref (vec string)))
+    (vec item-read)))
+
+(defn read-active-items (repo active)
+  (collect (map active
+             (fn (item)
+               (->item-read :item (str item)
+                            :document (show-item-document repo item))))))
+
+(type timed-events
+  (fn ((ref str)
+       (ref (vec item-read))
+       (ref (vec event-entry)))
+    (vec timed-event)))
+
+(defn timed-events (repo reads entries)
+  (collect (map entries
+             (fn (entry)
+               (->timed-event
+                 :time (event-time->text (:time entry))
+                 :event (replayed-event repo reads entries entry))))))
+
+(type replayed-event
+  (fn ((ref str)
+       (ref (vec item-read))
+       (ref (vec event-entry))
+       (ref event-entry))
+    item-event))
+
+(defn replayed-event (repo reads entries entry)
+  (let (change (:change entry)
+        item (event-item-id change))
+    (match (find reads
+             (fn (read) (= (:item read) item)))
+      ((some read) (read-item-event read entries entry))
+      (none (shown-item-event repo item entry)))))
+
+(type read-item-event
+  (fn ((ref item-read)
+       (ref (vec event-entry))
+       (ref event-entry))
+    item-event))
+
+(defn read-item-event (read entries entry)
+  (match (:document read)
+    ((ok document)
+     (document-item-event
+       (listed-document-item (:item read) entries entry document)
+       entry document))
+    ((err failure)
+     (failed-item-event (:item read) entry failure))))
+
+(type listed-document-item
+  (fn ((ref string)
+       (ref (vec event-entry))
+       (ref event-entry)
+       (ref json))
+    log-item))
+
+(defn listed-document-item (item entries entry document)
+  (entry-log-item (ref (log-item-of-document (str item) document))
+                  entries entry))
+
+(defn event-time->text (time)
+  (match time
+    ((event-time/at seconds)
+     (local-time->text (local-time-at seconds)))
+    (event-time/unreadable (local-time->text none))))
 
 (defn initial-progress (log roadmap command)
   (match (roadmap-id-of log roadmap)
@@ -458,7 +621,7 @@
 (defn listed-item-event (repo found entry)
   (let (evidence (listed-evidence repo (ref found) (:change entry)))
     (->item-event :change (clone (:change entry))
-                  :at (:at entry)
+                  :at (event-time->seconds (:time entry))
                   :item found
                   :read-error none
                   :evidence evidence)))
@@ -488,25 +651,26 @@
 
 (defn shown-item-event (repo item entry)
   (match (show-item-document repo item)
-    ((ok document) (document-item-event item entry document))
-    ((err failure)
-     (->item-event :change (clone (:change entry))
-                   :at (:at entry)
-                   :item (fallback-log-item (str item))
-                   :read-error (some (item-read-error->message failure))
-                   :evidence review-evidence-read/not-read))))
+    ((ok document)
+     (document-item-event (log-item-of-document (str item) document)
+                          entry document))
+    ((err failure) (failed-item-event item entry failure))))
+
+(defn failed-item-event (item entry failure)
+  (->item-event :change (clone (:change entry))
+                :at (event-time->seconds (:time entry))
+                :item (fallback-log-item (str item))
+                :read-error (some (item-read-error->message failure))
+                :evidence review-evidence-read/not-read))
 
 (type document-item-event
-  (fn ((ref string)
-       (ref event-entry)
-       (ref json))
+  (fn (log-item (ref event-entry) (ref json))
     item-event))
 
-(defn document-item-event (item entry document)
-  (let (log-item (log-item-of-document (str item) document)
-        evidence (document-evidence (:change entry) (ref log-item) document))
+(defn document-item-event (log-item entry document)
+  (let (evidence (document-evidence (:change entry) (ref log-item) document))
     (->item-event :change (clone (:change entry))
-                  :at (:at entry)
+                  :at (event-time->seconds (:time entry))
                   :item log-item
                   :read-error none
                   :evidence evidence)))

@@ -7,9 +7,9 @@
         clock-time->minute-text clock-time->text color-mode
         color-settings color-settings->color-mode colorterm
         env-flag local-time local-time->minute-text
-        local-time->text read-color-mode read-color-settings
-        second-of-day->clock-time stderr-terminal?
-        stderr-width stream)
+        local-time->text local-time-at read-color-mode
+        read-color-settings second-of-day->clock-time
+        stderr-terminal? stderr-width stream)
 
 (def environment-set?
   (rust "std::env::var_os({0}).is_some()"
@@ -87,10 +87,17 @@
   }}"
     (fn () (option int))))
 
-(def local-second-of-day
+(def now-seconds
+  (rust "std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .ok()
+    .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())"
+    (fn () (option int))))
+
+(def local-second-of-day-at
   (rust "{{
     #[cfg(unix)]
-    fn read_second_of_day() -> Option<i64> {{
+    fn read_second_of_day(epoch_seconds: i64) -> Option<i64> {{
       use std::os::raw::{{c_char, c_int, c_long}};
       #[repr(C)]
       struct LocalTime {{
@@ -109,13 +116,7 @@
       unsafe extern \"C\" {{
         fn localtime_r(time: *const c_long, result: *mut LocalTime) -> *mut LocalTime;
       }}
-      let seconds = c_long::try_from(
-        std::time::SystemTime::now()
-          .duration_since(std::time::UNIX_EPOCH)
-          .ok()?
-          .as_secs(),
-      )
-      .ok()?;
+      let seconds = c_long::try_from(epoch_seconds).ok()?;
       let mut time = LocalTime {{
         seconds: 0,
         minutes: 0,
@@ -139,12 +140,12 @@
       }}
     }}
     #[cfg(not(unix))]
-    fn read_second_of_day() -> Option<i64> {{
+    fn read_second_of_day(_epoch_seconds: i64) -> Option<i64> {{
       None
     }}
-    read_second_of_day()
+    read_second_of_day({0})
   }}"
-    (fn () (option int))))
+    (fn (int) (option int))))
 
 (defstruct color-settings
   :stderr-terminal stream
@@ -186,10 +187,13 @@
     color-mode/no-color))
 
 (defn local-time ()
-  (match (local-second-of-day)
-    ((some second-of-day)
-     (some (second-of-day->clock-time second-of-day)))
+  (match (now-seconds)
+    ((some seconds) (local-time-at seconds))
     (none none)))
+
+(defn local-time-at (seconds)
+  (map-some (local-second-of-day-at seconds)
+            second-of-day->clock-time))
 
 (defn second-of-day->clock-time (second-of-day)
   (->clock-time :hours (/ second-of-day 3600)
