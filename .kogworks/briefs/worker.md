@@ -119,6 +119,12 @@ The status word is `DONE`, `DONE_WITH_CONCERNS`, `BLOCKED`, or `NEEDS_CONTEXT`.
 
 **Write the body to standard input.**
 
+## Status
+
+**State the status of an item or a decision only from an `rmap` read made in the same turn.** For an item, run `rmap item show <item id>`. For a decision, run `rmap decision show <decision id>`. NEVER state a status from memory or from an earlier turn. If the read fails, state that the status is unknown.
+
+The status word of the done report is not the status of an item.
+
 ## Limits
 
 - NEVER merge a pull request.
