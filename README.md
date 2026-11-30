@@ -29,6 +29,16 @@ A repository describes its factory in `.kogworks/factory.knv`. Each clause of th
 
 A role without `:brief` gets the brief `.kogworks/briefs/<role name>.md`, so the `worker` role above gets `.kogworks/briefs/worker.md`.
 
+## Design-review stop
+
+The factory's design-review limit caps the design reviews of a build that ask for changes. `:design-review-limit` sets the limit, which is 3 by default. At the limit, the controller starts no further design reviewer for the build. It raises one rmap decision for the owner instead. The decision names the build, the rounds and the latest design review that asked for changes. It offers three options:
+
+1. Accept the remaining findings as follow-ups. The controller then merges the build on its next merge action.
+2. Run one more design round. The controller then starts one more design reviewer. If that review asks for changes, the controller raises a new decision.
+3. Drop the build.
+
+Until the owner accepts option 1 or 2, the controller holds the build and never merges it.
+
 ## Usage
 
 ```text
