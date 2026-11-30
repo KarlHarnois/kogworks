@@ -2,9 +2,9 @@
   "Runs the programs the controller calls, and reads the files it needs.")
 
 (export ->command ->outcome canonical-path command
-        command-detail execute join-path outcome
-        read-optional-text-file read-text-file successful?
-        text-file?)
+        command-detail execute execute-with-input join-path
+        outcome read-optional-text-file read-text-file
+        successful? text-file?)
 
 (def run
   (rust "{{
@@ -14,6 +14,28 @@
     child.output().map_err(|error| error.to_string())
   }}"
     (fn ((ref str) (ref (vec string)) (ref str))
+      (result process-output string))))
+
+(def run-with-input
+  (rust "(|| -> Result<std::process::Output, String> {{
+    use std::io::Write;
+    let mut child = std::process::Command::new({0})
+      .args({1}.iter().map(|argument| argument.as_str()))
+      .current_dir({2})
+      .stdin(std::process::Stdio::piped())
+      .stdout(std::process::Stdio::piped())
+      .stderr(std::process::Stdio::piped())
+      .spawn()
+      .map_err(|error| error.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {{
+      stdin.write_all({3}.as_bytes()).map_err(|error| error.to_string())?;
+    }}
+    child.wait_with_output().map_err(|error| error.to_string())
+  }})()"
+    (fn ((ref str)
+         (ref (vec string))
+         (ref str)
+         (ref str))
       (result process-output string))))
 
 (def exit-code
@@ -71,15 +93,18 @@
   (fn ((ref str) (ref command)) outcome))
 
 (defn execute (dir command)
-  (match (run (as-str (:program command))
-              (:args command)
-              dir)
-    ((ok output)
-     (->outcome :code (exit-code output)
-                :stdout (stdout-text output)
-                :stderr (stderr-text output)))
-    ((err reason)
-     (->outcome :code -1 :stdout (str) :stderr reason))))
+  (outcome-of (run (as-str (:program command))
+                   (:args command)
+                   dir)))
+
+(type execute-with-input
+  (fn ((ref str) (ref command) (ref str))
+    outcome))
+
+(defn execute-with-input (dir command input)
+  (outcome-of (run-with-input (as-str (:program command))
+                              (:args command)
+                              dir input)))
 
 (defn successful? (outcome)
   (= (:code outcome) 0))
@@ -89,6 +114,15 @@
     (if (empty? stderr-line)
       (last-line (as-str (:stdout outcome)))
       stderr-line)))
+
+(defn outcome-of (ran)
+  (match ran
+    ((ok output)
+     (->outcome :code (exit-code output)
+                :stdout (stdout-text output)
+                :stderr (stderr-text output)))
+    ((err reason)
+     (->outcome :code -1 :stdout (str) :stderr reason))))
 
 (defn last-line (text)
   (let (found (last (collect (filter (lines text) non-blank?))))

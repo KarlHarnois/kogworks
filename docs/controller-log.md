@@ -119,6 +119,7 @@ The status is at most 11 characters. It carries no SHA and no duration.
 | `fixing (n)` | build | the item moves to `fixing`; `n` is the round that follows | gray |
 | `new head` | build | a new head is recorded during a review | yellow |
 | `abandoned` | build | a review session ends with no verdict | yellow |
+| `waiting` | build | the build reaches the design-review limit and the controller raises a decision for the owner | yellow |
 | `merging` | build | the item moves to `merging` | gray |
 | `merged #n` | build | the item closes as `merged`; `#n` is the pull request | `merged` green |
 | `reported` | research, design | the item moves to `reported` | gray |
@@ -175,6 +176,21 @@ Under `changes`:
 Under `verifying`: one `criterion <n>` line reading `no verdict on this head` for each criterion without a verdict, then `reviewer`.
 
 Under `abandoned`: `session`, with the session that ended.
+
+Under `waiting`:
+
+| Label | Value |
+|---|---|
+| `decision` | the decision, the count of design reviews that asked for changes, and the design-review limit |
+| `reviewer` | the latest design review that asked for changes, with its head |
+
+```
+15:12:40  rm-2f77  build ✓ review ✓ merge ○  waiting      Stop the design rounds
+          ├─ decision     rm-0b5d for the owner: 3 design reviews asked for changes, the limit is 3
+          ╰─ reviewer     design-rm-2f77-3333333 at 3333333, the latest design review that asked for changes
+```
+
+The controller prints the `waiting` line once, when it raises the decision. While the decision waits, the notice for the decision prints on later passes.
 
 Under `fixing (n)`, only when no review verdict came before it: `moved`, reading `in_review to fixing with no review verdict`.
 
@@ -327,6 +343,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 | `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status |
 | `<max>` in `<n>/<max> active` | `rmap list --json`, field `max_active` of the roadmap |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
+| The decision under `waiting` | `rmap decision propose --roadmap <roadmap> --item <build> --file - --json`, field `decision.id` |
 | Failures | the controller's own errors |
 
 The controller keeps the ID of the last event it has printed and asks only for later events.
