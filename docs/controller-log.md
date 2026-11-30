@@ -212,10 +212,11 @@ Failures:
           ╰─ next         find what holds #35 open, then rerun
 
 14:31:10  rm-77c0  build ✓ review ✓ merge ✗  refused      Print the stop summary when the controller exits
-          ├─ error        `gh api repos/KarlHarnois/kogworks --jq .allow_auto_merge` printed `false`, not `true`
+          ├─ error        `gh api repos/KarlHarnois/kogworks/branches/main/protection --jq
+          │               .required_status_checks.contexts | length` reports no required status check
           ├─ pr           #37  build-rm-77c0 @ a81f0c2
           ├─ manager      message sent to kw-manager
-          ╰─ next         enable "Allow auto-merge" in the repository settings, then rerun
+          ╰─ next         add a required status check to the main branch protection, then rerun
 
 14:35:48  rm-77c0  build ✓ review ✗ merge ○  failed       Print the stop summary when the controller exits
           ├─ error        a session named review-rm-77c0-a81f0c2 already exists
