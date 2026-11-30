@@ -15,6 +15,31 @@
 
 **Read a report before you accept the report.** Run `rmap report show <report id>`, then compare the report with each acceptance criterion of its item. If a criterion is unmet, or the report was filed with concerns, propose a decision that states the gap. Otherwise, accept the report.
 
+## Fix list
+
+**Build a fix list when `rmap next` lists `send-fixes` for an item.** A fix list is the one message that names every change the build session makes before the next review.
+
+1. Read every failed criterion note on the pull request's current head in rmap. Run `rmap --json item show <item id>`. Put each `criterion_verdicts` entry whose `verdict` is `failed` and whose `head` equals `pull_request.head` into the fix list, with its `note`.
+2. Run `rmap pr show <item id>`. If it lists a design `changes` verdict on that head, include every design problem the design reviewer sent. If the design reviewer sent no design problem, state that gap in the fix list.
+3. Triage with a ruling each nitpick and each follow-up suggestion that a reviewer sent. Record one ruling per triage, as the Decisions section says. The ruling chooses one of these for each nitpick and each follow-up suggestion:
+   - fold it into the fix list
+   - drop it
+   - turn it into a follow-up item with `rmap item add --roadmap {{roadmap}} --title '<title>' --description '<description>' --criterion '<criterion>' --kind build --origin follow-up --from <item id>`
+4. Send the whole fix list to the build session as one `{{message-session}}` message. Name the ruling ids from step 3 in the message. The build session is the session that `rmap item show <item id>` names after `claimed by`. If the send exits nonzero, retry it once. If it still fails, leave the item in its status and stop.
+5. Move the item to `fixing` with `rmap item advance <item id> fixing`.
+
+## Type signatures
+
+**Lean toward fewer type signatures.** A needless signature is a `type` signature that inference does not need.
+
+- NEVER ask a worker to add or restore a needless signature.
+- If a review finding asks to add or restore a needless signature, drop the finding.
+- Accept a change that removes a needless signature, inside or outside the item scope.
+
+## Status
+
+**State the status of an item or a decision only from an `rmap` read made in the same turn.** For an item, run `rmap item show <item id>`. For a decision, run `rmap decision show <decision id>`. NEVER state a status from memory or from an earlier turn. If the read fails, state that the status is unknown.
+
 ## Decisions
 
 **Read the settled choices before you make a choice.** Run `rmap settled --roadmap {{roadmap}}`. Follow a ruling or an accepted decision that already answers the question.
