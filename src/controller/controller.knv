@@ -4,6 +4,7 @@
 (use knave-commandant switch-state)
 (use controller/agents check-agents)
 (use controller/cap read-cap set-command)
+(use controller/cleanup clean-finished-sessions)
 (use controller/dispatch dispatch)
 
 (use controller/failure ->action-failure ->failure-report
@@ -85,6 +86,7 @@
   :stall-seconds int
   :started instant
   :merge-wait merge-settings
+  :keep-seconds int
   :remote (option string))
 
 (defstruct run-state
@@ -95,14 +97,17 @@
   :report failure-report
   :merged int)
 
-(defn controller-and-exit (repo poll stall merge-timeout retry-delay once rerun)
+(defn controller-and-exit (repo poll stall merge-timeout
+                                retry-delay keep-sessions
+                                once rerun)
   (match (canonical-repo repo)
     ((ok absolute)
      (let (remote (read-remote (as-str absolute)))
        (run-controller-and-exit (as-str absolute)
                                 (build-controller-settings
                                   poll stall merge-timeout
-                                  retry-delay remote)
+                                  retry-delay keep-sessions
+                                  remote)
                                 once rerun)))
     ((err failure)
      (do
@@ -110,7 +115,9 @@
        (print-stop none 0 1 rerun)
        (exit 1)))))
 
-(defn build-controller-settings (poll stall merge-timeout retry-delay remote)
+(defn build-controller-settings (poll stall merge-timeout
+                                      retry-delay
+                                      keep-sessions remote)
   (let (pass-seconds (poll-seconds poll)
         merge-wait (->merge-settings
                      :timeout-seconds (poll-seconds merge-timeout)
@@ -121,6 +128,7 @@
                            :stall-seconds (poll-seconds stall)
                            :started (now)
                            :merge-wait merge-wait
+                           :keep-seconds (poll-seconds keep-sessions)
                            :remote (clone remote))))
 
 (defn canonical-repo (repo)
@@ -149,7 +157,11 @@
     ((ok config)
      (match (prepare-start repo config)
        ((err report) (err (->failed-run :report report :merged 0)))
-       ((ok _) (start-controller repo config settings mode))))))
+       ((ok _)
+        (do
+          (clean-finished-sessions repo config
+                                   (:keep-seconds settings))
+          (start-controller repo config settings mode)))))))
 
 (defn prepare-start (repo config)
   (let-try (_ (check-start-agents repo config)
