@@ -110,7 +110,7 @@ At each check, the controller acts on each session on its turn by the state that
 
 The controller restarts a session at most 2 times in one turn. The third time the controller finds the session stuck, the controller sends the manager a notice and leaves the session.
 
-The controller measures the wait from the first check that sees the session `waiting` on its turn. The default `--stall` is 900 seconds. A check that sees the session in another state ends the wait. The controller nudges a session at most 1 time in one turn. After the nudge, the wait starts again. If the session waits `--stall` seconds again, the controller sends the manager a notice and leaves the session.
+The controller measures the wait from the first check that sees the session `waiting` on its turn. The default `--stall` is 900 seconds. A check that sees the session in another state ends the wait. A check that does not find the session in the runner's listing keeps the wait. The controller nudges a session at most 1 time in one turn. After the nudge, the wait starts again. If the session waits `--stall` seconds again, the controller sends the manager a notice and leaves the session.
 
 For each nudge and each give-up, the log prints one item line with the status `waiting` and one `worker` or `reviewer` sub-line: `nudged <session> · idle <n>m` or `<session> still stuck · message sent to <manager>`.
 
