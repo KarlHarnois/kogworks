@@ -1,0 +1,98 @@
+(module
+  "Builds temporary git repositories where a feature branch's new head merges main into its approved head in different ways.")
+
+(use controller/clean-merge ->merge-heads)
+
+(export build-merge-repo merge-scenario)
+
+(def repository-script
+  (str
+    "set -e\n" "root=$1\n" "scenario=$2\n"
+    "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1\n"
+    "export GIT_AUTHOR_NAME=fake GIT_AUTHOR_EMAIL=fake@example.com\n"
+    "export GIT_COMMITTER_NAME=fake GIT_COMMITTER_EMAIL=fake@example.com\n"
+    "mkdir -p \"$root\"\n" "cd \"$root\"\n"
+    "git init -q --bare -b main remote.git\n"
+    "git clone -q remote.git work 2>/dev/null\n" "cd work\n"
+    "git symbolic-ref HEAD refs/heads/main\n"
+    "printf 'base\\n' > shared\n" "git add shared\n"
+    "git commit -q -m base\n" "git push -q origin main\n"
+    "git switch -q -c feature\n"
+    "printf 'feature\\n' > shared\n"
+    "printf 'feature\\n' > feature\n"
+    "git add shared feature\n" "git commit -q -m feature\n"
+    "approved=$(git rev-parse HEAD)\n"
+    "git push -q origin feature\n" "git switch -q main\n"
+    "if [ \"$scenario\" = resolved-conflict ]; then\n"
+    "  printf 'main\\n' > shared\n" "else\n"
+    "  printf 'main\\n' > main\n" "fi\n" "git add -A\n"
+    "git commit -q -m main\n" "git push -q origin main\n"
+    "git switch -q feature\n" "case \"$scenario\" in\n"
+    "  clean-merge)\n" "    git merge -q --no-edit main\n"
+    "    ;;\n" "  resolved-conflict)\n"
+    "    git merge -q --no-edit main >/dev/null 2>&1 || true\n"
+    "    printf 'resolved\\n' > shared\n"
+    "    git add shared\n" "    git commit -q --no-edit\n"
+    "    ;;\n" "  merge-with-extra-commit)\n"
+    "    git merge -q --no-edit main\n"
+    "    printf 'extra\\n' > extra\n" "    git add extra\n"
+    "    git commit -q -m extra\n" "    ;;\n" "  rebased)\n"
+    "    git rebase -q main\n" "    ;;\n"
+    "  amended-merge)\n" "    git merge -q --no-edit main\n"
+    "    printf 'amended\\n' > feature\n"
+    "    git add feature\n"
+    "    git commit -q --amend --no-edit\n" "    ;;\n"
+    "esac\n" "git push -q -f origin feature\n"
+    "printf '%s %s\\n' \"$approved\" \"$(git rev-parse HEAD)\"\n"
+    "mkdir -p ../repo\n" "cd ../repo\n" "git init -q\n"
+    "git remote add origin \"$(cd .. && pwd)/remote.git\"\n"
+    "git fetch -q origin main\n"
+    "git remote set-head origin main\n"
+    "command -v git > ../real-git\n"))
+
+(def run-script
+  (rust "{{
+    let output = std::process::Command::new(\"sh\")
+      .arg(\"-c\")
+      .arg({0})
+      .arg(\"git-fixture\")
+      .arg({1})
+      .arg({2})
+      .output()
+      .map_err(|error| error.to_string())?;
+    if output.status.success() {{
+      Ok(String::from_utf8_lossy(output.stdout.as_slice()).into_owned())
+    }} else {{
+      Err(String::from_utf8_lossy(output.stderr.as_slice()).into_owned())
+    }}
+  }}"
+    (fn ((ref str) (ref str) (ref str))
+      (result string string))))
+
+(defenum merge-scenario
+  clean-merge
+  resolved-conflict
+  merge-with-extra-commit
+  rebased
+  amended-merge)
+
+(defn build-merge-repo (root scenario)
+  (let-try (printed (run-script (as-str repository-script)
+                                (as-str root)
+                                (as-str (scenario->text scenario))))
+    (ok (heads-of printed))))
+
+(defn heads-of (printed)
+  (let (commits (collect (map (split (trim (as-str printed)) " ")
+                           (fn (part) (str part)))))
+    (->merge-heads :approved (clone (at commits 0))
+                   :merged (clone (at commits 1))
+                   :base (str "main"))))
+
+(defn scenario->text (scenario)
+  (match scenario
+    (clean-merge (str "clean-merge"))
+    (resolved-conflict (str "resolved-conflict"))
+    (merge-with-extra-commit (str "merge-with-extra-commit"))
+    (rebased (str "rebased"))
+    (amended-merge (str "amended-merge"))))

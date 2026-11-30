@@ -55,6 +55,8 @@ You can stop the controller with Ctrl-C or SIGTERM at any moment. The controller
 
 On each pass, the controller reads every build in `merging` once. When GitHub reports a pull request ready, the controller runs `gh pr merge <n> --merge --match-head-commit <approved head>`. The controller merges at most one pull request in a pass. A pull request that is not ready waits for the next pass, up to `--merge-timeout`.
 
+If an approved build's new head only merges the base branch cleanly, the controller carries the approval to that head. The controller runs `rmap pr carry` and starts no review. A merge that resolves a conflict, or any other change, gets a review as before.
+
 [`docs/controller-log.md`](docs/controller-log.md) lists what the log prints for each merge state.
 
 ## Session cleanup

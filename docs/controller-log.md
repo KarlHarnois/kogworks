@@ -106,7 +106,7 @@ Below 110 columns the track shows only the glyphs, for example `✓▸○`, padd
 
 ### Status
 
-The status is at most 11 characters. It carries no SHA and no duration.
+The status is at most 11 characters, except `approval carried`. It carries no SHA and no duration.
 
 | Status | Kind | When | Style |
 |---|---|---|---|
@@ -119,6 +119,7 @@ The status is at most 11 characters. It carries no SHA and no duration.
 | `changes` | build | a review records the verdict `changes` | yellow |
 | `fixing (n)` | build | the item moves to `fixing`; `n` is the round that follows | gray |
 | `new head` | build | a new head is recorded during a review | yellow |
+| `approval carried` | build | rmap carries the approved head's verdicts to a new head that only merges the base cleanly | green |
 | `abandoned` | build | a review session ends with no verdict | yellow |
 | `waiting` | build | the build reaches the design-review limit and the controller raises a decision for the owner | yellow |
 | `waiting` | any | the controller starts a worker or reviewer session that ringleader does not list | yellow |
@@ -160,6 +161,24 @@ A check run fails when it completes with the conclusion `FAILURE`, `TIMED_OUT`, 
 
 A hand back does not stop the controller, and the controller takes the next action of another item. An item with no worker session to message fails as `refused`. The mergeable state `UNKNOWN` is not a conflict: the build waits for the next pass.
 
+### Approval carry
+
+When `rmap next` asks for a review of a build, the controller first checks the new head. The check passes when the new head only merges the base branch cleanly into the approved head. The approved head is the head of the pull request's latest review, when that review approves. The controller runs `git fetch origin <base> <new head>` and then checks, with git, that:
+
+1. the new head has exactly two parents,
+2. one parent is the approved head,
+3. the other parent is on `origin/<base>`,
+4. `git merge-tree --write-tree` of the two parents gives the new head's tree.
+
+If every check holds, the controller runs `rmap pr carry` and starts no review. The carry's reason reads `the head only merges <base> cleanly into the approved head`. rmap records the carry, and the log prints `approval carried` from that rmap event. On the next pass, the approved build moves on to the merge.
+
+If the check fails, the controller starts the review as before and prints nothing for the carry. A failed git command or an rmap refusal of the carry counts as a failed check.
+
+```
+16:04:11  rm-35cb  build ✓ review ✓ merge ○  approval carried  Add kogworks check and remove the module and format commands
+          ╰─ carried      9f1c2ab to 4f5a6b7
+```
+
 ### Title
 
 The title is last on the line. It uses the default text color. It is cut with `…` to fit the terminal width, and never for any other reason.
@@ -194,6 +213,8 @@ Under `changes`:
 Under `verifying`: one `criterion <n>` line reading `no verdict on this head` for each criterion without a verdict, then `reviewer`.
 
 Under `abandoned`: `session`, with the session that ended.
+
+Under `approval carried`: `carried`, reading `<approved head> to <new head>` with each head cut to 7 characters.
 
 Under `waiting` for an item whose action waits on the manager or the user, one sub-line names who must act:
 
