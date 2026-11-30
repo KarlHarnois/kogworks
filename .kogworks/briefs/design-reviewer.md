@@ -22,6 +22,17 @@ The worktree is already at the pull request head.
 3. Review only the design of the pull request, with the `{{skill}}` skill.
 4. Do not review the behavior against the acceptance criteria. Another reviewer owns that.
 
+## Design findings
+
+**Keep reviewing after the first design problem.** Find every design problem on the head before you record the design verdict.
+
+**Check the design of each of these places before you stop reviewing:**
+
+- the code that delivers each acceptance criterion
+- each state or branch the change adds
+- each error path and each stop path
+- each input format the change reads
+
 ## Design verdict
 
 **Record the design verdict LAST.** `rmap pr review` ends the live review session. Run:
