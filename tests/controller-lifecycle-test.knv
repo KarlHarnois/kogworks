@@ -3,22 +3,40 @@
                        lifecycle-change review-verdict)
 
 (use controller/lifecycle ->item-event ->log-progress
-                          advance-progress event-line
-                          fixing-round-for report-events
-                          review-outcome review-session)
+                          ->running-entry advance-progress
+                          event-line fixing-round-for
+                          report-events review-outcome
+                          review-session running-items-at)
 
 (use controller/log ->pr-summary ->running-item log-status
                     running-status stage-state sub-line
                     track)
 
 (use controller/log-lines ->log-item)
-(use controller/merge-target ->hand-back merge-approval)
+
+(use controller/merge-target ->hand-back hand-back-reason
+                             merge-approval)
+
 (use controller/review review-approval review-mode)
 
 (use controller/review-evidence ->review-evidence
                                 review-evidence-read)
 
 (use controller/rules item-kind)
+
+(defn item-event-of (change item)
+  (->item-event :change change
+                :at none
+                :item item
+                :read-error none
+                :evidence review-evidence-read/not-read))
+
+(defn claimed-at (seconds)
+  (->item-event :change (lifecycle-change/claimed (str "rm-0001"))
+                :at (some seconds)
+                :item (build-item merge-approval/not-approved)
+                :read-error none
+                :evidence review-evidence-read/not-read))
 
 (defn build-item (approval)
   (->log-item :id (str "rm-0001")
@@ -95,6 +113,7 @@
         event (fn (change)
                 (->item-event :change change
                               :item (clone item)
+                              :at none
                               :read-error none
                               :evidence review-evidence-read/not-read))
         events (vec (event (lifecycle-change/head-recorded (str "rm-0001")))
@@ -112,9 +131,9 @@
                (vec log-status/reviewing log-status/new-head
                     log-status/changes)))
     (assert (= (:running (:progress report))
-               (vec (->running-item :id (str "rm-0001")
-                                    :status running-status/changes
-                                    :minutes 0))))))
+               (vec (->running-entry :id (str "rm-0001")
+                                     :status running-status/changes
+                                     :since none))))))
 
 (deftest an-abandoned-review-shows-abandoned
   (assert (= (line-status (lifecycle-change/abandoned (str "rm-0001")
@@ -135,25 +154,27 @@
              3)))
 
 (deftest a-merged-close-counts-once-and-clears-the-running-item
-  (let (running (vec (->running-item :id (str "rm-0001")
-                                     :status running-status/merging
-                                     :minutes 0))
+  (let (running (vec (->running-entry :id (str "rm-0001")
+                                      :status running-status/merging
+                                      :since none))
         next (advance-progress (progress 0 0 0 running)
-                               (lifecycle-change/closed (str "rm-0001")
-                                                        closed-status/merged)
-                               (build-item merge-approval/not-approved)))
+                               (item-event-of
+                                 (lifecycle-change/closed (str "rm-0001")
+                                                          closed-status/merged)
+                                 (build-item merge-approval/not-approved))))
     (assert (= (:merged next) 1))
     (assert (= (:accepted next) 0))
     (assert (empty? (:running next)))))
 
 (deftest an-accepted-close-counts-once-and-clears-the-running-item
-  (let (running (vec (->running-item :id (str "rm-0002")
-                                     :status running-status/reported
-                                     :minutes 0))
-        next (advance-progress (progress 0 0 0 running)
-                               (lifecycle-change/closed (str "rm-0002")
-                                                        closed-status/accepted)
-                               (build-item merge-approval/not-approved)))
+  (let (running (vec (->running-entry :id (str "rm-0002")
+                                      :status running-status/reported
+                                      :since none))
+        next (advance-progress
+               (progress 0 0 0 running)
+               (item-event-of (lifecycle-change/closed (str "rm-0002")
+                                                       closed-status/accepted)
+                              (build-item merge-approval/not-approved))))
     (assert (= (:merged next) 0))
     (assert (= (:accepted next) 1))
     (assert (empty? (:running next)))))
@@ -162,12 +183,14 @@
   (let (item (build-item merge-approval/not-approved)
         events (vec (->item-event :change (lifecycle-change/claimed (str "rm-0001"))
                                   :item (clone item)
+                                  :at none
                                   :read-error none
                                   :evidence review-evidence-read/not-read)
                     (->item-event :change (lifecycle-change/advanced
                                             (str "rm-0001")
                                             advanced-status/fixing)
                                   :item (clone item)
+                                  :at none
                                   :read-error none
                                   :evidence review-evidence-read/not-read)
                     (->item-event :change (lifecycle-change/reviewed
@@ -175,6 +198,7 @@
                                             review-verdict/approve
                                             (fake-mark))
                                   :item (clone item)
+                                  :at none
                                   :read-error none
                                   :evidence review-evidence-read/not-read))
         report (report-events (progress 0 0 0 (vec)) events "14:00:00")
@@ -188,26 +212,28 @@
   (let (item (assoc (build-item merge-approval/approved)
                     :kind item-kind/research)
         claimed (advance-progress (progress 0 0 0 (vec))
-                                  (lifecycle-change/claimed (str "rm-0001"))
-                                  (clone item))
+                                  (item-event-of (lifecycle-change/claimed (str "rm-0001"))
+                                                 (clone item)))
         reviewing (advance-progress (clone claimed)
-                                    (lifecycle-change/review-started (str "rm-0001")
-                                                                     (str "review-rm-0001"))
-                                    (clone item)))
+                                    (item-event-of (lifecycle-change/review-started
+                                                     (str "rm-0001")
+                                                     (str "review-rm-0001"))
+                                                   (clone item))))
     (assert (= (:running claimed)
-               (vec (->running-item :id (str "rm-0001")
-                                    :status running-status/researching
-                                    :minutes 0))))
+               (vec (->running-entry :id (str "rm-0001")
+                                     :status running-status/researching
+                                     :since none))))
     (assert (= (:running reviewing)
-               (vec (->running-item :id (str "rm-0001")
-                                    :status running-status/verifying
-                                    :minutes 0))))))
+               (vec (->running-entry :id (str "rm-0001")
+                                     :status running-status/verifying
+                                     :since none))))))
 
 (deftest a-recorded-head-is-new-while-a-second-review-is-open
   (let (item (build-item merge-approval/not-approved)
         event (fn (change)
                 (->item-event :change change
                               :item (clone item)
+                              :at none
                               :read-error none
                               :evidence review-evidence-read/not-read))
         events (vec (event (lifecycle-change/review-started (str "rm-0001")
@@ -235,12 +261,14 @@
 
 (deftest a-fixing-line-keeps-its-hand-back-before-the-reasons
   (let (item (assoc (build-item merge-approval/approved)
-                    :hand-back (some (->hand-back :base (str "main")
+                    :hand-back (some (->hand-back :reason (hand-back-reason/conflict
+                                                            (str "main"))
                                                   :session (str "build-rm-0001")
                                                   :after 0)))
         events (vec (->item-event
                       :change (lifecycle-change/advanced (str "rm-0001")
                                                          advanced-status/fixing)
+                      :at none
                       :item item
                       :read-error none
                       :evidence (review-evidence-read/read (->review-evidence
@@ -258,8 +286,24 @@
   (let (events (vec (->item-event :change (lifecycle-change/advanced
                                             (str "rm-0001")
                                             advanced-status/fixing)
+                                  :at none
                                   :item (build-item merge-approval/not-approved)
                                   :read-error none
                                   :evidence review-evidence-read/not-read))
         report (report-events (progress 0 0 0 (vec)) events "14:00:00"))
     (assert (empty? (:sub-lines (at (:lines report) 0))))))
+
+(deftest a-running-item-shows-the-whole-minutes-since-its-status-began
+  (let (claimed (advance-progress (progress 0 0 0 (vec))
+                                  (claimed-at 1000)))
+    (assert (= (running-items-at claimed (+ 1000 (* 12 60) 59))
+               (vec (->running-item :id (str "rm-0001")
+                                    :status running-status/building
+                                    :minutes 12))))))
+
+(deftest a-running-item-with-no-event-time-shows-zero-minutes
+  (let (claimed (advance-progress (progress 0 0 0 (vec))
+                                  (item-event-of (lifecycle-change/claimed (str "rm-0001"))
+                                                 (build-item merge-approval/not-approved))))
+    (assert (= (:minutes (at (running-items-at claimed 5000) 0))
+               0))))

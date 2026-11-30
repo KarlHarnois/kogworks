@@ -8,9 +8,11 @@
                        notice-message notice-step
                        plan-notices stall-message)
 
+(use controller/log-mark last-line later-line)
 (use controller/process execute successful?)
 
-(export ->notice-route notice-route send-notices)
+(export ->notice-route notice-route send-notices
+        sent-notices)
 
 (defstruct notice-route
   :repo string
@@ -18,42 +20,63 @@
   :runner runner
   :clock notice-clock)
 
+(defstruct sent-notices
+  :notices (vec notice)
+  :last-line last-line)
+
+(defstruct taken-notice
+  :notice notice
+  :last-line last-line)
+
 (defn send-notices (route previous waiting)
   (let (steps (plan-notices previous waiting (:clock route)))
     (loop (index 0
-           sent (vec))
+           sent (->sent-notices :notices (vec) :last-line last-line/silent))
       (if (>= index (len steps))
         sent
         (recur (inc index)
-               (with-step! route sent (at steps index)))))))
+               (with-step route sent (at steps index)))))))
 
-(defn with-step! (route sent step)
-  (let (taken (take-step route sent step))
-    (push! sent taken)
-    sent))
+(defn with-step (route sent step)
+  (let (taken (take-step route (:notices sent) step)
+        notices (clone (:notices sent)))
+    (push! notices (clone (:notice taken)))
+    (->sent-notices :notices notices
+                    :last-line (later-line (clone (:last-line sent))
+                                           (clone (:last-line taken))))))
 
 (defn take-step (route sent step)
   (match step
-    ((keep known) (clone known))
-    ((resend known) (resent route sent known))
+    ((keep known) (unprinted (clone known)))
+    ((resend known) (unprinted (resent route sent known)))
     ((repeat known) (repeated route sent known))
     ((announce action) (announced route sent action))))
 
+(defn unprinted (notice)
+  (->taken-notice :notice notice :last-line last-line/silent))
+
 (defn announced (route sent action)
-  (let (message (notice-message action))
-    (eprintln message)
-    (->notice :action (clone action)
-              :delivery (delivery-of route sent message)
-              :seen-at (:now (:clock route))
-              :told-at (:now (:clock route)))))
+  (let (message (notice-message action)
+        mark (print-notice-line message))
+    (->taken-notice :notice (->notice :action (clone action)
+                                      :delivery (delivery-of route sent message)
+                                      :seen-at (:now (:clock route))
+                                      :told-at (:now (:clock route)))
+                    :last-line mark)))
 
 (defn repeated (route sent known)
-  (let (message (stall-message known (:clock route)))
+  (let (message (stall-message known (:clock route))
+        mark (print-notice-line message))
+    (->taken-notice :notice (->notice :action (clone (:action known))
+                                      :delivery (delivery-of route sent message)
+                                      :seen-at (:seen-at known)
+                                      :told-at (:now (:clock route)))
+                    :last-line mark)))
+
+(defn print-notice-line (message)
+  (do
     (eprintln message)
-    (->notice :action (clone (:action known))
-              :delivery (delivery-of route sent message)
-              :seen-at (:seen-at known)
-              :told-at (:now (:clock route)))))
+    (last-line/printed (now))))
 
 (defn resent (route sent known)
   (let (message (latest-message known (:clock route)))
