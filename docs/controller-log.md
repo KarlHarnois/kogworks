@@ -207,7 +207,7 @@ Under `waiting` for an item whose action waits on the manager or the user, one s
           ╰─ manager      send fixes · message sent to kw-manager
 ```
 
-The controller sends the notice to the manager first, then prints this `waiting` line once with the result of the send, and prints no other text for that notice. `<reason>` is the last line of the error from the runner's send command. When an earlier send in the same pass failed, the controller does not try this one, and `<reason>` reads `an earlier message in this pass failed, so this one was not sent`.
+The controller sends the notice to the manager first, then prints this `waiting` line once with the result of the send, and prints no other text for that notice. `<reason>` is the last line of the error from the runner's send command, or `exit code <n>` when the command failed without printing anything. When an earlier send in the same pass failed, the controller does not try this one, and `<reason>` reads `an earlier message in this pass failed, so this one was not sent`.
 
 ```
 04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
