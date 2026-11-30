@@ -28,7 +28,9 @@ At 118 columns:
           ├─ criterion 4  the return to fixing leaves auto-merge armed
           ╰─ reviewer     review-rm-8bdc-7da1703, behavior review
 14:09:40  rm-8bdc  build ▸ review ↺ merge ○  fixing (2)   Disarm auto-merge when the approved head changes or the ite…
-14:14:40  · running rm-8bdc fixing 5m, rm-35cb building 12m, rm-c41e researching 12m · 0 merged
+14:14:40  controller  no change for 5m
+          ├─ running      rm-8bdc fixing 5m · rm-35cb building 12m · rm-c41e researching 12m
+          ╰─ merged       0 since 14:02
 14:15:03  rm-8bdc  build ✓ review ▸ merge ○  reviewing    Disarm auto-merge when the approved head changes or the ite…
 14:17:44  rm-8bdc  build ✓ review ✓ merge ▸  merging      Disarm auto-merge when the approved head changes or the ite…
 14:18:40  rm-8bdc  build ✓ review ✓ merge ✓  merged #33   Disarm auto-merge when the approved head changes or the ite…
@@ -68,7 +70,7 @@ Below 110 columns the track shows glyphs only:
 | Start | `time  ● controller started  <name> · manager <session> · <n>/<max> active` |
 | Item | `time  id  track  status  title` |
 | Sub-line | `├─ label  value`, indented under the item ID |
-| Alive | `time  · running <id> <status> <n>m, ... · <n> merged` |
+| Alive | `time  controller  no change for <n>m` followed by a `running` and a `merged` sub-line |
 | Stop | `time  ■ controller stopped  <counts>` followed by sub-lines |
 | Controller failure | `time  controller  <status>` followed by sub-lines |
 | Skipped event | `time  controller  skipped event <id>: <reason>`, with no sub-lines |
@@ -358,7 +360,18 @@ Failures:
 
 The controller prints the alive line when 5 minutes pass with no other line. It prints it again after every further 5 quiet minutes. The time is measured from the last line printed, and the check also runs while the controller waits for a merge.
 
-The line is gray. It names each running item with its status and the whole minutes it has spent there, then the count of merged items. When that does not fit the terminal width, it shows counts only: `· 3 running · 0 merged · 0 accepted`.
+The line says that it printed because nothing changed. `<n>` is the whole minutes since the last line the controller printed:
+
+```
+16:22:57  controller  no change for 5m
+          ├─ running      rm-4b4f fixing 7m · rm-e06e fixing 8m · rm-bfd7 building 7m · rm-dfeb building 5m
+          ╰─ merged       2 since 16:11
+```
+
+| Label | Value |
+|---|---|
+| `running` | each active item with its status and the whole minutes it has spent there, separated by ` · `, or `nothing` when no item is active. It wraps like other sub-lines on a narrow terminal. |
+| `merged` | the count of items merged in this run, then `since` and the time the controller started as `HH:MM`, or `--:--` when the controller could not read the local time at start |
 
 ## Stop block
 
