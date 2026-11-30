@@ -4,7 +4,8 @@
 (use knave-commandant switch-state)
 (use controller/agents check-agents)
 (use controller/cap read-cap set-command)
-(use controller/cleanup clean-finished-sessions)
+(use controller/cleanup ->cleanup-route clean-sessions)
+(use controller/cleanup-plan fresh-cleanup-memory)
 (use controller/dispatch dispatch)
 
 (use controller/failure ->action-failure ->failure-report
@@ -182,11 +183,7 @@
     ((ok config)
      (match (prepare-start repo config)
        ((err report) (err (failed-before-start report)))
-       ((ok _)
-        (do
-          (clean-finished-sessions repo config
-                                   (:keep-seconds settings))
-          (run-controller-from repo config settings mode)))))))
+       ((ok _) (run-controller-from repo config settings mode))))))
 
 (defn failed-before-start (report)
   (->failed-run :report report
@@ -286,7 +283,8 @@
                    repo config settings mode
                    (->run-state :notices (vec)
                                 :watch (->session-watch :checked-at none
-                                                        :stuck (vec))
+                                                        :stuck (vec)
+                                                        :cleanup (fresh-cleanup-memory))
                                 :progress progress
                                 :max-active max-active)))
       (restore-stop-handlers)
@@ -450,23 +448,33 @@
   (let (now (elapsed-seconds settings))
     (if (check-due? watch now (:session-check-seconds settings))
       (check-sessions (session-route-of repo config settings)
+                      (cleanup-route-of repo config settings)
                       watch lines now)
       (ok (clone watch)))))
 
-(defn check-sessions (route watch lines now)
+(defn check-sessions (route cleanup watch lines now)
   (let-try (view (read-session-view route)
             turns (read-turn-starts route (session-turns lines)))
-    (ok (->session-watch :checked-at (some now)
-                         :stuck (restart-stuck route
-                                               (:stuck watch)
-                                               (ref turns)
-                                               (ref view))))))
+    (ok (->session-watch
+          :checked-at (some now)
+          :stuck (restart-stuck route
+                                (:stuck watch)
+                                (ref turns)
+                                (ref view))
+          :cleanup (clean-sessions cleanup view (:cleanup watch))))))
 
 (defn session-route-of (repo config settings)
   (->session-route :repo (str repo)
                    :manager (clone (:manager config))
                    :runner (:runner config)
                    :remote (clone (:remote settings))))
+
+(defn cleanup-route-of (repo config settings)
+  (->cleanup-route :repo (str repo)
+                   :runner (:runner config)
+                   :manager (clone (:manager config))
+                   :roadmap (clone (:roadmap config))
+                   :keep-seconds (:keep-seconds settings)))
 
 (defn elapsed-seconds (settings)
   (whole-seconds (elapsed (:started settings))))
