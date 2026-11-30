@@ -77,9 +77,34 @@ Below 110 columns the track shows glyphs only:
 
 Columns are two spaces apart. The time is local wall-clock time as `HH:MM:SS`.
 
-The start line is the first line of a run. It ends with `<n>/<max> active`, such as `6/6 active`, so you see at a glance whether the roadmap has a free slot. `<n>` is the count of the roadmap's active items: the items in the status `dispatched`, `reported`, `in_review`, `fixing` or `merging` when the controller starts. It prints even when it is 0. `<max>` is the roadmap's max active in rmap. When the roadmap has no max active, or the controller stops before it reads one, the line ends with `<n> active`.
+The start line follows the replayed lines, or is the first line of a run when no line is replayed. It divides the lines of earlier runs from the lines of this run. It ends with `<n>/<max> active`, such as `6/6 active`, so you see at a glance whether the roadmap has a free slot. `<n>` is the count of the roadmap's active items: the items in the status `dispatched`, `reported`, `in_review`, `fixing` or `merging` when the controller starts. It prints even when it is 0. `<max>` is the roadmap's max active in rmap. When the roadmap has no max active, or the controller stops before it reads one, the line ends with `<n> active`.
 
 When no manager is configured, the start line reads `no manager` in yellow in place of `manager <session>`.
+
+## Replay at start
+
+When the controller starts, it replays the work already in progress, so the log shows the state of the roadmap without waiting for the next change.
+
+1. An active item is an item of the controller's roadmap in the status `dispatched`, `reported`, `in_review`, `fixing` or `merging`.
+2. For each active item, the controller prints one item line for the latest event that the live log prints a line for. The line is the same line, with the same track, status, title, colors and sub-lines, as the live log prints for that event.
+3. The time of a replayed line is the local time of its event, with no date.
+4. The replayed lines are in event order, oldest first. The start line prints after them with the start time.
+5. `n` in a replayed `fixing (n)` counts every move of the item to `fixing`, as the live log does.
+6. An active item with no printable event prints no line. With no active item, the start line prints alone.
+7. The live log then starts after the latest event at start, so no event prints twice in one run.
+8. A failed or malformed `rmap log` at start stops the controller as a controller failure, before the start line.
+
+For a controller started at 03:14:50 with three active items:
+
+```
+02:31:07  rm-9eca  build ▸ review ○ merge ○  building     Print lifecycle lines in the controller log from the rmap e…
+03:02:44  rm-b33c  build ✓ review ▸ merge ○  reviewing    Color the banner, time, item ID, tree and stop block in the…
+03:10:19  rm-ab9c  build ▸ review ↺ merge ○  fixing (2)   Branch the worker brief on the item kind
+03:14:50  ● controller started  factory-mvp · manager kw-manager · 3/6 active
+03:15:21  rm-e296  build ▸ review ○ merge ○  building     Drop the ● mark from the controller log banner
+```
+
+The start line divides the lines of earlier runs from the lines of this run: each line above it replays an event from before the start, and each line below it is a change seen by this run.
 
 ## Item line
 
@@ -91,6 +116,7 @@ The track shows the lifecycle. The status shows the kind.
 |---|---|---|
 | build | `build review merge` | `dispatched`, `in_review`, `fixing`, `merging`, `merged` |
 | research, design, any other kind | `write accept` | `dispatched`, `reported`, `accepted` |
+| decision | `raise decide` | the actor of the decision's action in `rmap next`: `manager` to raise, `user` to decide |
 
 Each stage is followed by one glyph:
 
@@ -104,7 +130,7 @@ Each stage is followed by one glyph:
 
 The track is padded to the width of the build track so the status column lines up.
 
-Below 110 columns the track shows only the glyphs, for example `✓▸○`, padded to three glyphs.
+Below 110 columns the track shows only the glyphs, for example `✓▸○` or `▸○`, padded to three glyphs.
 
 ### Status
 
@@ -218,12 +244,12 @@ Under `abandoned`: `session`, with the session that ended.
 
 Under `approval carried`: `carried`, reading `<approved head> to <new head>` with each head cut to 7 characters.
 
-Under `waiting` for an item whose action waits on the manager or the user, one sub-line names who must act:
+Under `waiting` for an item or a decision whose action waits on the manager or the user, one sub-line names who must act:
 
 | Label | Value |
 |---|---|
-| `manager` | the action in words, then `· message sent to <manager session>` when the send succeeded, or `· message to <manager session> failed: <reason>` when it failed |
-| `user` | `rmap item show <id>`, the command the person runs next |
+| `manager` | the action in words, `raise` for a decision, then `· message sent to <manager session>` when the send succeeded, or `· message to <manager session> failed: <reason>` when it failed |
+| `user` | `rmap item show <id>` for an item, or `rmap decision show <id>` for a decision, the command the person runs next |
 
 ```
 04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
@@ -237,7 +263,16 @@ The controller sends the notice to the manager first, then prints this `waiting`
           ╰─ manager      send fixes · message to kw-manager failed: the manager is not at its prompt
 ```
 
-The `user` sub-line does not say whether the send succeeded. The text sent to the manager is unchanged. The line prints even when a `changes` line for the same item printed just before. A stall repeat, an undelivered message and a notice for a decision still print the bare notice text.
+The `user` sub-line does not say whether the send succeeded. The text sent to the manager is unchanged. The line prints even when a `changes` line for the same item printed just before. A stall repeat and an undelivered message still print the bare notice text.
+
+For a decision, the ID column holds the decision's ID and the title is the decision's title. The track shows `raise ▸ decide ○` while the manager must put the decision to the owner, and `raise ✓ decide ▸` while the owner must settle it:
+
+```
+05:38:40  rm-4ea7  raise ▸ decide ○          waiting      Nitpicks never block a review, and the manager triages each
+          ╰─ manager      raise · message sent to kw-manager
+05:40:12  rm-4ea7  raise ✓ decide ▸          waiting      Nitpicks never block a review, and the manager triages each
+          ╰─ user         rmap decision show rm-4ea7
+```
 
 The track follows the item's status in `rmap`:
 
@@ -453,17 +488,19 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 
 | Shown | Read from |
 |---|---|
+| Replayed lines at start | `rmap log --json`, the latest printable event of each active item, and its field `at` for the time |
 | Lifecycle changes | `rmap log --since <event id> --json`, event types `item-claimed`, `item-reported`, `review-started`, `item-reviewed`, `item-advanced`, `head-recorded`, `session-ended`, `item-closed` |
 | Title, kind, criteria, verdicts, reviews | `rmap item show <id> --json`, fields `item`, `criterion_verdicts`, `pull_request.reviews` |
 | `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status, read at start and again at stop |
 | `<max>` in `<n>/<max> active` | `rmap list --json`, field `max_active` of the roadmap |
 | Status, kind and title on a `waiting` line for a notice | `rmap next --roadmap <name> --json`, fields `status`, `kind` and `title` of the item's line |
+| ID, title and track on a `waiting` line for a decision | `rmap next --roadmap <name> --json`, fields `decision` and `title` of the decision's line, and `actor` of its action |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
 | Minutes of a running item in the alive line and the stop block | the `at` time of the event that set its status, against the wall clock |
 | The decision under `waiting` | `rmap decision propose --roadmap <roadmap> --item <build> --file - --json`, field `decision.id` |
 | Failures | the controller's own errors |
 
-The controller keeps the ID of the last event it has printed and asks only for later events.
+The controller keeps the ID of the latest event at start, then of the last event it has printed, and asks only for later events.
 
 An event that changes no lifecycle status, such as a question report, or whose `changes` lack a field the controller needs, prints no line. At start the controller reads the whole log to count earlier moves to `fixing`, but it skips any event it cannot read with no line. After the start, an event of this roadmap, or of no readable roadmap, that it cannot read prints one skipped event line and the controller keeps running. A `roadmap-created` event with no `changes.name` stops the start with its own error when no event names the roadmap.
 

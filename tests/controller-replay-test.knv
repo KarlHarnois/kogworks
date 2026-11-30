@@ -1,0 +1,101 @@
+(use fixtures/controller-fixture default-settings exit-code
+                                 prepare-repo run-controller
+                                 stderr-text write-fakes
+                                 write-text)
+
+(def replay-ids
+  (vec (str "rm-6141")
+       (str "rm-08da")
+       (str "rm-2ac1")
+       (str "rm-c521")))
+
+(def replayed-lines
+  (vec (str "20:31:05  rm-2ac1  build ▸ review ↺ merge ○  fixing (2)   Branch the worker brief on the item kind")
+       (str "20:31:07  rm-08da  build ✓ review ▸ merge ○  reviewing    Color the banner in the controller log")
+       (str "20:31:09  rm-6141  build ▸ review ○ merge ○  building     Print lifecycle lines in the controller log")))
+
+(def wait-next
+  (str "{\"next\":[{\"item\":\"rm-9999\",\"kind\":\"build\",\"status\":\"open\",\"title\":\"Fake item\",\"actions\":["
+       "{\"action\":\"wait\",\"actor\":\"controller\"}]}]}"))
+
+(def empty-ready (str "{\"ready\":[]}"))
+
+(def no-items (str "{\"items\":[]}"))
+
+(defn setup (name items-json)
+  (let (root (str "target/knave/controller-tests/" name))
+    (let-try (_ (prepare-repo (as-str root))
+              _ (write-fakes (as-str root)
+                             (assoc (default-settings (clone wait-next)
+                                                      (clone empty-ready))
+                                    :items-json items-json))
+              _ (write-text (as-str (str root "/log-start.json"))
+                            (as-str (replay-fixture "log")))
+              _ (write-item-shows (as-str root)))
+      (ok root))))
+
+(defn write-item-shows (root)
+  (loop (index 0)
+    (if (>= index (len replay-ids))
+      (ok (do))
+      (match (write-item-show root (at replay-ids index))
+        ((ok _) (recur (inc index)))
+        ((err reason) (err reason))))))
+
+(defn write-item-show (root id)
+  (write-text (as-str (str root "/item-" id ".json"))
+              (as-str (replay-fixture (str "item-" id)))))
+
+(defn replay-fixture (name)
+  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/replay/" name ".json")))))
+
+(defn run (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--once"))))
+
+(type lines-before-banner
+  (fn ((ref string)) (vec string)))
+
+(defn lines-before-banner (text)
+  (collect (map (take-while (lines text)
+                  (fn (line)
+                    (not (contains? line "controller started"))))
+                (fn (line) (str line)))))
+
+(type item-line-count
+  (fn ((ref string) (ref str)) int))
+
+(defn item-line-count (text marker)
+  (count (filter (lines text)
+           (fn (line) (contains? line marker)))))
+
+(deftest replays-the-latest-line-of-each-active-item-before-the-banner
+  (let (root (unwrap-ok (setup "replay-active" (replay-fixture "items"))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 0))
+      (assert (= (lines-before-banner (stderr-text output))
+                 replayed-lines))
+      (assert (contains? (stderr-text output)
+                         "controller started  fake-roadmap")))))
+
+(deftest prints-the-banner-alone-when-no-item-is-active
+  (let (root (unwrap-ok (setup "replay-none" (clone no-items))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 0))
+      (assert (empty? (lines-before-banner (stderr-text output))))
+      (assert (contains? (stderr-text output) "· 0/1 active")))))
+
+(deftest prints-no-replayed-line-twice
+  (let (root (unwrap-ok (setup "replay-once" (replay-fixture "items"))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (item-line-count (stderr-text output) "  rm-2ac1  ") 1)))))
+
+(deftest stops-before-the-banner-when-the-start-log-fails
+  (let (root (unwrap-ok (setup "replay-log-fails" (replay-fixture "items"))))
+    (unwrap-ok (write-text (as-str (str root "/log-start.json"))
+                           "not json"))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "controller  log failed"))
+      (assert (not (contains? (stderr-text output) "controller started"))))))
