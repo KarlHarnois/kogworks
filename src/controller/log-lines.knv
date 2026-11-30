@@ -1,7 +1,8 @@
 (module
   "Builds the controller log lines from controller values.")
 
-(use controller/failure brief-role controller-error
+(use controller/failure action-failure brief-role
+                        controller-error
                         factory-error->message merge-error
                         signal-stopped->text stop-audience
                         unknown-agent->text)
@@ -11,14 +12,13 @@
                     item-line log-status pr-summary
                     stage-state sub-line track)
 
-(use controller/merge-target merge-event)
+(use controller/merge-target hand-back merge-approval)
 (use controller/runner-adapter runner-error->message)
 (use controller/rules ->roadmap-load item-kind)
 (use controller/session-watch turn-role)
 
-(export ->log-item ->stop-waiting action-line
-        controller-failure-of failure-item-id failure-line
-        log-action log-item main-failure merge-event-line
+(export ->log-item ->stop-waiting controller-failure-of
+        failure-item-id failure-line log-item main-failure
         session-line short-head start-of stop-of
         stop-waiting waiting-line)
 
@@ -27,7 +27,9 @@
   :kind item-kind
   :title string
   :branch (option string)
-  :pull-request (option pr-summary))
+  :approval merge-approval
+  :pull-request (option pr-summary)
+  :hand-back (option hand-back))
 
 (defstruct stop-waiting
   :decision string
@@ -36,12 +38,11 @@
   :reviewer string
   :head string)
 
-(defenum log-action
+(defenum failed-stage
   dispatch
   review
   verify
-  merge
-  merged)
+  merge)
 
 (defn start-of (time roadmap manager load)
   (->start-line :time (str time)
@@ -49,40 +50,15 @@
                 :manager manager
                 :load load))
 
-(defn stop-of (time merged failed rerun max-active)
-  (let (running (vec)
-        load (->roadmap-load :active (len running)
-                             :max-active max-active))
-    (->stop-line :time (str time)
-                 :merged merged
-                 :accepted 0
-                 :failed failed
-                 :running running
-                 :load load
-                 :rerun (str rerun))))
-
-(type merge-event-line
-  (fn (string (ref log-item) (ref merge-event))
-    item-line))
-
-(defn merge-event-line (time log-item event)
-  (match event
-    (merging (action-line time log-item log-action/merge))
-    (closed (action-line time log-item log-action/merged))
-    ((sent-back back) (sent-back-line time log-item back))))
-
-(type action-line
-  (fn (string (ref log-item) log-action) item-line))
-
-(defn action-line (time log-item action)
-  (->item-line :time (str time)
-               :id (clone (:id log-item))
-               :track (action-track (:kind log-item) action)
-               :status (action-status (:kind log-item)
-                                      action
-                                      (:pull-request log-item))
-               :title (clone (:title log-item))
-               :sub-lines (vec)))
+(defn stop-of (time merged accepted failed running rerun max-active)
+  (->stop-line :time (str time)
+               :merged merged
+               :accepted accepted
+               :failed failed
+               :running (clone running)
+               :load (->roadmap-load :active (len running)
+                                     :max-active max-active)
+               :rerun (str rerun)))
 
 (type waiting-line
   (fn (string (ref log-item) (ref stop-waiting))
@@ -107,7 +83,7 @@
 (defn session-line (time log-item role status text)
   (->item-line :time (str time)
                :id (clone (:id log-item))
-               :track (action-track (:kind log-item) (role-action role))
+               :track (session-track (:kind log-item) role)
                :status status
                :title (clone (:title log-item))
                :sub-lines (vec (role-sub-line role text))))
@@ -115,16 +91,18 @@
 (type failure-line
   (fn (string (ref log-item)
               (option string)
-              (ref controller-error))
+              (ref controller-error)
+              (option string))
     item-line))
 
-(defn failure-line (time log-item manager failure)
-  (->item-line :time (str time)
-               :id (clone (:id log-item))
-               :track (failure-track (:kind log-item) failure)
-               :status (failure-status failure)
-               :title (clone (:title log-item))
-               :sub-lines (failure-sub-lines log-item manager failure)))
+(defn failure-line (time log-item manager failure read-error)
+  (->item-line
+    :time (str time)
+    :id (clone (:id log-item))
+    :track (failure-track (:kind log-item) failure)
+    :status (failure-status failure)
+    :title (clone (:title log-item))
+    :sub-lines (failure-sub-lines log-item manager failure read-error)))
 
 (defn controller-failure-of (time manager failure)
   (->controller-failure :time (str time)
@@ -139,10 +117,9 @@
 
 (defn failure-item-id (failure)
   (match failure
-    ((command-failed report) (action-item (:item report)))
-    ((start-failed start)
-     (action-item (:item (:failure start))))
-    ((out-of-scope report) (action-item (:item report)))
+    ((command-failed report) (clone (:item report)))
+    ((start-failed start) (clone (:item (:failure start))))
+    ((out-of-scope report) (clone (:item report)))
     ((merge-failed cause) (some (merge-error-item cause)))
     ((placeholder-left item _ _) (some (clone item)))
     (_ none)))
@@ -152,19 +129,6 @@
     ((item-list-failed list-failure)
      (controller-error/command-failed (clone list-failure)))
     (_ (clone failure))))
-
-(defn sent-back-line (time log-item back)
-  (->item-line :time (str time)
-               :id (clone (:id log-item))
-               :track (track/build-track stage-state/done
-                                         stage-state/done
-                                         stage-state/sent-back)
-               :status log-status/sent-back
-               :title (clone (:title log-item))
-               :sub-lines (vec (sub-line/error (str "conflicts with "
-                                                    (:base back)))
-                               (sub-line/worker (str "message sent to "
-                                                     (:session back))))))
 
 (defn decision-text (waiting)
   (str (:decision waiting)
@@ -178,54 +142,6 @@
        " at "
        (short-head (:head waiting))
        ", the latest design review that asked for changes"))
-
-(defn action-track (kind action)
-  (match kind
-    (build (build-action-track action))
-    (_ (write-action-track action))))
-
-(defn action-status (kind action pull-request)
-  (match action
-    (dispatch (claim-status kind))
-    (review log-status/reviewing)
-    (verify log-status/verifying)
-    (merge log-status/merging)
-    (merged (merged-status pull-request))))
-
-(defn claim-status (kind)
-  (match kind
-    (build log-status/building)
-    (research log-status/researching)
-    (design log-status/designing)
-    (_ log-status/working)))
-
-(defn merged-status (pull-request)
-  (match pull-request
-    ((some summary) (log-status/merged (:number summary)))
-    (none log-status/failed)))
-
-(defn build-action-track (action)
-  (match action
-    (dispatch (track/build-track stage-state/active
-                                 stage-state/waiting
-                                 stage-state/waiting))
-    (review (track/build-track stage-state/done
-                               stage-state/active
-                               stage-state/waiting))
-    (verify (track/build-track stage-state/done
-                               stage-state/active
-                               stage-state/waiting))
-    (merge (track/build-track stage-state/done
-                              stage-state/done
-                              stage-state/active))
-    (merged (track/build-track stage-state/done
-                               stage-state/done
-                               stage-state/done))))
-
-(defn write-action-track (action)
-  (match action
-    (dispatch (track/write-track stage-state/active stage-state/waiting))
-    (_ (track/write-track stage-state/done stage-state/active))))
 
 (defn failure-status (failure)
   (match failure
@@ -245,7 +161,7 @@
 
 (defn failure-track (kind failure)
   (match failure
-    ((merge-failed _) (build-failed-track log-action/merge))
+    ((merge-failed _) (build-failed-track failed-stage/merge))
     ((command-failed report)
      (failure-action-track kind (:action report)))
     ((start-failed start)
@@ -267,49 +183,50 @@
 
 (defn failure-action-track (kind action)
   (match kind
-    (build (build-failed-track (action-of-text action)))
-    (_ (write-failed-track (action-of-text action)))))
+    (build (build-failed-track (failed-stage-of-text action)))
+    (unknown track/unknown-track)
+    (_ (write-failed-track (failed-stage-of-text action)))))
 
 (defn build-failed-track (action)
   (match action
-    (dispatch (track/build-track stage-state/failed
-                                 stage-state/waiting
-                                 stage-state/waiting))
-    (review (track/build-track stage-state/done
-                               stage-state/failed
-                               stage-state/waiting))
-    (verify (track/build-track stage-state/done
-                               stage-state/failed
-                               stage-state/waiting))
-    (merge (track/build-track stage-state/done
-                              stage-state/done
-                              stage-state/failed))
-    (merged (track/build-track stage-state/done
-                               stage-state/done
-                               stage-state/failed))))
+    (failed-stage/dispatch (track/build-track stage-state/failed
+                                              stage-state/waiting
+                                              stage-state/waiting))
+    (failed-stage/review (track/build-track stage-state/done
+                                            stage-state/failed
+                                            stage-state/waiting))
+    (failed-stage/verify (track/build-track stage-state/done
+                                            stage-state/failed
+                                            stage-state/waiting))
+    (failed-stage/merge (track/build-track stage-state/done
+                                           stage-state/done
+                                           stage-state/failed))))
 
 (defn write-failed-track (action)
   (match action
-    (dispatch (track/write-track stage-state/failed stage-state/waiting))
+    (failed-stage/dispatch (track/write-track stage-state/failed
+                                              stage-state/waiting))
     (_ (track/write-track stage-state/done stage-state/failed))))
 
-(defn action-of-text (text)
+(defn failed-stage-of-text (text)
   (cond
-    ((= (as-str text) (str "dispatch")) log-action/dispatch)
-    ((= (as-str text) (str "review")) log-action/review)
-    ((= (as-str text) (str "verify")) log-action/verify)
-    ((= (as-str text) (str "merge")) log-action/merge)
-    (else log-action/dispatch)))
+    ((= (as-str text) (str "dispatch")) failed-stage/dispatch)
+    ((= (as-str text) (str "review")) failed-stage/review)
+    ((= (as-str text) (str "verify")) failed-stage/verify)
+    ((= (as-str text) (str "merge")) failed-stage/merge)
+    (else failed-stage/dispatch)))
 
 (type failure-sub-lines
   (fn ((ref log-item)
        (option string)
-       (ref controller-error))
+       (ref controller-error)
+       (ref (option string)))
     (vec sub-line)))
 
-(defn failure-sub-lines (log-item manager failure)
+(defn failure-sub-lines (log-item manager failure read-error)
   (-> (vec)
       (push-error! failure)
+      (push-read-error! read-error)
       (push-exit! failure)
       (push-pr! log-item failure)
       (push-cleanup! failure)
@@ -319,6 +236,12 @@
 (defn push-error! (lines failure)
   (push-line! lines
               (sub-line/error (failure-error-text failure))))
+
+(defn push-read-error! (lines read-error)
+  (match read-error
+    (none lines)
+    ((some message)
+     (push-line! lines (sub-line/error (clone message))))))
 
 (defn push-exit! (lines failure)
   (match failure
@@ -452,10 +375,14 @@
     (str "`" (:command report) "` exited " (:code report))
     (clone (:detail report))))
 
+(type out-of-scope-text
+  (fn ((ref action-failure)) string))
+
 (defn out-of-scope-text (report)
   (str (:action report)
        " action for "
-       (:item report)
+       (unwrap-or (clone (:item report))
+                  (str "-"))
        " is out of scope; `"
        (:command report)
        "` exited "
@@ -586,11 +513,6 @@
      (str "check the roadmap and max_active in .kogworks/factory.json, then rerun"))
     (else (str "fix the error above, then rerun"))))
 
-(defn action-item (item)
-  (if (= (as-str item) (str "-"))
-    none
-    (some (clone item))))
-
 (defn merge-error-item (cause)
   (match cause
     ((settings-refused item _) (clone item))
@@ -605,10 +527,27 @@
 (defn push-line! (lines line)
   (do (push! lines line) lines))
 
-(defn role-action (role)
+(defn session-track (kind role)
+  (match kind
+    (build (build-session-track role))
+    (unknown track/unknown-track)
+    (_ (write-session-track role))))
+
+(defn build-session-track (role)
   (match role
-    (turn-role/worker log-action/dispatch)
-    (turn-role/reviewer log-action/review)))
+    (turn-role/worker (track/build-track stage-state/active
+                                         stage-state/waiting
+                                         stage-state/waiting))
+    (turn-role/reviewer (track/build-track stage-state/done
+                                           stage-state/active
+                                           stage-state/waiting))))
+
+(defn write-session-track (role)
+  (match role
+    (turn-role/worker (track/write-track stage-state/active
+                                         stage-state/waiting))
+    (turn-role/reviewer (track/write-track stage-state/done
+                                           stage-state/active))))
 
 (defn role-sub-line (role text)
   (match role

@@ -1,5 +1,5 @@
 (module
-  "Finds the worker and reviewer sessions that rmap names on their turn while the runner lists them exited or stopped in this repository, and plans their restarts.")
+  "Finds the worker and reviewer sessions that rmap names on their turn while the runner lists them exited, stopped or waiting in this repository, and plans their restarts and nudges.")
 
 (use controller/cleanup-plan cleanup-memory)
 (use controller/json json json-array json-field json-text)
@@ -10,39 +10,49 @@
 (use controller/runner runner-repo runner-session
                        session-state)
 
-(export ->session-turn ->session-view ->session-watch
-        ->stuck-session ->stuck-turn check-due? max-restarts
+(export ->idle-clock ->session-turn ->session-view
+        ->session-watch ->stuck-turn ->watched-session
+        check-due? fresh-record give-up-cause idle-clock
+        max-nudges max-restarts nudge-standing
         plan-session-steps repo-name-of repo-sessions
         restart-standing session-step session-turn
-        session-turns session-view session-watch
-        stuck-session stuck-turn turn-kind turn-kind->text
-        turn-role turn-role-of with-turn-start)
+        session-turns session-view session-watch stuck-turn
+        turn-kind turn-kind->text turn-role turn-role-of
+        watched-session with-turn-start)
 
 (def max-restarts 2)
 
+(def max-nudges 1)
+
 (defstruct session-watch
   :checked-at (option int)
-  :stuck (vec stuck-session)
+  :watched (vec watched-session)
   :cleanup cleanup-memory)
 
 (defstruct session-view
   :repo string
   :listed (vec runner-session))
 
-(defenum session-step
-  (restart stuck-turn int)
-  (give-up stuck-turn)
-  (keep stuck-session))
+(defstruct idle-clock
+  :now int
+  :stall int)
 
-(defstruct stuck-session
+(defenum session-step
+  (restart stuck-turn)
+  (nudge stuck-turn int)
+  (give-up stuck-turn give-up-cause)
+  (keep watched-session))
+
+(defstruct watched-session
   :turn session-turn
   :standing restart-standing
+  :nudges nudge-standing
+  :idle-since (option int)
   :unsent (vec string))
 
 (defstruct stuck-turn
-  :turn session-turn
-  :state session-state
-  :unsent (vec string))
+  :record watched-session
+  :state session-state)
 
 (defstruct session-turn
   :item string
@@ -62,6 +72,14 @@
 (defenum restart-standing
   (restarted int)
   given-up)
+
+(defenum nudge-standing
+  (nudged int)
+  given-up)
+
+(defenum give-up-cause
+  restart-limit
+  nudge-limit)
 
 (defstruct turn-event
   :id int
@@ -114,15 +132,16 @@
       (= (:repo session) (:repo view)))))
 
 (type plan-session-steps
-  (fn ((ref (vec stuck-session))
+  (fn ((ref (vec watched-session))
        (ref (vec session-turn))
-       (ref session-view))
+       (ref session-view)
+       (ref idle-clock))
     (vec session-step)))
 
-(defn plan-session-steps (previous turns view)
+(defn plan-session-steps (previous turns view clock)
   (reduce turns (vec)
     (fn (steps turn)
-      (with-step steps (step-for previous view turn)))))
+      (with-step steps (step-for previous view clock turn)))))
 
 (defn turn-role-of (kind)
   (match kind
@@ -135,6 +154,13 @@
     (turn-kind/work (str "work"))
     (turn-kind/fix (str "fix"))
     (turn-kind/review (str "review"))))
+
+(defn fresh-record (turn)
+  (->watched-session :turn turn
+                     :standing (restart-standing/restarted 0)
+                     :nudges (nudge-standing/nudged 0)
+                     :idle-since none
+                     :unsent (vec)))
 
 (type with-line-turns
   (fn ((vec session-turn) (ref next-line))
@@ -283,15 +309,18 @@
     (none steps)))
 
 (type step-for
-  (fn ((ref (vec stuck-session))
+  (fn ((ref (vec watched-session))
        (ref session-view)
+       (ref idle-clock)
        (ref session-turn))
     (option session-step)))
 
-(defn step-for (previous view turn)
-  (match (state-of view turn)
-    ((some state) (step-in-state previous turn state))
-    (none (kept-record previous turn))))
+(defn step-for (previous view clock turn)
+  (let (record (record-of previous turn))
+    (match (state-of view turn)
+      ((some state) (step-in-state record turn state clock))
+      (none (map-some record
+              (fn (found) (session-step/keep found)))))))
 
 (type state-of
   (fn ((ref session-view) (ref session-turn))
@@ -304,71 +333,98 @@
             (fn (session) (clone (:state session)))))
 
 (type step-in-state
-  (fn ((ref (vec stuck-session))
+  (fn ((option watched-session)
        (ref session-turn)
-       session-state)
+       session-state
+       (ref idle-clock))
     (option session-step)))
 
-(defn step-in-state (previous turn state)
+(defn step-in-state (record turn state clock)
   (match state
-    (exited (some (stuck-step previous turn state)))
-    (stopped (some (stuck-step previous turn state)))
-    (_ (kept-record previous turn))))
+    (exited (some (dead-step (record-or-fresh record turn) state)))
+    (stopped (some (dead-step (record-or-fresh record turn) state)))
+    (waiting (some (waiting-step (record-or-fresh record turn) clock)))
+    (_ (map-some record busy-step))))
 
-(type kept-record
-  (fn ((ref (vec stuck-session))
-       (ref session-turn))
-    (option session-step)))
+(defn busy-step (record)
+  (session-step/keep (assoc record :idle-since none)))
 
-(defn kept-record (previous turn)
-  (map-some (record-of previous turn)
-    (fn (record) (session-step/keep record))))
+(type record-or-fresh
+  (fn ((option watched-session) (ref session-turn))
+    watched-session))
 
-(type stuck-step
-  (fn ((ref (vec stuck-session))
-       (ref session-turn)
-       (ref session-state))
-    session-step))
-
-(defn stuck-step (previous turn state)
-  (match (record-of previous turn)
-    (none (session-step/restart (stuck-turn-of turn state (vec)) 1))
-    ((some record) (next-stuck-step record state))))
-
-(type stuck-turn-of
-  (fn ((ref session-turn)
-       (ref session-state)
-       (vec string))
-    stuck-turn))
-
-(defn stuck-turn-of (turn state unsent)
-  (->stuck-turn :turn (clone turn)
-                :state (clone state)
-                :unsent unsent))
+(defn record-or-fresh (record turn)
+  (match record
+    ((some found) found)
+    (none (fresh-record (clone turn)))))
 
 (type record-of
-  (fn ((ref (vec stuck-session))
+  (fn ((ref (vec watched-session))
        (ref session-turn))
-    (option stuck-session)))
+    (option watched-session)))
 
 (defn record-of (previous turn)
   (map-some (find previous
               (fn (record) (= (:turn record) turn)))
             (fn (record) (clone record))))
 
-(type next-stuck-step
-  (fn ((ref stuck-session) (ref session-state))
-    session-step))
+(type dead-step
+  (fn (watched-session session-state) session-step))
 
-(defn next-stuck-step (record state)
-  (let (stuck (stuck-turn-of (:turn record)
-                             state
-                             (clone (:unsent record))))
-    (match (:standing record)
-      ((restarted count) (restart-or-give-up stuck count))
-      (given-up (session-step/keep (clone record))))))
+(defn dead-step (record state)
+  (let (awake (assoc record :idle-since none))
+    (match (:standing awake)
+      ((restarted count) (restart-or-give-up awake state count))
+      (given-up (session-step/keep awake)))))
 
-(defn restart-or-give-up (stuck count)
+(type restart-or-give-up
+  (fn (watched-session session-state int) session-step))
+
+(defn restart-or-give-up (record state count)
   (if (< count max-restarts)
-    (session-step/restart stuck (inc count))
-    (session-step/give-up stuck)))
+    (session-step/restart (->stuck-turn :record (assoc record
+                                                       :standing (restart-standing/restarted
+                                                                   (inc count)))
+                                        :state state))
+    (session-step/give-up
+      (->stuck-turn :record (assoc record :standing restart-standing/given-up)
+                    :state state)
+      give-up-cause/restart-limit)))
+
+(type waiting-step
+  (fn (watched-session (ref idle-clock)) session-step))
+
+(defn waiting-step (record clock)
+  (match (:idle-since record)
+    (none (session-step/keep (assoc record :idle-since (some (:now clock)))))
+    ((some since)
+     (idle-step record clock (- (:now clock) since)))))
+
+(type idle-step
+  (fn (watched-session (ref idle-clock) int) session-step))
+
+(defn idle-step (record clock idle)
+  (if (>= idle (:stall clock))
+    (overdue-step record clock idle)
+    (session-step/keep record)))
+
+(type overdue-step
+  (fn (watched-session (ref idle-clock) int) session-step))
+
+(defn overdue-step (record clock idle)
+  (match (:nudges record)
+    ((nudged count) (nudge-or-give-up record clock idle count))
+    (given-up (session-step/keep record))))
+
+(defn nudge-or-give-up (record clock idle count)
+  (if (< count max-nudges)
+    (session-step/nudge (->stuck-turn :record (assoc record
+                                                     :nudges (nudge-standing/nudged
+                                                               (inc count))
+                                                     :idle-since (some (:now clock)))
+                                      :state session-state/waiting)
+                        idle)
+    (session-step/give-up
+      (->stuck-turn :record (assoc record :nudges nudge-standing/given-up)
+                    :state session-state/waiting)
+      give-up-cause/nudge-limit)))

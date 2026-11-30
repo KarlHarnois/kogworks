@@ -10,11 +10,10 @@
 (use controller/merge-retry execute-github)
 (use controller/merge-state merge-state read-merge-state)
 
-(use controller/merge-target ->hand-back
+(use controller/merge-target ->hand-back hand-back
                              ledger-change-failure
                              merge-command-failure
-                             merge-event merge-settings
-                             merge-target report-event
+                             merge-settings merge-target
                              run-merge-step)
 
 (use controller/process command-detail successful?)
@@ -40,7 +39,7 @@
        (ref string)
        (ref merge-target)
        (ref merge-state))
-    (result unit controller-error)))
+    (result (option hand-back) controller-error)))
 
 (defn resolve-conflict (repo runner settings item target state)
   (let (command (update-branch-command (:pull-request target))
@@ -48,7 +47,7 @@
                                 (:retry-delay-seconds settings)))
     (if (successful? outcome)
       (record-updated-head repo runner settings item target state)
-      (send-build-back repo runner settings item target
+      (send-build-back repo runner item target
                        (->branch-conflict :base (clone (:base state))
                                           :failure (update-failure/refused (:code
                                                                              outcome)
@@ -59,13 +58,14 @@
   (let-try (moved (read-moved-head repo settings item target 1))
     (match moved
       ((some head)
-       (run-merge-step repo item
-                       (record-head-command item head)
-                       ledger-change-failure))
-      (none (send-build-back
-              repo runner settings item target
-              (->branch-conflict :base (clone (:base state))
-                                 :failure update-failure/stalled))))))
+       (map-ok (run-merge-step repo item
+                               (record-head-command item head)
+                               ledger-change-failure)
+               (fn (_) none)))
+      (none (send-build-back repo runner item target
+                             (->branch-conflict
+                               :base (clone (:base state))
+                               :failure update-failure/stalled))))))
 
 (defn read-moved-head (repo settings item target read)
   (let-try (state (read-merge-state repo settings item target))
@@ -83,19 +83,18 @@
 (type send-build-back
   (fn ((ref str)
        runner
-       (ref merge-settings)
        (ref string)
        (ref merge-target)
        branch-conflict)
-    (result unit controller-error)))
+    (result (option hand-back) controller-error)))
 
-(defn send-build-back (repo runner settings item target conflict)
+(defn send-build-back (repo runner item target conflict)
   (match (clone (:session target))
     (none (err (no-worker-error item)))
     ((some worker)
-     (send-back repo runner settings item target conflict worker))))
+     (send-back repo runner item target conflict worker))))
 
-(defn send-back (repo runner settings item target conflict worker)
+(defn send-back (repo runner item target conflict worker)
   (let-try (_ (run-merge-step repo item
                               (send-command-for runner
                                                 (->send-request :session (clone worker)
@@ -107,12 +106,7 @@
             _ (run-merge-step repo item
                               (fixing-command item)
                               ledger-change-failure))
-    (do
-      (report-event settings
-                    (merge-event/sent-back (->hand-back :base (clone (:base conflict))
-                                                        :session worker))
-                    target)
-      (ok (do)))))
+    (ok (some (->hand-back :base (clone (:base conflict)) :session worker)))))
 
 (defn rebase-message (item target conflict)
   (str "rebase: " item ": PR "

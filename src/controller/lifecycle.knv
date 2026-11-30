@@ -1,0 +1,563 @@
+(module
+  "Builds lifecycle log lines and the controller's running progress from rmap events.")
+
+(use controller/events advanced-status bump-fixing-count
+                       closed-status fixing-count-of
+                       item-count lifecycle-change
+                       reported-status review-verdict)
+
+(use controller/log ->item-line ->running-item item-line
+                    log-status running-item running-status
+                    stage-state sub-line track)
+
+(use controller/log-lines log-item)
+(use controller/merge-target merge-approval)
+(use controller/review review-mode)
+(use controller/rules item-kind)
+
+(export ->item-event ->item-review ->log-progress
+        advance-progress empty-progress event-item-id
+        event-line event-report fixing-round-for item-event
+        item-review last-review-of log-progress
+        report-events review-baselines review-outcome
+        review-session review-session-of starting-progress)
+
+(def fixing-round-offset (inc current-fixing-move))
+
+(def current-fixing-move 1)
+
+(defstruct item-event
+  :change lifecycle-change
+  :item log-item
+  :read-error (option string))
+
+(defstruct event-report
+  :lines (vec item-line)
+  :progress log-progress)
+
+(defstruct log-progress
+  :event-id int
+  :roadmap-id (option string)
+  :fixing-counts (vec item-count)
+  :merged int
+  :accepted int
+  :running (vec running-item)
+  :reviews (vec item-review)
+  :open-reviews (vec open-review))
+
+(defstruct open-review
+  :item string
+  :session string)
+
+(defstruct item-review
+  :item string
+  :outcome review-outcome)
+
+(defenum review-outcome
+  unreviewed
+  changes
+  approved)
+
+(defenum review-session
+  active
+  inactive)
+
+(defn empty-progress ()
+  (starting-progress 0 none (vec) (vec)))
+
+(defn starting-progress (event-id roadmap-id fixing-counts open-reviews)
+  (->log-progress :event-id event-id
+                  :roadmap-id roadmap-id
+                  :fixing-counts fixing-counts
+                  :merged 0
+                  :accepted 0
+                  :running (vec)
+                  :reviews (vec)
+                  :open-reviews open-reviews))
+
+(type report-events
+  (fn (log-progress (ref (vec item-event))
+                    (ref str))
+    event-report))
+
+(defn report-events (progress events time)
+  (loop (index 0
+         report (->event-report :lines (vec) :progress progress))
+    (if (>= index (len events))
+      report
+      (recur (inc index)
+             (report-event report time (at events index))))))
+
+(defn advance-progress (progress change log-item)
+  (let (session (review-session-of progress (event-item-id change)))
+    (-> progress
+        (advance-fixing change)
+        (advance-review change)
+        (advance-close change)
+        (advance-running change session log-item)
+        (advance-review-session change))))
+
+(defn event-item-id (change)
+  (match change
+    ((claimed item) (str item))
+    ((reported item _status) (str item))
+    ((review-started item _session) (str item))
+    ((reviewed item _verdict) (str item))
+    ((advanced item _status) (str item))
+    ((head-recorded item) (str item))
+    ((abandoned item _session) (str item))
+    ((closed item _status) (str item))))
+
+(defn fixing-round-for (progress change)
+  (match change
+    ((advanced item status)
+     (fixing-round-of progress item status))
+    (_ 0)))
+
+(defn last-review-of (progress item)
+  (match (find-review (:reviews progress) item)
+    ((some found) (:outcome found))
+    (none review-outcome/unreviewed)))
+
+(defn review-baselines (entries)
+  (loop (index 0
+         open (vec))
+    (if (>= index (len entries))
+      open
+      (recur (inc index)
+             (track-review open (:change (at entries index)))))))
+
+(defn review-session-of (progress item)
+  (if (any? (:open-reviews progress)
+        (fn (found) (= (:item found) item)))
+    review-session/active review-session/inactive))
+
+(defn event-line (time last-review fixing-round session change log-item)
+  (match change
+    ((claimed item) (claim-line time log-item))
+    ((reported item status)
+     (reported-line time status log-item))
+    ((review-started item _session) (review-line time log-item))
+    ((reviewed item verdict)
+     (reviewed-line time verdict log-item))
+    ((advanced item status)
+     (advanced-line time last-review fixing-round status
+                    log-item))
+    ((head-recorded item) (head-line time session log-item))
+    ((abandoned item _session) (abandoned-line time log-item))
+    ((closed item status) (closed-line time status log-item))))
+
+(type report-event
+  (fn (event-report (ref str) (ref item-event))
+    event-report))
+
+(defn report-event (report time event)
+  (let (progress (:progress report)
+        change (:change event)
+        item (event-item-id change)
+        line (event-line time
+                         (last-review-of progress item)
+                         (fixing-round-for progress change)
+                         (review-session-of progress item)
+                         change
+                         (:item event)))
+    (->event-report
+      :lines (add-line (clone (:lines report))
+                       (with-read-error (clone line) (:read-error event)))
+      :progress (advance-progress (clone progress) change (:item event)))))
+
+(type with-read-error
+  (fn ((option item-line)
+       (ref (option string)))
+    (option item-line)))
+
+(defn with-read-error (line read-error)
+  (match line
+    (none none)
+    ((some found)
+     (some (line-with-read-error found read-error)))))
+
+(type line-with-read-error
+  (fn (item-line (ref (option string)))
+    item-line))
+
+(defn line-with-read-error (line read-error)
+  (match read-error
+    (none line)
+    ((some message)
+     (assoc line
+            :track track/unknown-track
+            :sub-lines (vec (sub-line/error (clone message)))))))
+
+(defn add-line (lines line)
+  (match line
+    (none lines)
+    ((some found) (do (push! lines found) lines))))
+
+(defn fixing-round-of (progress item status)
+  (match status
+    (advanced-status/fixing (+ (fixing-count-of (:fixing-counts progress) item)
+                               fixing-round-offset))
+    (merging 0)))
+
+(defn find-review (reviews item)
+  (find-review-from reviews 0 item))
+
+(defn find-review-from (reviews index item)
+  (cond
+    ((>= index (len reviews)) none)
+    ((= (:item (at reviews index)) item)
+     (some (clone (at reviews index))))
+    (else (recur reviews (inc index) item))))
+
+(defn claim-line (time log-item)
+  (some (item-line-of time log-item
+                      (claim-track (:kind log-item))
+                      (claim-status (:kind log-item)))))
+
+(defn reported-line (time status log-item)
+  (match status
+    (reported-status/reported (some (item-line-of
+                                      time log-item
+                                      (track/write-track stage-state/done
+                                                         stage-state/active)
+                                      log-status/reported)))
+    (reported-status/in-review none)))
+
+(defn review-line (time log-item)
+  (some (item-line-of time log-item
+                      (review-track)
+                      (review-status log-item))))
+
+(defn reviewed-line (time verdict log-item)
+  (match verdict
+    (review-verdict/changes (some (item-line-of time
+                                                log-item
+                                                (changes-track)
+                                                log-status/changes)))
+    (approve none)))
+
+(defn advanced-line (time last-review fixing-round status log-item)
+  (match status
+    (advanced-status/fixing
+      (some (assoc (item-line-of time log-item
+                                 (fixing-track last-review)
+                                 (log-status/fixing fixing-round))
+                   :sub-lines (hand-back-sub-lines log-item))))
+    (merging (some (item-line-of time log-item
+                                 (merging-track)
+                                 log-status/merging)))))
+
+(defn hand-back-sub-lines (log-item)
+  (match (:hand-back log-item)
+    (none (vec))
+    ((some back)
+     (vec (sub-line/error (str "conflicts with " (:base back)))
+          (sub-line/worker (str "message sent to " (:session back)))))))
+
+(defn head-line (time session log-item)
+  (match session
+    (review-session/active (some (item-line-of time log-item
+                                               (review-reset-track)
+                                               log-status/new-head)))
+    (inactive none)))
+
+(defn abandoned-line (time log-item)
+  (some (item-line-of time log-item
+                      (review-reset-track)
+                      log-status/abandoned)))
+
+(defn closed-line (time status log-item)
+  (match status
+    (closed-status/merged (some (item-line-of time log-item
+                                              (merged-track)
+                                              (merged-status log-item))))
+    (accepted (some (item-line-of time log-item
+                                  (accepted-track)
+                                  log-status/accepted)))
+    (other none)))
+
+(defn item-line-of (time log-item track status)
+  (->item-line :time (str time)
+               :id (clone (:id log-item))
+               :track track
+               :status status
+               :title (clone (:title log-item))
+               :sub-lines (vec)))
+
+(defn claim-status (kind)
+  (match kind
+    (build log-status/building)
+    (research log-status/researching)
+    (design log-status/designing)
+    (_ log-status/working)))
+
+(defn claim-track (kind)
+  (match kind
+    (build (track/build-track stage-state/active
+                              stage-state/waiting
+                              stage-state/waiting))
+    (unknown track/unknown-track)
+    (_ (track/write-track stage-state/active stage-state/waiting))))
+
+(defn review-status (log-item)
+  (match (:approval log-item)
+    (merge-approval/approved log-status/verifying)
+    (merge-approval/not-approved log-status/reviewing)))
+
+(defn review-track ()
+  (track/build-track stage-state/done stage-state/active
+                     stage-state/waiting))
+
+(defn changes-track ()
+  (track/build-track stage-state/done stage-state/sent-back
+                     stage-state/waiting))
+
+(defn fixing-track (last-review)
+  (match last-review
+    (review-outcome/changes (track/build-track stage-state/active
+                                               stage-state/sent-back
+                                               stage-state/waiting))
+    (_ (track/build-track stage-state/active
+                          stage-state/waiting
+                          stage-state/waiting))))
+
+(defn merging-track ()
+  (track/build-track stage-state/done stage-state/done
+                     stage-state/active))
+
+(defn review-reset-track ()
+  (track/build-track stage-state/done stage-state/waiting
+                     stage-state/waiting))
+
+(defn merged-track ()
+  (track/build-track stage-state/done stage-state/done
+                     stage-state/done))
+
+(defn accepted-track ()
+  (track/write-track stage-state/done stage-state/done))
+
+(defn merged-status (log-item)
+  (match (:pull-request log-item)
+    (none (log-status/merged none))
+    ((some summary)
+     (log-status/merged (some (:number summary))))))
+
+(defn advance-fixing (progress change)
+  (match change
+    ((advanced item status)
+     (fixing-progress progress item status))
+    (_ progress)))
+
+(defn fixing-progress (progress item status)
+  (match status
+    (advanced-status/fixing (assoc progress
+                                   :fixing-counts (bump-fixing-count (clone (:fixing-counts
+                                                                              progress))
+                                                                     item)))
+    (merging progress)))
+
+(defn advance-review (progress change)
+  (match change
+    ((reviewed item verdict)
+     (assoc progress
+            :reviews (record-review (clone (:reviews progress)) item verdict)))
+    (_ progress)))
+
+(defn record-review (reviews item verdict)
+  (let (outcome (outcome-of-verdict verdict))
+    (set-review (clone reviews) (clone item) outcome 0)))
+
+(defn outcome-of-verdict (verdict)
+  (match verdict
+    (review-verdict/changes review-outcome/changes)
+    (approve review-outcome/approved)))
+
+(defn set-review (reviews item outcome index)
+  (cond
+    ((>= index (len reviews))
+     (do
+       (push! reviews (->item-review :item item :outcome outcome))
+       reviews))
+    ((= (:item (at reviews index)) item)
+     (assoc reviews index
+            (->item-review :item item :outcome outcome)))
+    (else (recur reviews item outcome (inc index)))))
+
+(defn advance-close (progress change)
+  (match change
+    ((closed item status) (close-progress progress item status))
+    (_ progress)))
+
+(type close-progress
+  (fn (log-progress (ref string) (ref closed-status))
+    log-progress))
+
+(defn close-progress (progress item status)
+  (let (counted (count-close progress status))
+    (assoc counted
+           :running (remove-running (:running counted) item))))
+
+(type count-close
+  (fn (log-progress (ref closed-status)) log-progress))
+
+(defn count-close (progress status)
+  (match status
+    (closed-status/merged (update progress :merged inc))
+    (accepted (update progress :accepted inc))
+    (other progress)))
+
+(type advance-running
+  (fn (log-progress (ref lifecycle-change)
+                    review-session
+                    (ref log-item))
+    log-progress))
+
+(defn advance-running (progress change session log-item)
+  (match (running-status-of change session log-item)
+    ((some status)
+     (assoc progress
+            :running (set-running (:running progress)
+                                  (event-item-id change)
+                                  status)))
+    (none progress)))
+
+(defn running-status-of (change session log-item)
+  (match change
+    ((claimed _) (some (claim-running-status (:kind log-item))))
+    ((reported _ status)
+     (some (reported-running-status status)))
+    ((review-started _ _)
+     (some (review-running-status log-item)))
+    ((reviewed _ verdict) (verdict-running-status verdict))
+    ((advanced _ status)
+     (some (advanced-running-status status)))
+    ((head-recorded _) (head-running-status session))
+    ((abandoned _ _) (some running-status/abandoned))
+    ((closed _ _) none)))
+
+(defn head-running-status (session)
+  (match session
+    (review-session/active (some running-status/new-head))
+    (inactive none)))
+
+(defn advance-review-session (progress change)
+  (assoc progress
+         :open-reviews (track-review (:open-reviews progress) change)))
+
+(type track-review
+  (fn ((ref (vec open-review))
+       (ref lifecycle-change))
+    (vec open-review)))
+
+(defn track-review (open change)
+  (match change
+    ((review-started item session)
+     (add-open-review open item session))
+    ((reviewed item _) (remove-first-review open item))
+    ((abandoned _ session) (remove-review-session open session))
+    ((closed item _) (remove-item-reviews open item))
+    (_ (clone open))))
+
+(type add-open-review
+  (fn ((ref (vec open-review))
+       (ref string)
+       (ref string))
+    (vec open-review)))
+
+(defn add-open-review (open item session)
+  (let (kept (remove-review-session open session))
+    (do
+      (push! kept
+             (->open-review :item (clone item) :session (clone session)))
+      kept)))
+
+(type remove-first-review
+  (fn ((ref (vec open-review)) (ref string))
+    (vec open-review)))
+
+(defn remove-first-review (open item)
+  (let (kept (clone open))
+    (match (first-review-index open item)
+      ((some index) (do (remove-at! kept index) kept))
+      (none kept))))
+
+(defn first-review-index (open item)
+  (loop (index 0)
+    (cond
+      ((>= index (len open)) none)
+      ((= (:item (at open index)) item) (some index))
+      (else (recur (inc index))))))
+
+(type remove-review-session
+  (fn ((ref (vec open-review)) (ref string))
+    (vec open-review)))
+
+(defn remove-review-session (open session)
+  (collect (map (filter open
+                  (fn (found)
+                    (not= (:session found) session)))
+                (fn (found) (clone found)))))
+
+(type remove-item-reviews
+  (fn ((ref (vec open-review)) (ref string))
+    (vec open-review)))
+
+(defn remove-item-reviews (open item)
+  (collect (map (filter open
+                  (fn (found) (not= (:item found) item)))
+                (fn (found) (clone found)))))
+
+(defn claim-running-status (kind)
+  (match kind
+    (build running-status/building)
+    (research running-status/researching)
+    (design running-status/designing)
+    (_ running-status/working)))
+
+(defn reported-running-status (status)
+  (match status
+    (reported-status/reported running-status/reported)
+    (in-review running-status/reviewing)))
+
+(defn review-running-status (log-item)
+  (match (:approval log-item)
+    (merge-approval/approved running-status/verifying)
+    (merge-approval/not-approved running-status/reviewing)))
+
+(defn verdict-running-status (verdict)
+  (match verdict
+    (review-verdict/changes (some running-status/changes))
+    (approve none)))
+
+(defn advanced-running-status (status)
+  (match status
+    (advanced-status/fixing running-status/fixing)
+    (merging running-status/merging)))
+
+(defn remove-running (running item)
+  (keep-running (clone running) item 0 (vec)))
+
+(defn keep-running (running item index kept)
+  (cond
+    ((>= index (len running)) kept)
+    ((= (:id (at running index)) item)
+     (recur running item (inc index) kept))
+    (else (do
+            (push! kept (clone (at running index)))
+            (recur running item (inc index) kept)))))
+
+(defn set-running (running item status)
+  (set-running-at (clone running) (clone item) status 0))
+
+(defn set-running-at (running item status index)
+  (cond
+    ((>= index (len running))
+     (do
+       (push! running
+              (->running-item :id item :status status :minutes 0))
+       running))
+    ((= (:id (at running index)) item)
+     (assoc running index
+            (->running-item :id item :status status :minutes 0)))
+    (else (recur running item status (inc index)))))
