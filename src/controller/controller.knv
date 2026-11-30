@@ -23,10 +23,12 @@
 (use controller/lifecycle empty-progress log-progress)
 (use controller/log-lines log-item)
 (use controller/manager ensure-manager)
+(use controller/log-meter printed-line-count)
 
-(use controller/log-report merge-log-item print-events
-                           print-failure print-start
-                           print-stop print-stop-raised
+(use controller/log-report merge-log-item print-alive
+                           print-events print-failure
+                           print-start print-stop
+                           print-stop-raised
                            readable-log-items
                            review-log-item start-progress)
 
@@ -34,6 +36,11 @@
                       start-merge)
 
 (use controller/merge-check check-merges merge-pass)
+
+(use controller/quiet-clock heard-at quiet-check
+                            quiet-check-of quiet-clock
+                            quiet-seconds-left)
+
 (use controller/merge-commands next-command)
 
 (use controller/merge-target merge-event merge-outcome
@@ -78,7 +85,10 @@
                       roadmap-max-active with-unique-id)
 
 (use controller/runner ->send-request)
-(use controller/stop-wait ->stop-wait wait-unless-stopped)
+
+(use controller/stop-wait ->stop-wait wait-end
+                          wait-unless-stopped)
+
 (use controller/runner-adapter send-command-for)
 
 (export controller-and-exit)
@@ -124,7 +134,8 @@
   :notices (vec notice)
   :watch session-watch
   :progress log-progress
-  :max-active (option int))
+  :max-active (option int)
+  :quiet quiet-clock)
 
 (defstruct failed-run
   :report failure-report
@@ -292,7 +303,9 @@
                                                         :watched (vec)
                                                         :cleanup (fresh-cleanup-memory))
                                 :progress progress
-                                :max-active max-active)))
+                                :max-active max-active
+                                :quiet (heard-at (elapsed-seconds settings)
+                                                 (printed-line-count)))))
       (restore-stop-handlers)
       result)))
 
@@ -350,9 +363,16 @@
 (defn run-completed-pass (repo config settings mode state outcome)
   (if (one-pass? mode)
     (ok (do))
-    (do
-      (wait-after settings outcome)
-      (run-controller-loop repo config settings mode state))))
+    (run-controller-loop repo config settings mode
+                         (wait-after settings outcome state))))
+
+(type print-pass-events
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref run-state)
+       (ref pass-progress))
+    (result run-state failed-run)))
 
 (defn print-pass-events (repo config settings state progress)
   (map-events-result (print-events repo
@@ -360,6 +380,13 @@
                                    (clone (:progress state))
                                    (:items progress))
                      config state progress))
+
+(type map-events-result
+  (fn ((result log-progress controller-error)
+       (ref factory-config)
+       (ref run-state)
+       (ref pass-progress))
+    (result run-state failed-run)))
 
 (defn map-events-result (result config state progress)
   (match result
@@ -373,15 +400,17 @@
      (ok (->run-state :notices (clone (:notices progress))
                       :watch (clone (:watch progress))
                       :progress next-progress
-                      :max-active (:max-active state))))))
+                      :max-active (:max-active state)
+                      :quiet (clone (:quiet state)))))))
 
 (defn one-pass? (mode)
   (match mode (one-pass true) (polling false)))
 
-(defn wait-after (settings outcome)
+(defn wait-after (settings outcome state)
   (match outcome
-    (idle (wait-between-passes settings))
-    (_ (do))))
+    (idle (wait-between-passes settings state
+                               (* millis-per-second (:poll-seconds settings))))
+    (_ (keep-alive settings state))))
 
 (type ignore-merge-event
   (fn (merge-event (ref merge-target) (ref merge-report))
@@ -389,13 +418,41 @@
 
 (defn ignore-merge-event (_event _target _report) (do))
 
-(defn wait-between-passes (settings)
+(defn wait-between-passes (settings state remaining)
+  (let (checked (keep-alive settings state)
+        slice (min remaining (alive-wait-millis settings checked)))
+    (match (wait-unless-stopped (->stop-wait :total-millis slice
+                                             :slice-millis stop-check-millis)
+                                read-stop-signal)
+      (elapsed (wait-rest settings checked (- remaining slice)))
+      ((stopped _) checked))))
+
+(defn wait-rest (settings state remaining)
+  (if (> remaining 0)
+    (wait-between-passes settings state remaining)
+    state))
+
+(defn alive-wait-millis (settings state)
+  (* millis-per-second
+     (max 1
+          (quiet-seconds-left (:quiet state)
+                              (elapsed-seconds settings)))))
+
+(defn keep-alive (settings state)
+  (let (now (elapsed-seconds settings)
+        lines (printed-line-count))
+    (match (quiet-check-of (:quiet state) now lines)
+      (heard (assoc state :quiet (heard-at now lines)))
+      (quiet state)
+      (alive (print-alive-at settings state now)))))
+
+(type print-alive-at
+  (fn ((ref controller-settings) run-state int) run-state))
+
+(defn print-alive-at (settings state now)
   (do
-    (wait-unless-stopped (->stop-wait :total-millis (* millis-per-second
-                                                       (:poll-seconds settings))
-                                      :slice-millis stop-check-millis)
-                         read-stop-signal)
-    (do)))
+    (print-alive (:remote settings) (:progress state))
+    (assoc state :quiet (heard-at now (printed-line-count)))))
 
 (type poll-seconds (fn (u32) int))
 
