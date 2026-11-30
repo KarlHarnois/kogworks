@@ -77,9 +77,34 @@ Below 110 columns the track shows glyphs only:
 
 Columns are two spaces apart. The time is local wall-clock time as `HH:MM:SS`.
 
-The start line is the first line of a run. It ends with `<n>/<max> active`, such as `6/6 active`, so you see at a glance whether the roadmap has a free slot. `<n>` is the count of the roadmap's active items: the items in the status `dispatched`, `reported`, `in_review`, `fixing` or `merging` when the controller starts. It prints even when it is 0. `<max>` is the roadmap's max active in rmap. When the roadmap has no max active, or the controller stops before it reads one, the line ends with `<n> active`.
+The start line follows the replayed lines, or is the first line of a run when no line is replayed. It divides the lines of earlier runs from the lines of this run. It ends with `<n>/<max> active`, such as `6/6 active`, so you see at a glance whether the roadmap has a free slot. `<n>` is the count of the roadmap's active items: the items in the status `dispatched`, `reported`, `in_review`, `fixing` or `merging` when the controller starts. It prints even when it is 0. `<max>` is the roadmap's max active in rmap. When the roadmap has no max active, or the controller stops before it reads one, the line ends with `<n> active`.
 
 When no manager is configured, the start line reads `no manager` in yellow in place of `manager <session>`.
+
+## Replay at start
+
+When the controller starts, it replays the work already in progress, so the log shows the state of the roadmap without waiting for the next change.
+
+1. An active item is an item of the controller's roadmap in the status `dispatched`, `reported`, `in_review`, `fixing` or `merging`.
+2. For each active item, the controller prints one item line for the latest event that the live log prints a line for. The line is the same line, with the same track, status, title, colors and sub-lines, as the live log prints for that event.
+3. The time of a replayed line is the local time of its event, with no date.
+4. The replayed lines are in event order, oldest first. The start line prints after them with the start time.
+5. `n` in a replayed `fixing (n)` counts every move of the item to `fixing`, as the live log does.
+6. An active item with no printable event prints no line. With no active item, the start line prints alone.
+7. The live log then starts after the latest event at start, so no event prints twice in one run.
+8. A failed or malformed `rmap log` at start stops the controller as a controller failure, before the start line.
+
+For a controller started at 03:14:50 with three active items:
+
+```
+02:31:07  rm-9eca  build ▸ review ○ merge ○  building     Print lifecycle lines in the controller log from the rmap e…
+03:02:44  rm-b33c  build ✓ review ▸ merge ○  reviewing    Color the banner, time, item ID, tree and stop block in the…
+03:10:19  rm-ab9c  build ▸ review ↺ merge ○  fixing (2)   Branch the worker brief on the item kind
+03:14:50  ● controller started  factory-mvp · manager kw-manager · 3/6 active
+03:15:21  rm-e296  build ▸ review ○ merge ○  building     Drop the ● mark from the controller log banner
+```
+
+The start line divides the lines of earlier runs from the lines of this run: each line above it replays an event from before the start, and each line below it is a change seen by this run.
 
 ## Item line
 
@@ -463,6 +488,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 
 | Shown | Read from |
 |---|---|
+| Replayed lines at start | `rmap log --json`, the latest printable event of each active item, and its field `at` for the time |
 | Lifecycle changes | `rmap log --since <event id> --json`, event types `item-claimed`, `item-reported`, `review-started`, `item-reviewed`, `item-advanced`, `head-recorded`, `session-ended`, `item-closed` |
 | Title, kind, criteria, verdicts, reviews | `rmap item show <id> --json`, fields `item`, `criterion_verdicts`, `pull_request.reviews` |
 | `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status, read at start and again at stop |
@@ -474,7 +500,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 | The decision under `waiting` | `rmap decision propose --roadmap <roadmap> --item <build> --file - --json`, field `decision.id` |
 | Failures | the controller's own errors |
 
-The controller keeps the ID of the last event it has printed and asks only for later events.
+The controller keeps the ID of the latest event at start, then of the last event it has printed, and asks only for later events.
 
 An event that changes no lifecycle status, such as a question report, or whose `changes` lack a field the controller needs, prints no line. At start the controller reads the whole log to count earlier moves to `fixing`, but it skips any event it cannot read with no line. After the start, an event of this roadmap, or of no readable roadmap, that it cannot read prints one skipped event line and the controller keeps running. A `roadmap-created` event with no `changes.name` stops the start with its own error when no event names the roadmap.
 
