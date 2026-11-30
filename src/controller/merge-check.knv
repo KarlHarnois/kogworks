@@ -15,8 +15,8 @@
                             pr-state read-merge-state
                             timed-out-error)
 
-(use controller/merge-target merge-outcome merge-settings
-                             merge-target read-merge-target)
+(use controller/merge-target merge-settings merge-target
+                             read-merge-target)
 
 (use controller/merge-time merge-start-seconds
                            merge-timed-out? read-clock)
@@ -27,9 +27,18 @@
   :skip-ids (vec string)
   :merged int)
 
+(defstruct merge-tally
+  :merged int
+  :budget merge-budget
+  :failure (option controller-error))
+
 (defstruct item-check
-  :outcome merge-outcome
+  :progress build-progress
   :budget merge-budget)
+
+(defenum build-progress
+  merged
+  waiting)
 
 (defenum merge-budget
   available
@@ -41,7 +50,7 @@
   moved
   (open merge-readiness))
 
-(defstruct merge-clock
+(defstruct merge-turn
   :now int
   :budget merge-budget)
 
@@ -59,107 +68,109 @@
 
 (defn check-merging-ids (repo config settings ids now)
   (loop (index 0
-         merged 0
-         budget merge-budget/available
-         failure none)
+         tally (->merge-tally :merged 0
+                              :budget merge-budget/available
+                              :failure none))
     (if (>= index (len ids))
-      (checked-count merged failure)
-      (let (checked (check-merging-item repo config settings
-                                        (at ids index)
-                                        (->merge-clock :now now
-                                                       :budget budget)))
-        (recur (inc index)
-               (+ merged (merged-count checked))
-               (budget-after budget checked)
-               (first-failure failure checked))))))
+      (tally-result tally)
+      (recur (inc index)
+             (next-tally tally
+                         (check-merging-item
+                           repo config settings
+                           (at ids index)
+                           (->merge-turn :now now :budget (:budget tally))))))))
 
-(defn checked-count (merged failure)
-  (match failure
-    ((some found) (err found))
-    (none (ok merged))))
+(defn tally-result (tally)
+  (match (:failure tally)
+    ((some found) (err (clone found)))
+    (none (ok (:merged tally)))))
 
-(defn merged-count (checked)
+(defn next-tally (tally checked)
   (match checked
-    ((ok found) (outcome-merged-count (:outcome found)))
-    ((err _) 0)))
+    ((ok found) (tally-after-check tally found))
+    ((err found) (tally-after-failure tally found))))
 
-(defn outcome-merged-count (outcome)
-  (match outcome (merge-outcome/merged 1) (_ 0)))
+(defn tally-after-check (tally found)
+  (->merge-tally :merged (+ (:merged tally)
+                            (progress-merged-count (:progress found)))
+                 :budget (:budget found)
+                 :failure (clone (:failure tally))))
 
-(defn budget-after (budget checked)
-  (match checked
-    ((ok found) (:budget found))
-    ((err _) budget)))
+(defn tally-after-failure (tally found)
+  (->merge-tally :merged (:merged tally)
+                 :budget (:budget tally)
+                 :failure (first-failure (:failure tally) found)))
 
-(defn first-failure (failure checked)
-  (match failure
-    ((some _) failure)
-    (none (checked-failure checked))))
+(defn first-failure (earlier found)
+  (match earlier
+    ((some _) (clone earlier))
+    (none (some found))))
 
-(defn checked-failure (checked)
-  (match checked
-    ((err found) (some found))
-    ((ok _) none)))
+(defn progress-merged-count (progress)
+  (match progress (merged 1) (waiting 0)))
 
 (type check-merging-item
   (fn ((ref str)
        (ref factory-config)
        (ref merge-settings)
        (ref string)
-       merge-clock)
+       merge-turn)
     (result item-check controller-error)))
 
-(defn check-merging-item (repo config settings item clock)
+(defn check-merging-item (repo config settings item turn)
   (let-try (target (read-merge-target repo item)
             _ (check-merge-target item target)
             state (read-merge-state repo settings item target))
     (check-state-verdict repo config settings item target
-                         state clock)))
+                         state turn)))
 
-(defn check-state-verdict (repo config settings item target state clock)
+(defn check-state-verdict (repo config settings item target state turn)
   (match (state-verdict-of target state)
-    (merged (unspent (:budget clock)
-                     (close-item repo settings item target)))
+    (merged (close-merged repo settings item target (:budget turn)))
     (closed (err (closed-error item target)))
     (moved (err (head-change-error item target state)))
     ((open readiness)
-     (check-timeout repo config settings item target
-                    readiness clock))))
+     (merge-unless-timed-out repo config settings item
+                             target readiness turn))))
 
-(defn check-timeout (repo config settings item target readiness clock)
+(defn close-merged (repo settings item target budget)
+  (map-ok (close-item repo settings item target)
+    (fn (_)
+      (->item-check :progress build-progress/merged
+                    :budget budget))))
+
+(defn merge-unless-timed-out (repo config settings item target readiness turn)
   (let-try (start (merge-start-seconds repo item target))
     (if (merge-timed-out? start
-                          (:now clock)
+                          (:now turn)
                           (:timeout-seconds settings))
       (err (timed-out-error item target settings))
       (merge-if-ready repo config settings item target
                       readiness
-                      (:budget clock)))))
+                      (:budget turn)))))
 
 (defn merge-if-ready (repo config settings item target readiness budget)
   (match readiness
     (ready (merge-within-budget repo config settings item
                                 target budget))
-    (not-ready (unspent budget (ok merge-outcome/waiting)))))
+    (not-ready (ok (waiting-check budget)))))
 
 (defn merge-within-budget (repo config settings item target budget)
   (match budget
     (available (map-ok (run-merge repo config settings item target)
                        merge-run->item-check))
-    (spent (unspent budget (ok merge-outcome/waiting)))))
+    (spent (ok (waiting-check budget)))))
 
 (defn merge-run->item-check (run)
   (match run
-    (merged (->item-check :outcome merge-outcome/merged
+    (merged (->item-check :progress build-progress/merged
                           :budget merge-budget/spent))
-    (requested (->item-check :outcome merge-outcome/waiting
-                             :budget merge-budget/spent))
-    (refused (->item-check :outcome merge-outcome/waiting
-                           :budget merge-budget/available))))
+    (requested (waiting-check merge-budget/spent))
+    (refused (waiting-check merge-budget/available))))
 
-(defn unspent (budget outcome)
-  (map-ok outcome
-    (fn (found) (->item-check :outcome found :budget budget))))
+(defn waiting-check (budget)
+  (->item-check :progress build-progress/waiting
+                :budget budget))
 
 (type state-verdict-of
   (fn ((ref merge-target) (ref merge-state))
@@ -167,11 +178,12 @@
 
 (defn state-verdict-of (target state)
   (if (= (:head state) (:head target))
-    (pr-state-verdict (:state state) (:readiness state))
+    (pr-state-verdict (:state state))
     state-verdict/moved))
 
-(defn pr-state-verdict (state readiness)
+(defn pr-state-verdict (state)
   (match state
     (pr-state/merged state-verdict/merged)
-    (pr-state/open (state-verdict/open readiness))
+    ((pr-state/open readiness)
+     (state-verdict/open (clone readiness)))
     (pr-state/closed state-verdict/closed)))
