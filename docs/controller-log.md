@@ -91,6 +91,7 @@ The track shows the lifecycle. The status shows the kind.
 |---|---|---|
 | build | `build review merge` | `dispatched`, `in_review`, `fixing`, `merging`, `merged` |
 | research, design, any other kind | `write accept` | `dispatched`, `reported`, `accepted` |
+| decision | `raise decide` | the actor of the decision's action in `rmap next`: `manager` to raise, `user` to decide |
 
 Each stage is followed by one glyph:
 
@@ -104,7 +105,7 @@ Each stage is followed by one glyph:
 
 The track is padded to the width of the build track so the status column lines up.
 
-Below 110 columns the track shows only the glyphs, for example `✓▸○`, padded to three glyphs.
+Below 110 columns the track shows only the glyphs, for example `✓▸○` or `▸○`, padded to three glyphs.
 
 ### Status
 
@@ -234,12 +235,12 @@ Under `abandoned`: `session`, with the session that ended.
 
 Under `approval carried`: `carried`, reading `<approved head> to <new head>` with each head cut to 7 characters.
 
-Under `waiting` for an item whose action waits on the manager or the user, one sub-line names who must act:
+Under `waiting` for an item or a decision whose action waits on the manager or the user, one sub-line names who must act:
 
 | Label | Value |
 |---|---|
-| `manager` | the action in words, then `· message sent to <manager session>` when the send succeeded, or `· message to <manager session> failed: <reason>` when it failed |
-| `user` | `rmap item show <id>`, the command the person runs next |
+| `manager` | the action in words, `raise` for a decision, then `· message sent to <manager session>` when the send succeeded, or `· message to <manager session> failed: <reason>` when it failed |
+| `user` | `rmap item show <id>` for an item, or `rmap decision show <id>` for a decision, the command the person runs next |
 
 ```
 04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
@@ -253,7 +254,16 @@ The controller sends the notice to the manager first, then prints this `waiting`
           ╰─ manager      send fixes · message to kw-manager failed: the manager is not at its prompt
 ```
 
-The `user` sub-line does not say whether the send succeeded. The text sent to the manager is unchanged. The line prints even when a `changes` line for the same item printed just before. A stall repeat, an undelivered message and a notice for a decision still print the bare notice text.
+The `user` sub-line does not say whether the send succeeded. The text sent to the manager is unchanged. The line prints even when a `changes` line for the same item printed just before. A stall repeat and an undelivered message still print the bare notice text.
+
+For a decision, the ID column holds the decision's ID and the title is the decision's title. The track shows `raise ▸ decide ○` while the manager must put the decision to the owner, and `raise ✓ decide ▸` while the owner must settle it:
+
+```
+05:38:40  rm-4ea7  raise ▸ decide ○          waiting      Nitpicks never block a review, and the manager triages each
+          ╰─ manager      raise · message sent to kw-manager
+05:40:12  rm-4ea7  raise ✓ decide ▸          waiting      Nitpicks never block a review, and the manager triages each
+          ╰─ user         rmap decision show rm-4ea7
+```
 
 The track follows the item's status in `rmap`:
 
@@ -476,6 +486,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 | `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status, read at start and again at stop |
 | `<max>` in `<n>/<max> active` | `rmap list --json`, field `max_active` of the roadmap |
 | Status, kind and title on a `waiting` line for a notice | `rmap next --roadmap <name> --json`, fields `status`, `kind` and `title` of the item's line |
+| ID, title and track on a `waiting` line for a decision | `rmap next --roadmap <name> --json`, fields `decision` and `title` of the decision's line, and `actor` of its action |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
 | Minutes of a running item in the alive line and the stop block | the `at` time of the event that set its status, against the wall clock |
 | The decision under `waiting` | `rmap decision propose --roadmap <roadmap> --item <build> --file - --json`, field `decision.id` |
