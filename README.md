@@ -136,6 +136,18 @@ If `ringleader restart`, `ringleader new` or `ringleader send` fails, the contro
 
 The controller does not restart, start, nudge or prompt a session that is off its turn.
 
+## Status
+
+`kogworks status` prints the progress of the factory's roadmap on one screen. The command prints these parts:
+
+- The number of merged or accepted items out of the items not dropped, and its percent rounded down.
+- Each active item with its status, priority and title. For a build, the line also holds the pull request number and its GitHub mergeable state: `mergeable`, `conflicting` or `unknown`.
+- Each proposed decision with its id and title.
+
+With `--target <item id>`, the command also prints the items the target still waits on and the longest chain among them. An item still waits on each item it reaches through dependencies that is not merged or accepted. The chain starts with the item that must finish first.
+
+The command runs only `rmap item list`, `rmap item show`, `rmap decision list` and `gh pr view`, so it changes nothing. If `gh pr view` fails, the mergeable state shows as `unknown` and the command still exits 0. If an `rmap` call fails, the command prints the error and exits 1.
+
 ## Usage
 
 ```text
@@ -148,6 +160,7 @@ Commands:
   synth       Write factory.json from factory.knv
   check       Check factory.knv and factory.json
   apply       Set the roadmap's max active from the factory
+  status      Print the roadmap's progress on one screen
   help        Print the help of a command
 
 Options:
