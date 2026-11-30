@@ -1,28 +1,25 @@
 (module
   "Updates a pull request branch that conflicts with its base, or sends the build back to its worker when the update fails.")
 
-(use controller/failure controller-error merge-error)
+(use controller/failure controller-error)
 
-(use controller/events event-error->message latest-id
-                       parse-event-log)
+(use controller/hand-back ->hand-back-request
+                          send-build-back)
 
-(use controller/merge-commands fixing-command log-command
-                               record-head-command
+(use controller/merge-commands record-head-command
                                update-branch-command)
 
 (use controller/merge-retry execute-github)
 (use controller/merge-state merge-state read-merge-state)
 
-(use controller/merge-target ->hand-back conflict-resolution
-                             invalid-output
+(use controller/merge-target conflict-resolution
+                             hand-back-reason
                              ledger-change-failure
-                             merge-command-failure
                              merge-settings merge-target
                              run-merge-step)
 
-(use controller/process command-detail execute successful?)
-(use controller/runner ->send-request)
-(use controller/runner-adapter runner send-command-for)
+(use controller/process command-detail successful?)
+(use controller/runner-adapter runner)
 
 (export resolve-conflict)
 
@@ -51,12 +48,12 @@
                                 (:retry-delay-seconds settings)))
     (if (successful? outcome)
       (record-updated-head repo runner settings item target state)
-      (send-build-back repo runner item target
-                       (->branch-conflict :base (clone (:base state))
-                                          :failure (update-failure/refused (:code
-                                                                             outcome)
-                                                                           (command-detail
-                                                                             outcome)))))))
+      (send-conflict-back repo runner item target
+                          (->branch-conflict :base (clone (:base state))
+                                             :failure (update-failure/refused (:code
+                                                                                outcome)
+                                                                              (command-detail
+                                                                                outcome)))))))
 
 (defn record-updated-head (repo runner settings item target state)
   (let-try (moved (read-moved-head repo settings item target 1))
@@ -66,10 +63,10 @@
                                (record-head-command item head)
                                ledger-change-failure)
                (fn (_) conflict-resolution/updated)))
-      (none (send-build-back repo runner item target
-                             (->branch-conflict
-                               :base (clone (:base state))
-                               :failure update-failure/stalled))))))
+      (none (send-conflict-back repo runner item target
+                                (->branch-conflict
+                                  :base (clone (:base state))
+                                  :failure update-failure/stalled))))))
 
 (defn read-moved-head (repo settings item target read)
   (let-try (state (read-merge-state repo settings item target))
@@ -84,7 +81,7 @@
       (sleep (seconds (:retry-delay-seconds settings)))
       (read-moved-head repo settings item target (inc read)))))
 
-(type send-build-back
+(type send-conflict-back
   (fn ((ref str)
        runner
        (ref string)
@@ -92,44 +89,12 @@
        branch-conflict)
     (result conflict-resolution controller-error)))
 
-(defn send-build-back (repo runner item target conflict)
-  (match (clone (:session target))
-    (none (err (no-worker-error item)))
-    ((some worker)
-     (send-back repo runner item target conflict worker))))
-
-(defn send-back (repo runner item target conflict worker)
-  (let-try (after (read-latest-event repo item)
-            _ (run-merge-step repo item
-                              (send-command-for runner
-                                                (->send-request :session (clone worker)
-                                                                :message (rebase-message
-                                                                           item
-                                                                           target
-                                                                           conflict)))
-                              merge-command-failure)
-            _ (run-merge-step repo item
-                              (fixing-command item)
-                              ledger-change-failure))
-    (ok (conflict-resolution/handed-back (->hand-back :base (clone (:base
-                                                                     conflict))
-                                                      :session worker
-                                                      :after after)))))
-
-(defn read-latest-event (repo item)
-  (let (command (log-command item)
-        outcome (execute repo command))
-    (if (successful? outcome)
-      (latest-event-of item command (:stdout outcome))
-      (err (merge-command-failure item command outcome)))))
-
-(defn latest-event-of (item command text)
-  (match (parse-event-log text)
-    ((ok log) (ok (latest-id log)))
-    ((err failure)
-     (err (invalid-output item command
-                          (str "invalid event log JSON")
-                          (event-error->message failure))))))
+(defn send-conflict-back (repo runner item target conflict)
+  (map-ok (send-build-back repo runner item target
+                           (->hand-back-request
+                             :reason (hand-back-reason/conflict (clone (:base conflict)))
+                             :message (rebase-message item target conflict)))
+          (fn (back) (conflict-resolution/handed-back back))))
 
 (defn rebase-message (item target conflict)
   (str "rebase: " item ": PR "
@@ -157,6 +122,3 @@
   (if (empty? detail)
     (str)
     (str ": " detail)))
-
-(defn no-worker-error (item)
-  (controller-error/merge-failed (merge-error/no-worker (clone item))))
