@@ -11,11 +11,13 @@
 
 (export ->action-failure ->failure-report ->manager-contact
         ->session-start-failure ->unknown-agent-failure
-        action-failure brief-role command-effect
-        controller-error error->message factory-error
-        factory-error->message failure-effect failure-reach
-        failure-reach-of failure-report manager-contact
-        merge-error merge-error->message runner-failure
+        action-failure brief-role build-merge-error
+        build-merge-error->failure build-merge-error-of
+        command-effect controller-error error->message
+        factory-error factory-error->message failure-effect
+        failure-report logged-failure logged-failure->effect
+        logged-failure->error manager-contact merge-error
+        merge-error->message runner-failure
         session-start-failure unknown-agent->text
         unknown-agent-failure)
 
@@ -42,13 +44,13 @@
   (runner-failed runner-error)
   (unknown-agent unknown-agent-failure))
 
-(defenum failure-reach
-  one-build
-  whole-factory)
-
 (defenum failure-effect
   stop
   keep-running)
+
+(defenum logged-failure
+  (stopped controller-error)
+  (kept build-merge-error))
 
 (defenum brief-role
   manager
@@ -66,14 +68,17 @@
   (design-review-limit-below-one int))
 
 (defenum merge-error
+  (one-build build-merge-error)
   (settings-refused string string)
-  (head-changed string string string string)
-  (item-fixing string string)
-  (not-approved string string string)
   (timed-out string string int)
   (no-merge-start string string)
   (pr-closed string string)
   (no-worker string))
+
+(defenum build-merge-error
+  (head-changed string string string string)
+  (item-fixing string string)
+  (not-approved string string string))
 
 (defstruct action-failure
   :action string
@@ -133,10 +138,23 @@
     ((unknown-agent failure)
      (str "controller: " (unknown-agent->text failure)))))
 
-(defn failure-reach-of (failure)
+(defn build-merge-error-of (failure)
   (match failure
-    ((merge-failed cause) (merge-error-reach cause))
-    (_ failure-reach/whole-factory)))
+    ((merge-failed cause) (build-merge-error-in cause))
+    (_ none)))
+
+(defn logged-failure->error (logged)
+  (match logged
+    ((stopped failure) (clone failure))
+    ((kept cause) (build-merge-error->failure cause))))
+
+(defn build-merge-error->failure (cause)
+  (controller-error/merge-failed (merge-error/one-build (clone cause))))
+
+(defn logged-failure->effect (logged)
+  (match logged
+    ((stopped _) failure-effect/stop)
+    ((kept _) failure-effect/keep-running)))
 
 (defn factory-error->message (failure)
   (match failure
@@ -173,18 +191,9 @@
 
 (defn merge-error->message (failure)
   (match failure
+    ((one-build cause) (build-merge-error->message cause))
     ((settings-refused item detail)
      (str "merge: " item ": " detail))
-    ((head-changed item pull-request approved observed)
-     (str "merge: " item ": PR " pull-request " head is "
-          observed ", not the approved " approved))
-    ((item-fixing item pull-request)
-     (str "merge: " item
-          ": the item is fixing, so auto-merge on PR "
-          pull-request " is disarmed"))
-    ((not-approved item pull-request head)
-     (str "merge: " item ": PR " pull-request
-          " is not approved at head " head))
     ((timed-out item pull-request seconds)
      (str "merge: " item ": PR " pull-request
           " did not merge within " seconds " seconds"))
@@ -198,12 +207,23 @@
      (str "merge: " item
           ": the item has no worker session to rebase"))))
 
-(defn merge-error-reach (cause)
+(defn build-merge-error-in (cause)
   (match cause
-    ((head-changed _ _ _ _) failure-reach/one-build)
-    ((item-fixing _ _) failure-reach/one-build)
-    ((not-approved _ _ _) failure-reach/one-build)
-    (_ failure-reach/whole-factory)))
+    ((one-build found) (some (clone found)))
+    (_ none)))
+
+(defn build-merge-error->message (cause)
+  (match cause
+    ((head-changed item pull-request approved observed)
+     (str "merge: " item ": PR " pull-request " head is "
+          observed ", not the approved " approved))
+    ((item-fixing item pull-request)
+     (str "merge: " item
+          ": the item is fixing, so auto-merge on PR "
+          pull-request " is disarmed"))
+    ((not-approved item pull-request head)
+     (str "merge: " item ": PR " pull-request
+          " is not approved at head " head))))
 
 (type command-failure->message
   (fn ((ref action-failure)) string))

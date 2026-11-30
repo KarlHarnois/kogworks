@@ -1,41 +1,37 @@
 (module
-  "Keeps the controller running after a merge failure that concerns one build, up to the run's merge failure limit.")
+  "Prints and sends the failures that a pass's failure plan reports before the stop line.")
 
-(use controller/failure error->message failure-effect
-                        failure-reach failure-reach-of
-                        failure-report)
+(use controller/failure error->message logged-failure
+                        logged-failure->error
+                        manager-contact)
 
 (use controller/log-report print-failure)
+(use controller/pass-failures failure-plan)
 (use controller/process execute)
 (use controller/runner ->send-request)
 (use controller/runner-adapter send-command-for)
 
-(export ->failure-limit ->failure-route ->failure-stop
-        failure-limit failure-route failure-stop
-        keep-failures manager-session send-to-manager)
+(export ->failure-route failure-route manager-session
+        report-plan send-to-manager)
 
 (defstruct failure-route
   :repo string
-  :remote (option string))
+  :remote (option string)
+  :manager (option manager-contact))
 
-(defstruct failure-limit
-  :kept int
-  :max int)
+(type report-plan
+  (fn ((ref failure-route) (ref failure-plan))
+    unit))
 
-(defstruct failure-stop
-  :report failure-report
-  :counted int)
-
-(type keep-failures
-  (fn ((ref failure-route)
-       (ref failure-limit)
-       (ref (vec failure-report)))
-    (result int failure-stop)))
-
-(defn keep-failures (route limit reports)
-  (reduce reports (ok (:kept limit))
-    (fn (outcome report)
-      (keep-after route (:max limit) outcome report))))
+(defn report-plan (route plan)
+  (do
+    (for-each (:kept plan)
+      (fn (cause)
+        (report-failure route (logged-failure/kept (clone cause)))))
+    (for-each (:later plan)
+      (fn (failure)
+        (report-failure route
+                        (logged-failure/stopped (clone failure)))))))
 
 (defn manager-session (manager)
   (map-some (clone manager)
@@ -47,53 +43,18 @@
     ((some contact) (send-to-session repo contact message))
     (none (do))))
 
-(type keep-after
-  (fn ((ref failure-route)
-       int
-       (result int failure-stop)
-       (ref failure-report))
-    (result int failure-stop)))
-
-(defn keep-after (route max outcome report)
-  (match outcome
-    ((ok kept) (keep-failure route max kept report))
-    ((err stop) (err (counted-after-stop route stop report)))))
-
-(defn keep-failure (route max kept report)
-  (if (keeps-running? report kept max)
-    (do
-      (report-failure route report failure-effect/keep-running)
-      (ok (inc kept)))
-    (err (->failure-stop :report (clone report) :counted kept))))
-
-(defn counted-after-stop (route stop report)
-  (do
-    (report-failure route report failure-effect/stop)
-    (assoc stop :counted (inc (:counted stop)))))
-
-(defn keeps-running? (report kept max)
-  (and (one-build? (failure-reach-of (:error report)))
-       (< kept max)))
-
-(defn one-build? (reach)
-  (match reach
-    (failure-reach/one-build true)
-    (failure-reach/whole-factory false)))
-
 (type report-failure
-  (fn ((ref failure-route) (ref failure-report) failure-effect)
-    unit))
+  (fn ((ref failure-route) logged-failure) unit))
 
-(defn report-failure (route report effect)
+(defn report-failure (route logged)
   (do
     (send-to-manager (:repo route)
-                     (:manager report)
-                     (error->message (:error report)))
+                     (:manager route)
+                     (error->message (logged-failure->error logged)))
     (print-failure (as-str (:repo route))
                    (:remote route)
-                   (manager-session (:manager report))
-                   (:error report)
-                   effect)
+                   (manager-session (:manager route))
+                   logged)
     (do)))
 
 (defn send-to-session (repo contact message)
