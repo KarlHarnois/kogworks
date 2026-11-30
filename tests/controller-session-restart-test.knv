@@ -1,17 +1,35 @@
 (use fixtures/controller-fixture default-settings exit-code
+                                 prepare-design-repo
                                  prepare-repo read-text
                                  run-controller stderr-text
                                  write-fakes write-text)
 
 (def empty-ready (str "{\"ready\":[]}"))
 
+(defn setup-waiting (name stop-after)
+  (let (root (setup name
+                    (assoc (settings-for "next-work.json")
+                           :stop-after stop-after)))
+    (unwrap-ok (write-text (as-str (str root "/sessions.json"))
+                           (as-str (waiting-a-listing))))
+    root))
+
 (defn setup-missing (name settings missing item fixture)
   (let (root (setup name settings))
-    (unwrap-ok (write-text (as-str (str root "/sessions.json"))
-                           (as-str (listing-without missing))))
-    (unwrap-ok (write-text (as-str (str root "/item-" item ".json"))
-                           (as-str (rmap-fixture fixture))))
-    root))
+    (write-missing root missing item fixture)))
+
+(defn setup-design-missing (name next missing fixture)
+  (let (root (str "target/knave/controller-tests/session-" name))
+    (unwrap-ok (prepare-design-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root) (settings-for next)))
+    (write-missing root missing "rm-5a92" fixture)))
+
+(defn write-missing (root missing item fixture)
+  (unwrap-ok (write-text (as-str (str root "/sessions.json"))
+                         (as-str (listing-without missing))))
+  (unwrap-ok (write-text (as-str (str root "/item-" item ".json"))
+                         (as-str (rmap-fixture fixture))))
+  root)
 
 (defn listing-without (name)
   (replace-text (listing-fixture)
@@ -46,6 +64,15 @@
   (unwrap-ok (write-text (as-str (str root "/log-" item "-" call ".json"))
                          (as-str text))))
 
+(defn waiting-a-listing ()
+  (-> (listing-fixture)
+      (replace-text
+        "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"exited\""
+        "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"waiting\"")
+      (replace-text
+        "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"stopped\""
+        "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"working\"")))
+
 (defn other-repo-listing ()
   (replace-text (listing-fixture)
                 "\"name\":\"build-a\",\"repo\":\"kogworks\""
@@ -73,6 +100,15 @@
             (str "0")
             (str "--session-check")
             (str session-check))))
+
+(defn run-with-stall (root stall)
+  (run root
+       (vec (str "--poll")
+            (str "0")
+            (str "--session-check")
+            (str "0")
+            (str "--stall")
+            (str stall))))
 
 (defn run (root args)
   (run-controller (as-str (str root "/bin"))
@@ -270,6 +306,51 @@
                          "the runner lists no repo at"))
       (assert (not (contains? (sequence-text root) "restart"))))))
 
+(deftest leaves-a-waiting-session-alone-before-the-stall-time
+  (let (root (setup-waiting "waiting-before-stall" 4)
+        output (unwrap-ok (run-with-stall root 3600)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (= (listing-count root) 3))
+    (assert (not (contains? (sequence-text root) "send build-a")))
+    (assert (not (contains? (stderr-text output) "nudged build-a")))))
+
+(deftest nudges-a-waiting-session-once-the-stall-time-has-passed
+  (let (root (setup-waiting "waiting-after-stall" 3)
+        output (unwrap-ok (run-with-stall root 0)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (contains? (sequence-text root)
+                       "ringleader send build-a kogworks sent this prompt because this session waited at its prompt for 0 minutes while rmap named it for the work action on rm-dae9. It is your turn: continue item rm-dae9 or record your report with rmap."))
+    (assert (contains? (stderr-text output) "waiting"))
+    (assert (contains? (stderr-text output) "nudged build-a · idle 0m"))
+    (assert (not (contains? (sequence-text root)
+                            "ringleader restart build-a")))))
+
+(deftest nudges-a-waiting-session-once-then-tells-the-manager
+  (let (root (setup-waiting "waiting-limit" 6)
+        output (unwrap-ok (run-with-stall root 0)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (= (count-of (sequence-text root) "ringleader send build-a")
+               1))
+    (assert (= (count-of (sequence-text root)
+                         "ringleader send fake-manager work: rm-dae9: session build-a is still waiting after 1 nudge, so the controller leaves it")
+               1))
+    (assert (= (count-of (stderr-text output)
+                         "build-a still stuck · message sent to fake-manager")
+               1))))
+
+(deftest tells-the-manager-when-a-nudge-fails-and-keeps-running
+  (let (root (setup-waiting "nudge-fails" 3))
+    (unwrap-ok (write-fakes (as-str root)
+                            (assoc (settings-for "next-work.json")
+                                   :stop-after 3
+                                   :send-failures 1)))
+    (let (output (unwrap-ok (run-with-stall root 0)))
+      (assert (contains? (stderr-text output) "poll limit"))
+      (assert (contains? (sequence-text root)
+                         "ringleader send fake-manager work: rm-dae9: the nudge to session build-a failed: `ringleader send build-a` exited 3"))
+      (assert (contains? (stderr-text output)
+                         "nudged build-a · idle 0m, prompt failed · message sent to fake-manager")))))
+
 (deftest starts-a-missing-worker-session-with-its-brief
   (let (root (setup-missing "missing-worker"
                             (settings-for "next-work.json")
@@ -286,11 +367,10 @@
     (assert (not (contains? (sequence-text root) "rmap item claim")))
     (assert (not (contains? (sequence-text root)
                             "ringleader restart build-a")))
-    (assert (contains? (stderr-text output) "waiting"))
     (assert (contains? (stderr-text output)
-                       "started build-a · was missing"))))
+                       "worker       started build-a · was missing"))))
 
-(deftest starts-a-missing-live-reviewer-with-its-brief
+(deftest starts-a-missing-behavior-reviewer-with-its-brief
   (let (root (setup-missing "missing-reviewer"
                             (settings-for "next-review.json")
                             "review-b" "rm-5a92"
@@ -305,7 +385,30 @@
                        "item=rm-5a92 roadmap=fake-roadmap session=review-b pr=7 head=abcdef1234567890abcdef1234567890abcdef12"))
     (assert (not (contains? (sequence-text root) "rmap review start")))
     (assert (contains? (stderr-text output)
-                       "started review-b · was missing"))))
+                       "reviewer     started review-b · was missing"))))
+
+(deftest starts-a-missing-reviewer-with-the-brief-of-its-review-kind
+  (let (root (setup-design-missing
+               "missing-design-reviewer" "next-review.json"
+               "review-b" "live-design-review-item.json")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root)
+                       "ringleader new --name review-b --repo "))
+    (assert (contains? (sequence-text root) "--agent fake-design-agent"))
+    (assert (starts-with? (as-str (prompt-text root))
+                          "design item=rm-5a92"))))
+
+(deftest starts-a-missing-reviewer-without-a-kind-by-its-name
+  (let (root (setup-design-missing "missing-unkinded-reviewer"
+                                   "next-design-review.json"
+                                   "design-b"
+                                   "unkinded-review-item.json")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root)
+                       "ringleader new --name design-b --repo "))
+    (assert (contains? (sequence-text root) "--agent fake-design-agent"))))
 
 (deftest gives-up-after-two-starts-and-tells-the-manager
   (let (root (setup-missing

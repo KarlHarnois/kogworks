@@ -1,14 +1,17 @@
+(use controller/cleanup-plan fresh-cleanup-memory)
 (use controller/json parse-json)
 (use controller/rules parse-next-response)
 (use controller/runner ->runner-session session-state)
 
-(use controller/session-watch ->missing-turn ->session-tries
+(use controller/session-watch ->idle-clock ->missing-turn
                               ->session-turn ->session-view
-                              ->session-watch
-                              ->stuck-session ->stuck-turn
-                              check-due? plan-session-steps
-                              repo-name-of session-standing
+                              ->session-watch ->stuck-turn
+                              check-due? fresh-record
+                              give-up-cause nudge-standing
+                              plan-session-steps
+                              repo-name-of restart-standing
                               session-step session-turns
+                              start-kind start-standing
                               turn-kind turn-role
                               turn-role-of with-turn-start)
 
@@ -28,40 +31,46 @@
                                                          log-name))))))
 
 (defn steps-for-a (previous state)
+  (steps-for-a-at previous state 0))
+
+(defn steps-for-a-at (previous state now)
   (plan-session-steps (ref previous)
                       (ref (vec (build-a-work)))
-                      (ref (view-of (vec
-                                      (listed "build-a" "kogworks" state))))))
+                      (ref (view-of (vec (listed "build-a" "kogworks" state))))
+                      (ref (clock-at now))))
+
+(defn clock-at (now) (->idle-clock :now now :stall 900))
+
+(defn steps-with-nothing-listed (previous turn)
+  (steps-without-turn-state previous (vec turn) (vec)))
+
+(defn steps-without-turn-state (previous turns sessions)
+  (plan-session-steps (ref previous)
+                      (ref turns)
+                      (ref (view-of sessions))
+                      (ref (clock-at 0))))
 
 (defn view-of (sessions)
   (->session-view :repo (str "kogworks") :listed sessions))
 
-(defn exited-a ()
-  (->stuck-turn :turn (build-a-work)
-                :state session-state/exited
-                :unsent (vec)))
+(defn exited-a (standing)
+  (->stuck-turn :record (record-a standing)
+                :state session-state/exited))
 
 (defn record-a (standing)
-  (->stuck-session :turn (build-a-work)
-                   :standing standing
-                   :unsent (vec)))
+  (assoc (fresh-record (build-a-work)) :standing standing))
 
-(defn restarted (count)
-  (session-standing/tried (restarts count)))
+(defn waiting-a (nudges idle-since)
+  (assoc (fresh-record (build-a-work))
+         :nudges nudges
+         :idle-since idle-since))
 
-(defn restarts (count)
-  (->session-tries :restarts count :starts 0))
+(defn missing-of (record kind)
+  (->missing-turn :record record :start-kind kind))
 
-(defn starts (count)
-  (->session-tries :restarts 0 :starts count))
-
-(defn missing-of (turn)
-  (->missing-turn :turn turn :unsent (vec)))
-
-(defn steps-with-nothing-listed (previous turn)
-  (plan-session-steps (ref previous)
-                      (ref (vec turn))
-                      (ref (view-of (vec)))))
+(defn started-record (turn count)
+  (assoc (fresh-record turn)
+         :starts (start-standing/started count)))
 
 (defn build-a-work ()
   (turn-of "rm-dae9" turn-kind/work "build-a"))
@@ -124,137 +133,195 @@
 
 (deftest plans-a-first-restart-for-an-exited-session-on-its-turn
   (assert (= (steps-for-a (vec) session-state/exited)
-             (vec (session-step/restart (exited-a) (restarts 1))))))
+             (vec (session-step/restart (exited-a (restart-standing/restarted
+                                                    1)))))))
 
 (deftest plans-a-first-restart-for-a-stopped-session-on-its-turn
   (assert (= (steps-for-a (vec) session-state/stopped)
-             (vec (session-step/restart (assoc (exited-a)
-                                               :state session-state/stopped)
-                                        (restarts 1))))))
+             (vec (session-step/restart
+                    (assoc (exited-a (restart-standing/restarted 1))
+                           :state session-state/stopped))))))
 
 (deftest plans-nothing-for-a-working-session-without-a-record
   (assert (empty? (steps-for-a (vec) session-state/working))))
 
 (deftest keeps-the-count-of-a-working-session-on-the-same-turn
-  (assert (= (steps-for-a (vec (record-a (restarted 1)))
+  (assert (= (steps-for-a (vec (record-a (restart-standing/restarted 1)))
                           session-state/working)
-             (vec (session-step/keep (record-a (restarted 1)))))))
+             (vec (session-step/keep (record-a (restart-standing/restarted
+                                                 1)))))))
 
 (deftest drops-the-count-once-rmap-no-longer-names-the-turn
-  (assert (empty? (plan-session-steps (ref (vec (record-a (restarted 1))))
-                                      (ref (vec))
-                                      (ref (view-of (vec (listed "build-a"
-                                                                 "kogworks"
-                                                                 session-state/exited))))))))
+  (assert (empty? (steps-without-turn-state
+                    (vec (record-a (restart-standing/restarted 1)))
+                    (vec)
+                    (vec (listed "build-a" "kogworks" session-state/exited))))))
 
 (deftest starts-a-fresh-count-on-a-new-turn-of-the-same-session
   (let (later (assoc (build-a-work) :started (some 13)))
-    (assert (= (plan-session-steps (ref (vec (record-a
-                                               session-standing/given-up)))
-                                   (ref (vec (clone later)))
-                                   (ref (view-of (vec (listed "build-a"
-                                                              "kogworks"
-                                                              session-state/exited)))))
-               (vec (session-step/restart (assoc (exited-a) :turn later)
-                                          (restarts 1)))))))
+    (assert (= (steps-without-turn-state
+                 (vec (record-a restart-standing/given-up))
+                 (vec (clone later))
+                 (vec (listed "build-a" "kogworks" session-state/exited)))
+               (vec (session-step/restart (->stuck-turn
+                                            :record (assoc (fresh-record later)
+                                                           :standing (restart-standing/restarted
+                                                                       1))
+                                            :state session-state/exited)))))))
 
 (deftest plans-nothing-for-a-session-off-its-turn
-  (assert (empty? (plan-session-steps (ref (vec))
-                                      (ref (vec (build-a-work)))
-                                      (ref (view-of (vec (listed "build-a"
-                                                                 "kogworks"
-                                                                 session-state/working)
-                                                         (listed "build-z"
-                                                                 "kogworks"
-                                                                 session-state/exited))))))))
+  (assert (empty? (steps-without-turn-state
+                    (vec)
+                    (vec (build-a-work))
+                    (vec (listed "build-a" "kogworks" session-state/working)
+                         (listed "build-z" "kogworks" session-state/exited))))))
 
 (deftest starts-rather-than-restarts-a-same-named-session-in-another-repo
-  (assert (= (plan-session-steps (ref (vec))
-                                 (ref (vec (build-a-work)))
-                                 (ref (view-of (vec (listed
-                                                      "build-a"
-                                                      "other-repo"
-                                                      session-state/exited)))))
-             (vec (session-step/start (missing-of (build-a-work))
-                                      (starts 1))))))
+  (assert (= (steps-without-turn-state
+               (vec)
+               (vec (build-a-work))
+               (vec (listed "build-a" "other-repo" session-state/exited)))
+             (vec (session-step/start (missing-of (started-record (build-a-work)
+                                                                  1)
+                                                  start-kind/work))))))
 
 (deftest plans-a-first-start-for-a-missing-work-session
   (assert (= (steps-with-nothing-listed (vec) (build-a-work))
-             (vec (session-step/start (missing-of (build-a-work))
-                                      (starts 1))))))
+             (vec (session-step/start (missing-of (started-record (build-a-work)
+                                                                  1)
+                                                  start-kind/work))))))
 
 (deftest plans-a-first-start-for-a-missing-live-reviewer
   (assert (= (steps-with-nothing-listed (vec) (review-b-review))
-             (vec (session-step/start (missing-of (review-b-review))
-                                      (starts 1))))))
+             (vec (session-step/start (missing-of (started-record (review-b-review)
+                                                                  1)
+                                                  start-kind/review))))))
 
 (deftest plans-nothing-for-a-missing-fix-session
   (assert (empty? (steps-with-nothing-listed (vec) (build-b-fix)))))
 
 (deftest plans-a-second-start-after-the-first
-  (assert (= (steps-with-nothing-listed (vec (record-a (session-standing/tried
-                                                         (starts 1))))
+  (assert (= (steps-with-nothing-listed (vec (started-record (build-a-work) 1))
                                         (build-a-work))
-             (vec (session-step/start (missing-of (build-a-work))
-                                      (starts 2))))))
+             (vec (session-step/start (missing-of (started-record (build-a-work)
+                                                                  2)
+                                                  start-kind/work))))))
 
 (deftest keeps-the-restart-count-when-a-restarted-session-goes-missing
-  (assert (= (steps-with-nothing-listed (vec (record-a (restarted 1)))
+  (assert (= (steps-with-nothing-listed (vec (record-a (restart-standing/restarted
+                                                         1)))
                                         (build-a-work))
-             (vec (session-step/start (missing-of (build-a-work))
-                                      (->session-tries :restarts 1
-                                                       :starts 1))))))
+             (vec (session-step/start
+                    (missing-of (assoc (record-a (restart-standing/restarted 1))
+                                       :starts (start-standing/started 1))
+                                start-kind/work))))))
 
 (deftest gives-up-after-the-second-start
-  (assert (= (steps-with-nothing-listed (vec (record-a (session-standing/tried
-                                                         (starts 2))))
+  (assert (= (steps-with-nothing-listed (vec (started-record (build-a-work) 2))
                                         (build-a-work))
-             (vec (session-step/give-up-start (missing-of (build-a-work)))))))
+             (vec (session-step/give-up-start (missing-of (assoc (fresh-record (build-a-work))
+                                                                 :starts start-standing/given-up)
+                                                          start-kind/work))))))
 
 (deftest keeps-a-given-up-missing-session-without-acting
-  (assert (= (steps-with-nothing-listed (vec (record-a
-                                               session-standing/given-up))
-                                        (build-a-work))
-             (vec (session-step/keep (record-a session-standing/given-up))))))
+  (let (record (assoc (fresh-record (build-a-work))
+                      :starts start-standing/given-up))
+    (assert (= (steps-with-nothing-listed (vec (clone record))
+                                          (build-a-work))
+               (vec (session-step/keep record))))))
 
 (deftest plans-a-second-restart-after-the-first
-  (assert (= (steps-for-a (vec (record-a (restarted 1)))
+  (assert (= (steps-for-a (vec (record-a (restart-standing/restarted 1)))
                           session-state/exited)
-             (vec (session-step/restart (exited-a) (restarts 2))))))
+             (vec (session-step/restart (exited-a (restart-standing/restarted
+                                                    2)))))))
 
 (deftest carries-unsent-notices-into-the-next-restart
-  (let (record (assoc (record-a (restarted 1))
+  (let (record (assoc (record-a (restart-standing/restarted 1))
                       :unsent (vec (str "notice"))))
     (assert (= (steps-for-a (vec record) session-state/exited)
-               (vec (session-step/restart (assoc (exited-a)
-                                                 :unsent (vec (str "notice")))
-                                          (restarts 2)))))))
+               (vec (session-step/restart (->stuck-turn
+                                            :record (assoc (record-a (restart-standing/restarted
+                                                                       2))
+                                                           :unsent (vec (str "notice")))
+                                            :state session-state/exited)))))))
 
 (deftest gives-up-after-the-second-restart
-  (assert (= (steps-for-a (vec (record-a (restarted 2)))
+  (assert (= (steps-for-a (vec (record-a (restart-standing/restarted 2)))
                           session-state/exited)
-             (vec (session-step/give-up (exited-a))))))
+             (vec (session-step/give-up (exited-a restart-standing/given-up)
+                                        give-up-cause/restart-limit)))))
 
 (deftest keeps-a-given-up-session-without-acting
-  (assert (= (steps-for-a (vec (record-a session-standing/given-up))
+  (assert (= (steps-for-a (vec (record-a restart-standing/given-up))
                           session-state/exited)
-             (vec (session-step/keep (record-a session-standing/given-up))))))
+             (vec (session-step/keep (record-a restart-standing/given-up))))))
 
-(deftest keeps-the-count-of-a-waiting-session
-  (assert (= (steps-for-a (vec (record-a (restarted 1)))
-                          session-state/waiting)
-             (vec (session-step/keep (record-a (restarted 1)))))))
+(deftest keeps-the-restart-count-of-a-waiting-session
+  (assert (= (steps-for-a-at (vec (record-a (restart-standing/restarted 1)))
+                             session-state/waiting 60)
+             (vec (session-step/keep (assoc (record-a (restart-standing/restarted
+                                                        1))
+                                            :idle-since (some 60)))))))
+
+(deftest starts-the-idle-time-at-the-first-check-that-sees-a-waiting-session
+  (assert (= (steps-for-a-at (vec) session-state/waiting 60)
+             (vec (session-step/keep (waiting-a (nudge-standing/nudged 0)
+                                                (some 60)))))))
+
+(deftest keeps-a-waiting-session-before-the-stall-time
+  (let (record (waiting-a (nudge-standing/nudged 0) (some 60)))
+    (assert (= (steps-for-a-at (vec (clone record))
+                               session-state/waiting 959)
+               (vec (session-step/keep record))))))
+
+(deftest nudges-a-waiting-session-once-the-stall-time-has-passed
+  (assert (= (steps-for-a-at (vec (waiting-a (nudge-standing/nudged 0)
+                                             (some 60)))
+                             session-state/waiting 960)
+             (vec (session-step/nudge
+                    (->stuck-turn :record (waiting-a (nudge-standing/nudged 1)
+                                                     (some 960))
+                                  :state session-state/waiting)
+                    900)))))
+
+(deftest gives-up-on-a-nudged-session-that-waits-another-stall-time
+  (assert
+    (= (steps-for-a-at (vec (waiting-a (nudge-standing/nudged 1) (some 960)))
+                       session-state/waiting 1860)
+       (vec (session-step/give-up (->stuck-turn :record (waiting-a nudge-standing/given-up
+                                                                   (some 960))
+                                                :state session-state/waiting)
+                                  give-up-cause/nudge-limit)))))
+
+(deftest keeps-a-session-given-up-after-its-nudge
+  (let (record (waiting-a nudge-standing/given-up (some 960)))
+    (assert (= (steps-for-a-at (vec (clone record))
+                               session-state/waiting 9000)
+               (vec (session-step/keep record))))))
+
+(deftest clears-the-idle-time-of-a-session-that-works-again
+  (assert
+    (= (steps-for-a-at (vec (waiting-a (nudge-standing/nudged 1) (some 960)))
+                       session-state/working 1200)
+       (vec (session-step/keep (waiting-a (nudge-standing/nudged 1) none))))))
 
 (deftest a-check-is-due-at-start
-  (assert (check-due? (->session-watch :checked-at none :stuck (vec))
+  (assert (check-due? (->session-watch :checked-at none
+                                       :watched (vec)
+                                       :cleanup (fresh-cleanup-memory))
                       0 300)))
 
 (deftest a-check-is-not-due-before-the-interval
-  (assert (not (check-due? (->session-watch :checked-at (some 10) :stuck (vec))
+  (assert (not (check-due? (->session-watch :checked-at (some 10)
+                                            :watched (vec)
+                                            :cleanup (fresh-cleanup-memory))
                            309 300))))
 
 (deftest a-check-is-due-once-the-interval-has-passed
-  (assert (check-due? (->session-watch :checked-at (some 10) :stuck (vec))
+  (assert (check-due? (->session-watch :checked-at (some 10)
+                                       :watched (vec)
+                                       :cleanup (fresh-cleanup-memory))
                       310 300)))
 
 (deftest runner-sessions-from-output-reads-name-repo-and-state

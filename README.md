@@ -56,15 +56,25 @@ On each pass, the controller reads every build in `merging` once. When GitHub re
 
 ## Session cleanup
 
-When the controller starts, it deletes the runner sessions of each `merged`, `accepted` or `dropped` item of its roadmap. It reads the sessions from `rmap export`. It waits `--keep-sessions` seconds after the close time rmap recorded, 600 by default. A person can attach to a session during that wait. The controller deletes only a session that the runner still lists. It passes `--force` for a review session and never for a worker session.
+The controller deletes runner sessions at each session check, at start and then once every `--session-check` seconds. It reads the sessions from `rmap export`. It uses the listing of the session check and makes no listing of its own. It deletes only a session that the runner still lists in this repo.
+
+The controller deletes these sessions:
+
+| Session | Grace time starts at |
+| --- | --- |
+| Each session of a `merged`, `accepted` or `dropped` item of its roadmap | The close time rmap recorded |
+| Each review session of an open item that a later review session replaced | The `started_at` of the later review session |
+
+It waits `--keep-sessions` seconds after the grace time starts, 600 by default. A person can attach to a session during that wait. The grace time comes from rmap, so it holds across a restart. The controller passes `--force` for a review session and never for a worker session.
 
 The controller keeps these sessions:
 
 - the manager session
-- every session of an open item
+- the worker session of an open item
+- the latest review session of an open item
 - every session rmap did not record for an item of the roadmap
 
-If the runner refuses a delete, the controller keeps the session and keeps running. It sends the manager one message that names the session.
+If the runner refuses a delete, the controller keeps the session for the rest of the run and keeps running. It sends the manager one message that names the session. If the controller cannot read `rmap export`, it sends the manager one message and keeps running. It sends no further message until a check reads the export again.
 
 ## Design-review stop
 
@@ -78,7 +88,7 @@ Until the owner accepts option 1 or 2, the controller holds the build and never 
 
 ## Stuck sessions
 
-The controller restarts a worker or reviewer session that stops on its turn. The controller starts a worker or reviewer session that ringleader does not list on its turn. A worker session is on its turn when `rmap next` names it for a `work` or `fix` action. A reviewer session is on its turn when `rmap next` names it as the live session of a `review` action.
+The controller restarts a worker or reviewer session that stops on its turn, and nudges one that waits at its prompt on its turn. The controller starts a worker or reviewer session that ringleader does not list on its turn. A worker session is on its turn when `rmap next` names it for a `work` or `fix` action. A reviewer session is on its turn when `rmap next` names it as the live session of a `review` action.
 
 The controller checks the sessions at start, then once every `--session-check` seconds. The default is 300 seconds, because one listing can take 10 seconds. A pass between two checks does not list the sessions. Each check runs these commands:
 
@@ -95,18 +105,22 @@ At each check, the controller acts on each session on its turn by the state that
 | State | Action |
 | --- | --- |
 | `working` | The controller leaves the session alone. |
-| `waiting` | The controller leaves the session alone. |
+| `waiting` | The controller sends the session one prompt that says it is its turn and must continue or record its report, once the session has waited `--stall` seconds. |
 | `exited` or `stopped` | The controller runs `ringleader restart <name>`, then sends the session one prompt to continue its item and record its report. |
 | not listed, on a `work` or `review` turn | The controller runs `ringleader new` with the name rmap holds and the brief of the item and role. |
 | not listed, on a `fix` turn | The controller leaves the session alone. |
 
 A session is missing when ringleader does not list it. A worker goes missing when a controller stops between `rmap item claim` and the start of the worker. A reviewer goes missing when a controller stops between `rmap review start` and the start of the reviewer. The controller does not run `rmap item claim` or `rmap review start` again for a missing session.
 
-A missing worker gets the worker brief with the branch that rmap holds. A missing reviewer named `design-<item>-<head>` gets the design reviewer brief when the factory has a design reviewer. Every other missing reviewer gets the reviewer brief at the head that rmap holds.
+A missing worker gets the worker brief with the branch that rmap holds. A missing reviewer gets the brief of the review kind that `rmap item show --json` gives for its live review session, at the head that rmap holds. A `design` review gets the design reviewer brief. A `behavior` review gets the reviewer brief.
 
 The controller restarts a session at most 2 times in one turn. The third time the controller finds the session stuck, the controller sends the manager a notice and leaves the session.
 
 The controller starts a missing session at most 2 times in one turn. The third time the controller finds the session missing, the controller sends the manager a notice and leaves the session. Each start prints a `waiting` item line with the sub-line `started <session> · was missing`.
+
+The controller measures the wait from the first check that sees the session `waiting` on its turn. The default `--stall` is 900 seconds. A check that sees the session in another state ends the wait. A check that does not find the session in the runner's listing keeps the wait. The controller nudges a session at most 1 time in one turn. After the nudge, the wait starts again. If the session waits `--stall` seconds again, the controller sends the manager a notice and leaves the session.
+
+For each nudge and each give-up, the log prints one item line with the status `waiting` and one `worker` or `reviewer` sub-line: `nudged <session> · idle <n>m` or `<session> still stuck · message sent to <manager>`.
 
 A turn starts at one rmap event:
 
@@ -118,9 +132,9 @@ A turn starts at one rmap event:
 
 While `rmap next` names the same turn, the count holds, even when the session works between two checks. The count starts over at the next turn, such as a second fix round.
 
-If `ringleader restart`, `ringleader new` or `ringleader send` fails, the controller sends the manager a notice and keeps running. If a notice to the manager fails, the controller logs the failure. The controller sends the notice again at the next check. If one of the commands of a check fails, the controller stops. If no repo has the `--repo` path, the controller stops.
+If `ringleader restart`, `ringleader new` or `ringleader send` fails, the controller sends the manager a notice and keeps running. A failed nudge counts as the nudge. If a notice to the manager fails, the controller logs the failure. The controller sends the notice again at the next check. If one of the commands of a check fails, the controller stops. If no repo has the `--repo` path, the controller stops.
 
-The controller does not restart, start or prompt a session that is off its turn.
+The controller does not restart, start, nudge or prompt a session that is off its turn.
 
 ## Usage
 
