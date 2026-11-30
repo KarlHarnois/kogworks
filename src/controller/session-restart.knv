@@ -1,7 +1,11 @@
 (module
-  "Reads the runner's sessions in this repository and the rmap event that started each turn, restarts each stuck worker or reviewer session, and tells the manager when a restart fails or the controller gives up.")
+  "Reads the runner's sessions in this repository and the rmap event that started each turn, restarts each stuck worker or reviewer session, starts each one the runner does not list, and tells the manager when a restart or a start fails or the controller gives up.")
 
-(use controller/failure ->action-failure controller-error)
+(use controller/factory factory-config)
+
+(use controller/failure ->action-failure controller-error
+                        error->message)
+
 (use controller/json json-error->message parse-json)
 (use controller/log log-status)
 (use controller/log-report print-session read-log-item)
@@ -19,14 +23,18 @@
                                runner-sessions-from-output
                                send-command-for)
 
+(use controller/session-start missing-start-command)
+
 (use controller/session-watch ->session-view ->stuck-session
-                              max-restarts
+                              max-restarts max-starts
+                              missing-turn
                               plan-session-steps
-                              repo-name-of restart-standing
-                              session-step session-turn
-                              session-view stuck-session
-                              stuck-turn turn-kind->text
-                              turn-role-of with-turn-start)
+                              repo-name-of session-standing
+                              session-step session-tries
+                              session-turn session-view
+                              stuck-session stuck-turn
+                              turn-kind->text turn-role-of
+                              with-turn-start)
 
 (export ->session-route read-session-view read-turn-starts
         restart-stuck session-route)
@@ -37,7 +45,8 @@
   :repo string
   :manager string
   :runner runner
-  :remote (option string))
+  :remote (option string)
+  :config factory-config)
 
 (defenum restart-outcome
   restarted
@@ -153,19 +162,23 @@
 
 (defn take-step (route step)
   (match step
-    ((restart stuck count) (restart-session route stuck count))
+    ((restart stuck tries) (restart-session route stuck tries))
+    ((start missing tries) (start-session route missing tries))
     ((give-up stuck) (give-up-session route stuck))
+    ((give-up-start missing) (give-up-start route missing))
     ((keep record) (kept-session route (clone record)))))
 
 (type restart-session
-  (fn ((ref session-route) (ref stuck-turn) int)
+  (fn ((ref session-route)
+       (ref stuck-turn)
+       (ref session-tries))
     stuck-session))
 
-(defn restart-session (route stuck count)
+(defn restart-session (route stuck tries)
   (let (unsent (retry-unsent route (:turn stuck) (:unsent stuck))
         outcome (restart-and-prompt route stuck))
     (->stuck-session :turn (clone (:turn stuck))
-                     :standing (restart-standing/restarted count)
+                     :standing (session-standing/tried (clone tries))
                      :unsent (report-restart route stuck outcome unsent))))
 
 (type give-up-session
@@ -183,7 +196,91 @@
                      " still stuck · "
                      (manager-note route delivery)))
     (->stuck-session :turn (clone (:turn stuck))
-                     :standing restart-standing/given-up
+                     :standing session-standing/given-up
+                     :unsent (with-undelivered unsent message delivery))))
+
+(type start-session
+  (fn ((ref session-route)
+       (ref missing-turn)
+       (ref session-tries))
+    stuck-session))
+
+(defn start-session (route missing tries)
+  (let (turn (:turn missing)
+        unsent (retry-unsent route turn (:unsent missing)))
+    (->stuck-session
+      :turn (clone turn)
+      :standing (session-standing/tried (clone tries))
+      :unsent (report-start route turn (start-missing route turn) unsent))))
+
+(type start-missing
+  (fn ((ref session-route) (ref session-turn))
+    (result string controller-error)))
+
+(defn start-missing (route turn)
+  (let-try (command (missing-start-command (as-str (:repo route))
+                                           (:config route)
+                                           turn))
+    (run-command route command)))
+
+(type report-start
+  (fn ((ref session-route)
+       (ref session-turn)
+       (result string controller-error)
+       (vec string))
+    (vec string)))
+
+(defn report-start (route turn started unsent)
+  (match started
+    ((ok _)
+     (do
+       (print-turn route turn log-status/waiting
+                   (str "started " (:session turn) " · was missing"))
+       unsent))
+    ((err failure)
+     (report-failed-start route turn failure unsent))))
+
+(type report-failed-start
+  (fn ((ref session-route)
+       (ref session-turn)
+       controller-error
+       (vec string))
+    (vec string)))
+
+(defn report-failed-start (route turn failure unsent)
+  (let (message (str (turn-prefix turn)
+                     "the start of missing session "
+                     (:session turn)
+                     " failed: "
+                     (failure-text failure)
+                     (read-hint turn))
+        delivery (tell-manager route message))
+    (print-turn route turn log-status/stuck
+                (str (:session turn)
+                     " start failed · "
+                     (manager-note route delivery)))
+    (with-undelivered unsent message delivery)))
+
+(type give-up-start
+  (fn ((ref session-route) (ref missing-turn))
+    stuck-session))
+
+(defn give-up-start (route missing)
+  (let (turn (:turn missing)
+        unsent (retry-unsent route turn (:unsent missing))
+        message (str (turn-prefix turn)
+                     "session "
+                     (:session turn)
+                     " is still missing after " max-starts
+                     " starts, so the controller leaves it"
+                     (read-hint turn))
+        delivery (tell-manager route message))
+    (print-turn route turn log-status/stuck
+                (str (:session turn)
+                     " still missing · "
+                     (manager-note route delivery)))
+    (->stuck-session :turn (clone turn)
+                     :standing session-standing/given-up
                      :unsent (with-undelivered unsent message delivery))))
 
 (type kept-session
@@ -379,7 +476,7 @@
           (:code report)
           ": "
           (:detail report)))
-    (_ (str "the runner failed"))))
+    (_ (error->message failure))))
 
 (type restart-prompt
   (fn ((ref stuck-turn)) string))

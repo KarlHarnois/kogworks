@@ -1,5 +1,5 @@
 (module
-  "Finds the worker and reviewer sessions that rmap names on their turn while the runner lists them exited or stopped in this repository, and plans their restarts.")
+  "Finds the worker and reviewer sessions that rmap names on their turn while the runner lists them exited or stopped in this repository, or does not list them, and plans their restarts and starts.")
 
 (use controller/json json json-array json-field json-text)
 
@@ -9,15 +9,21 @@
 (use controller/runner runner-repo runner-session
                        session-state)
 
-(export ->session-turn ->session-view ->session-watch
-        ->stuck-session ->stuck-turn check-due? max-restarts
-        plan-session-steps repo-name-of restart-standing
-        session-step session-turn session-turns session-view
+(export ->missing-turn ->session-tries ->session-turn
+        ->session-view ->session-watch ->stuck-session
+        ->stuck-turn check-due? max-restarts max-starts
+        missing-turn plan-session-steps repo-name-of
+        session-standing session-step session-tries
+        session-turn session-turns session-view
         session-watch stuck-session stuck-turn turn-kind
         turn-kind->text turn-role turn-role-of
         with-turn-start)
 
 (def max-restarts 2)
+
+(def max-starts 2)
+
+(def no-tries (->session-tries :restarts 0 :starts 0))
 
 (defstruct session-watch
   :checked-at (option int)
@@ -28,13 +34,19 @@
   :listed (vec runner-session))
 
 (defenum session-step
-  (restart stuck-turn int)
+  (restart stuck-turn session-tries)
+  (start missing-turn session-tries)
   (give-up stuck-turn)
+  (give-up-start missing-turn)
   (keep stuck-session))
 
 (defstruct stuck-session
   :turn session-turn
-  :standing restart-standing
+  :standing session-standing
+  :unsent (vec string))
+
+(defstruct missing-turn
+  :turn session-turn
   :unsent (vec string))
 
 (defstruct stuck-turn
@@ -57,9 +69,13 @@
   worker
   reviewer)
 
-(defenum restart-standing
-  (restarted int)
+(defenum session-standing
+  (tried session-tries)
   given-up)
+
+(defstruct session-tries
+  :restarts int
+  :starts int)
 
 (defstruct turn-event
   :id int
@@ -284,7 +300,7 @@
 (defn step-for (previous view turn)
   (match (state-of view turn)
     ((some state) (step-in-state previous turn state))
-    (none (kept-record previous turn))))
+    (none (missing-step previous turn))))
 
 (type state-of
   (fn ((ref session-view) (ref session-turn))
@@ -328,7 +344,8 @@
 
 (defn stuck-step (previous turn state)
   (match (record-of previous turn)
-    (none (session-step/restart (stuck-turn-of turn state (vec)) 1))
+    (none (restart-or-give-up (stuck-turn-of turn state (vec))
+                              (clone no-tries)))
     ((some record) (next-stuck-step record state))))
 
 (type stuck-turn-of
@@ -361,10 +378,61 @@
                              state
                              (clone (:unsent record))))
     (match (:standing record)
-      ((restarted count) (restart-or-give-up stuck count))
+      ((tried tries) (restart-or-give-up stuck (clone tries)))
       (given-up (session-step/keep (clone record))))))
 
-(defn restart-or-give-up (stuck count)
-  (if (< count max-restarts)
-    (session-step/restart stuck (inc count))
+(defn restart-or-give-up (stuck tries)
+  (if (< (:restarts tries) max-restarts)
+    (session-step/restart stuck
+                          (assoc tries :restarts (inc (:restarts tries))))
     (session-step/give-up stuck)))
+
+(type missing-step
+  (fn ((ref (vec stuck-session))
+       (ref session-turn))
+    (option session-step)))
+
+(defn missing-step (previous turn)
+  (if (startable? (:kind turn))
+    (some (start-step previous turn))
+    (kept-record previous turn)))
+
+(defn startable? (kind)
+  (match kind
+    (turn-kind/work true)
+    (turn-kind/fix false)
+    (turn-kind/review true)))
+
+(type start-step
+  (fn ((ref (vec stuck-session))
+       (ref session-turn))
+    session-step))
+
+(defn start-step (previous turn)
+  (match (record-of previous turn)
+    (none (start-or-give-up (missing-turn-of turn (vec))
+                            (clone no-tries)))
+    ((some record) (next-start-step record))))
+
+(type missing-turn-of
+  (fn ((ref session-turn) (vec string))
+    missing-turn))
+
+(defn missing-turn-of (turn unsent)
+  (->missing-turn :turn (clone turn) :unsent unsent))
+
+(type next-start-step
+  (fn ((ref stuck-session)) session-step))
+
+(defn next-start-step (record)
+  (let (missing (missing-turn-of (:turn record)
+                                 (clone (:unsent record))))
+    (match (:standing record)
+      ((tried tries) (start-or-give-up missing (clone tries)))
+      (given-up (session-step/keep (clone record))))))
+
+(defn start-or-give-up (missing tries)
+  (if (< (:starts tries) max-starts)
+    (session-step/start missing
+                        (assoc tries :starts (inc (:starts tries))))
+    (session-step/give-up-start missing)))
