@@ -8,10 +8,12 @@
 
 (use controller/log-lines ->log-item alive-of)
 (use controller/merge-target merge-approval)
+(use controller/log-mark ->pass-marks last-line later-line)
 
-(use controller/quiet-clock ->quiet-clock heard-at
-                            heard-line poll-wait
-                            poll-wait-of quiet-check
+(use controller/quiet-clock ->quiet-clock heard-at line-age
+                            poll-wait poll-wait-of
+                            quiet-after-line
+                            quiet-after-pass quiet-check
                             quiet-check-of)
 
 (use controller/rules item-kind)
@@ -19,6 +21,12 @@
 (def five-minutes 300)
 
 (def poll-millis 30000)
+
+(def pass-end 400)
+
+(def fake-line-age 30)
+
+(def moved-clock (->quiet-clock :since 370))
 
 (def claim-seconds 1000)
 
@@ -61,6 +69,27 @@
                                   :hand-back none)
                 :read-error none))
 
+(defn pass-quiet (marks)
+  (quiet-after-pass (heard-at 120)
+                    (ref marks)
+                    fake-age pass-end))
+
+(defn silent-marks ()
+  (->pass-marks :session-line last-line/silent
+                :notice-line last-line/silent
+                :action-line last-line/silent
+                :event-line last-line/silent))
+
+(defn printed-mark ()
+  (last-line/printed (now)))
+
+(defn fake-age (mark)
+  (match mark
+    (silent line-age/silent)
+    ((printed _) (line-age/printed-ago fake-line-age))))
+
+(defn same-line? (actual expected) (= actual expected))
+
 (deftest the-log-stays-quiet-before-five-quiet-minutes
   (assert (= (quiet-check-of (heard-at 0) (- five-minutes 1))
              quiet-check/quiet)))
@@ -68,21 +97,6 @@
 (deftest the-alive-line-is-due-after-five-quiet-minutes
   (assert (= (quiet-check-of (heard-at 0) five-minutes)
              quiet-check/alive)))
-
-(deftest a-printed-line-restarts-the-quiet-time-at-its-own-time
-  (let (clock (heard-line (heard-at 0) (some 200)))
-    (assert (= clock (->quiet-clock :since 200)))
-    (assert (= (quiet-check-of clock five-minutes) quiet-check/quiet))
-    (assert (= (quiet-check-of clock (+ 200 five-minutes))
-               quiet-check/alive))))
-
-(deftest a-pass-that-prints-nothing-keeps-the-quiet-time
-  (assert (= (heard-line (heard-at 120) none)
-             (->quiet-clock :since 120))))
-
-(deftest an-earlier-line-does-not-move-the-quiet-time-back
-  (assert (= (heard-line (heard-at 120) (some 60))
-             (->quiet-clock :since 120))))
 
 (deftest the-poll-wait-sleeps-the-whole-poll-while-the-log-is-recently-heard
   (assert (= (poll-wait-of (heard-at 0) 100 poll-millis)
@@ -126,3 +140,59 @@
 (deftest the-alive-line-shows-the-counts-when-the-names-do-not-fit
   (assert (= (alive-text 60)
              (vec (str "14:14:40  · 2 running · 2 merged · 1 accepted")))))
+
+(deftest a-silent-line-keeps-the-quiet-clock
+  (assert (= (quiet-after-line (heard-at 120) line-age/silent 400)
+             (->quiet-clock :since 120))))
+
+(deftest a-printed-line-moves-the-quiet-clock-to-its-own-time
+  (let (clock (quiet-after-line (heard-at 0)
+                                (line-age/printed-ago 40)
+                                240))
+    (assert (= clock (->quiet-clock :since 200)))
+    (assert (= (quiet-check-of clock five-minutes) quiet-check/quiet))
+    (assert (= (quiet-check-of clock (+ 200 five-minutes))
+               quiet-check/alive))))
+
+(deftest an-older-line-does-not-move-the-quiet-clock-back
+  (assert (= (quiet-after-line (heard-at 120)
+                               (line-age/printed-ago 100)
+                               160)
+             (->quiet-clock :since 120))))
+
+(deftest a-silent-later-line-keeps-the-earlier-line
+  (let (earlier (last-line/printed (now)))
+    (assert (same-line? (later-line (clone earlier) last-line/silent)
+                        earlier))))
+
+(deftest a-printed-later-line-replaces-a-silent-one
+  (let (later (last-line/printed (now)))
+    (assert (same-line? (later-line last-line/silent (clone later))
+                        later))))
+
+(deftest the-later-of-two-printed-lines-wins
+  (let (earlier (last-line/printed (now))
+        later (last-line/printed (now)))
+    (assert (same-line? (later-line earlier (clone later)) later))))
+
+(deftest a-silent-pass-keeps-the-quiet-clock
+  (assert (= (quiet-after-pass (heard-at 120)
+                               (ref (silent-marks))
+                               fake-age pass-end)
+             (->quiet-clock :since 120))))
+
+(deftest a-session-line-moves-the-quiet-clock
+  (assert (= (pass-quiet (assoc (silent-marks) :session-line (printed-mark)))
+             moved-clock)))
+
+(deftest a-notice-line-moves-the-quiet-clock
+  (assert (= (pass-quiet (assoc (silent-marks) :notice-line (printed-mark)))
+             moved-clock)))
+
+(deftest an-action-line-moves-the-quiet-clock
+  (assert (= (pass-quiet (assoc (silent-marks) :action-line (printed-mark)))
+             moved-clock)))
+
+(deftest an-event-line-moves-the-quiet-clock
+  (assert (= (pass-quiet (assoc (silent-marks) :event-line (printed-mark)))
+             moved-clock)))
