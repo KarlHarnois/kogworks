@@ -5,11 +5,13 @@
                      json-error->message json-field
                      json-object? json-text parse-json)
 
-(export ->event-log ->item-count bump-fixing-count
-        event-entry event-error event-error->message
-        event-log fixing-baselines fixing-count-of
-        item-count latest-id lifecycle-change
-        parse-event-log roadmap-id-of roadmap-link)
+(export ->event-log ->item-count advanced-status
+        bump-fixing-count closed-status event-entry
+        event-error event-error->message event-log
+        fixing-baselines fixing-count-of item-count
+        latest-id lifecycle-change parse-event-log
+        reported-status review-verdict roadmap-id-of
+        roadmap-link)
 
 (defenum event-error
   (json json-error)
@@ -32,13 +34,30 @@
 
 (defenum lifecycle-change
   (claimed string)
-  (reported string string)
+  (reported string reported-status)
   (review-started string)
-  (reviewed string string)
-  (advanced string string)
+  (reviewed string review-verdict)
+  (advanced string advanced-status)
   (head-recorded string)
   (abandoned string string)
-  (closed string string))
+  (closed string closed-status))
+
+(defenum reported-status
+  reported
+  in-review)
+
+(defenum review-verdict
+  changes
+  approve)
+
+(defenum advanced-status
+  fixing
+  merging)
+
+(defenum closed-status
+  merged
+  accepted
+  other)
 
 (defstruct item-count
   :item string
@@ -183,8 +202,18 @@
 (defn reported-change (id roadmap record changes index)
   (let-try (item (item-field record index)
             status (change-new changes "status" index))
-    (ok (changed-event id roadmap
-                       (lifecycle-change/reported item status)))))
+    (ok (known-change id roadmap
+                      (map-some (reported-status-of status)
+                        (fn (known)
+                          (lifecycle-change/reported (clone item) known)))))))
+
+(defn reported-status-of (text)
+  (cond
+    ((= (as-str text) (str "reported"))
+     (some reported-status/reported))
+    ((= (as-str text) (str "in_review"))
+     (some reported-status/in-review))
+    (else none)))
 
 (defn review-started-change (id roadmap record _changes index)
   (let-try (item (item-field record index))
@@ -194,14 +223,34 @@
 (defn reviewed-change (id roadmap record changes index)
   (let-try (item (item-field record index)
             verdict (change-new changes "verdict" index))
-    (ok (changed-event id roadmap
-                       (lifecycle-change/reviewed item verdict)))))
+    (ok (known-change id roadmap
+                      (map-some (review-verdict-of verdict)
+                        (fn (known)
+                          (lifecycle-change/reviewed (clone item) known)))))))
+
+(defn review-verdict-of (text)
+  (cond
+    ((= (as-str text) (str "changes"))
+     (some review-verdict/changes))
+    ((= (as-str text) (str "approve"))
+     (some review-verdict/approve))
+    (else none)))
 
 (defn advanced-change (id roadmap record changes index)
   (let-try (item (item-field record index)
             status (change-new changes "status" index))
-    (ok (changed-event id roadmap
-                       (lifecycle-change/advanced item status)))))
+    (ok (known-change id roadmap
+                      (map-some (advanced-status-of status)
+                        (fn (known)
+                          (lifecycle-change/advanced (clone item) known)))))))
+
+(defn advanced-status-of (text)
+  (cond
+    ((= (as-str text) (str "fixing"))
+     (some advanced-status/fixing))
+    ((= (as-str text) (str "merging"))
+     (some advanced-status/merging))
+    (else none)))
 
 (defn head-recorded-change (id roadmap record changes index)
   (let-try (item (item-field record index)
@@ -229,7 +278,14 @@
   (let-try (item (item-field record index)
             status (change-new changes "status" index))
     (ok (changed-event id roadmap
-                       (lifecycle-change/closed item status)))))
+                       (lifecycle-change/closed item
+                                                (closed-status-of status))))))
+
+(defn closed-status-of (text)
+  (cond
+    ((= (as-str text) (str "merged")) closed-status/merged)
+    ((= (as-str text) (str "accepted")) closed-status/accepted)
+    (else closed-status/other)))
 
 (defn roadmap-created-change (id roadmap changes index)
   (let-try (name (change-new changes "name" index))
@@ -244,6 +300,11 @@
                                               :roadmap-id (str roadmap)
                                               :change change))
                   :roadmap none))
+
+(defn known-change (id roadmap change)
+  (match change
+    ((some found) (changed-event id roadmap found))
+    (none (unchanged-event id))))
 
 (defn unchanged-event (id)
   (->parsed-event :id id :entry none :roadmap none))
@@ -270,9 +331,9 @@
     (_ counts)))
 
 (defn count-fixing-status (counts item status)
-  (if (= (as-str status) (str "fixing"))
-    (bump-fixing-count counts item)
-    counts))
+  (match status
+    (fixing (bump-fixing-count counts item))
+    (merging counts)))
 
 (defn count-index (counts item)
   (count-index-from counts 0 item))

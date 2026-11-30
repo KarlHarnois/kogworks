@@ -1,8 +1,10 @@
 (module
   "Builds lifecycle log lines and the controller's running progress from rmap events.")
 
-(use controller/events bump-fixing-count fixing-count-of
-                       item-count lifecycle-change)
+(use controller/events advanced-status bump-fixing-count
+                       closed-status fixing-count-of
+                       item-count lifecycle-change
+                       reported-status review-verdict)
 
 (use controller/log ->item-line ->running-item item-line
                     log-status running-item running-status
@@ -133,10 +135,10 @@
   (do (push! items (clone item)) items))
 
 (defn fixing-round-of (progress item status)
-  (if (= (as-str status) (str "fixing"))
-    (+ (fixing-count-of (:fixing-counts progress) item)
-       fixing-round-offset)
-    0))
+  (match status
+    (advanced-status/fixing (+ (fixing-count-of (:fixing-counts progress) item)
+                               fixing-round-offset))
+    (merging 0)))
 
 (defn find-review (reviews item)
   (find-review-from reviews 0 item))
@@ -154,11 +156,13 @@
                       (claim-status (:kind log-item)))))
 
 (defn reported-line (time status log-item)
-  (if (= (as-str status) (str "reported"))
-    (some (item-line-of time log-item
-                        (track/write-track stage-state/done stage-state/active)
-                        log-status/reported))
-    none))
+  (match status
+    (reported-status/reported (some (item-line-of
+                                      time log-item
+                                      (track/write-track stage-state/done
+                                                         stage-state/active)
+                                      log-status/reported)))
+    (reported-status/in-review none)))
 
 (defn review-line (time log-item)
   (some (item-line-of time log-item
@@ -166,23 +170,22 @@
                       (review-status log-item))))
 
 (defn reviewed-line (time verdict log-item)
-  (if (= (as-str verdict) (str "changes"))
-    (some (item-line-of time log-item
-                        (changes-track)
-                        log-status/changes))
-    none))
+  (match verdict
+    (review-verdict/changes (some (item-line-of time
+                                                log-item
+                                                (changes-track)
+                                                log-status/changes)))
+    (approve none)))
 
 (defn advanced-line (time last-review fixing-round status log-item)
-  (cond
-    ((= (as-str status) (str "fixing"))
-     (some (item-line-of time log-item
-                         (fixing-track last-review)
-                         (log-status/fixing fixing-round))))
-    ((= (as-str status) (str "merging"))
-     (some (item-line-of time log-item
-                         (merging-track)
-                         log-status/merging)))
-    (else none)))
+  (match status
+    (advanced-status/fixing (some (item-line-of
+                                    time log-item
+                                    (fixing-track last-review)
+                                    (log-status/fixing fixing-round))))
+    (merging (some (item-line-of time log-item
+                                 (merging-track)
+                                 log-status/merging)))))
 
 (defn head-line (time log-item)
   (some (item-line-of time log-item
@@ -195,16 +198,14 @@
                       log-status/abandoned)))
 
 (defn closed-line (time status log-item)
-  (cond
-    ((= (as-str status) (str "merged"))
-     (some (item-line-of time log-item
-                         (merged-track)
-                         (merged-status log-item))))
-    ((= (as-str status) (str "accepted"))
-     (some (item-line-of time log-item
-                         (accepted-track)
-                         log-status/accepted)))
-    (else none)))
+  (match status
+    (closed-status/merged (some (item-line-of time log-item
+                                              (merged-track)
+                                              (merged-status log-item))))
+    (accepted (some (item-line-of time log-item
+                                  (accepted-track)
+                                  log-status/accepted)))
+    (other none)))
 
 (defn item-line-of (time log-item track status)
   (->item-line :time (str time)
@@ -281,11 +282,12 @@
     (_ progress)))
 
 (defn fixing-progress (progress item status)
-  (if (= (as-str status) (str "fixing"))
-    (assoc progress
-           :fixing-counts (bump-fixing-count (clone (:fixing-counts progress))
-                                             item))
-    progress))
+  (match status
+    (advanced-status/fixing (assoc progress
+                                   :fixing-counts (bump-fixing-count (clone (:fixing-counts
+                                                                              progress))
+                                                                     item)))
+    (merging progress)))
 
 (defn advance-review (progress change)
   (match change
@@ -299,12 +301,9 @@
     (set-review (clone reviews) (clone item) outcome 0)))
 
 (defn outcome-of-verdict (verdict)
-  (cond
-    ((= (as-str verdict) (str "changes"))
-     review-outcome/changes)
-    ((= (as-str verdict) (str "approve"))
-     review-outcome/approved)
-    (else review-outcome/none)))
+  (match verdict
+    (review-verdict/changes review-outcome/changes)
+    (approve review-outcome/approved)))
 
 (defn set-review (reviews item outcome index)
   (cond
@@ -323,18 +322,17 @@
     (_ progress)))
 
 (type close-progress
-  (fn (log-progress (ref string) (ref string))
+  (fn (log-progress (ref string) (ref closed-status))
     log-progress))
 
 (defn close-progress (progress item status)
-  (cond
-    ((= (as-str status) (str "merged"))
-     (let (running (remove-running (:running progress) item))
-       (assoc (update progress :merged inc) :running running)))
-    ((= (as-str status) (str "accepted"))
-     (let (running (remove-running (:running progress) item))
-       (assoc (update progress :accepted inc) :running running)))
-    (else progress)))
+  (match status
+    (closed-status/merged
+      (let (running (remove-running (:running progress) item))
+        (assoc (update progress :merged inc) :running running)))
+    (accepted (let (running (remove-running (:running progress) item))
+                (assoc (update progress :accepted inc) :running running)))
+    (other progress)))
 
 (type advance-running
   (fn (log-progress (ref lifecycle-change) (option item-line))
@@ -365,9 +363,9 @@
     (_ (line-running-update line))))
 
 (defn reported-running-update (status line)
-  (if (= (as-str status) (str "in_review"))
-    (running-update/set running-status/reviewing)
-    (line-running-update line)))
+  (match status
+    (reported-status/in-review (running-update/set running-status/reviewing))
+    (reported (line-running-update line))))
 
 (defn line-running-update (line)
   (match line
