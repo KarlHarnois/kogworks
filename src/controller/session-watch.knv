@@ -13,7 +13,8 @@
         ->stuck-session ->stuck-turn check-due? max-restarts
         plan-session-steps repo-name-of restart-standing
         session-step session-turn session-turns session-view
-        session-watch stuck-session stuck-turn turn-role
+        session-watch stuck-session stuck-turn turn-kind
+        turn-kind->text turn-role turn-role-of
         with-turn-start)
 
 (def max-restarts 2)
@@ -43,10 +44,14 @@
 
 (defstruct session-turn
   :item string
-  :kind action-kind
-  :role turn-role
+  :kind turn-kind
   :session string
   :started (option int))
+
+(defenum turn-kind
+  work
+  fix
+  review)
 
 (defenum turn-role
   worker
@@ -58,9 +63,19 @@
 
 (defstruct turn-event
   :id int
-  :kind string
-  :status (option string)
+  :kind event-kind
+  :status (option event-status)
   :session (option string))
+
+(defenum event-kind
+  item-claimed
+  item-advanced
+  review-started
+  (other string))
+
+(defenum event-status
+  fixing
+  (other string))
 
 (defn check-due? (watch now interval)
   (match (:checked-at watch)
@@ -102,6 +117,18 @@
     (fn (steps turn)
       (with-step steps (step-for previous view turn)))))
 
+(defn turn-role-of (kind)
+  (match kind
+    (turn-kind/work turn-role/worker)
+    (turn-kind/fix turn-role/worker)
+    (turn-kind/review turn-role/reviewer)))
+
+(defn turn-kind->text (kind)
+  (match kind
+    (turn-kind/work (str "work"))
+    (turn-kind/fix (str "fix"))
+    (turn-kind/review (str "review"))))
+
 (type with-line-turns
   (fn ((vec session-turn) (ref next-line))
     (vec session-turn)))
@@ -130,11 +157,10 @@
 (defn action-turn (item action)
   (match (worker-session action)
     ((some session)
-     (map-some (role-of (:kind action))
-       (fn (role)
+     (map-some (turn-kind-of (:kind action))
+       (fn (kind)
          (->session-turn :item (clone item)
-                         :kind (clone (:kind action))
-                         :role role
+                         :kind kind
                          :session session
                          :started none))))
     (none none)))
@@ -144,11 +170,11 @@
     ((some actor/worker) (clone (:session action)))
     (_ none)))
 
-(defn role-of (kind)
+(defn turn-kind-of (kind)
   (match kind
-    (work (some turn-role/worker))
-    (fix (some turn-role/worker))
-    (review (some turn-role/reviewer))
+    (action-kind/work (some turn-kind/work))
+    (action-kind/fix (some turn-kind/fix))
+    (action-kind/review (some turn-kind/review))
     (_ none)))
 
 (defn turn-events (log)
@@ -169,9 +195,22 @@
         (map-some (text-at value "type")
           (fn (kind)
             (->turn-event :id id
-                          :kind kind
-                          :status (new-text changes "status")
+                          :kind (event-kind-of kind)
+                          :status (map-some (new-text changes "status")
+                                            event-status-of)
                           :session (new-text changes "session"))))))))
+
+(defn event-kind-of (text)
+  (cond
+    ((= text (str "item-claimed")) event-kind/item-claimed)
+    ((= text (str "item-advanced")) event-kind/item-advanced)
+    ((= text (str "review-started")) event-kind/review-started)
+    (else (event-kind/other text))))
+
+(defn event-status-of (text)
+  (if (= text (str "fixing"))
+    event-status/fixing
+    (event-status/other text)))
 
 (defn event-id (value)
   (match (json-field value "id")
@@ -224,13 +263,12 @@
 
 (defn starts-turn? (event turn)
   (match (:kind turn)
-    (work (= (:kind event) (str "item-claimed")))
-    (fix (and (= (:kind event) (str "item-advanced"))
-              (= (:status event)
-                 (some (str "fixing")))))
-    (_ (and (= (:kind event) (str "review-started"))
-            (= (:session event)
-               (some (clone (:session turn))))))))
+    (turn-kind/work (= (:kind event) event-kind/item-claimed))
+    (turn-kind/fix (and (= (:kind event) event-kind/item-advanced)
+                        (= (:status event) (some event-status/fixing))))
+    (turn-kind/review (and (= (:kind event) event-kind/review-started)
+                           (= (:session event)
+                              (some (clone (:session turn))))))))
 
 (defn with-step (steps step)
   (match step

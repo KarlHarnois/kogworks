@@ -10,8 +10,6 @@
 (use controller/process command command-detail execute
                         successful?)
 
-(use controller/rules action-kind->text)
-
 (use controller/runner ->send-request runner-error
                        runner-repo runner-request
                        session-state)
@@ -27,7 +25,8 @@
                               repo-name-of restart-standing
                               session-step session-turn
                               session-view stuck-session
-                              stuck-turn with-turn-start)
+                              stuck-turn turn-kind->text
+                              turn-role-of with-turn-start)
 
 (export ->session-route read-session-view read-turn-starts
         restart-stuck session-route)
@@ -44,6 +43,11 @@
   restarted
   (restart-failed string)
   (send-failed string))
+
+(defstruct restart-failure
+  :reason string
+  :status log-status
+  :lead string)
 
 (defenum notice-delivery
   sent
@@ -281,38 +285,57 @@
     (vec string)))
 
 (defn report-restart (route stuck outcome unsent)
+  (match (restart-failure-of stuck outcome)
+    (none (do
+            (print-turn route
+                        (:turn stuck)
+                        log-status/restarted
+                        (restarted-text stuck))
+            unsent))
+    ((some failure) (report-failure route stuck failure unsent))))
+
+(type restart-failure-of
+  (fn ((ref stuck-turn) restart-outcome)
+    (option restart-failure)))
+
+(defn restart-failure-of (stuck outcome)
   (match outcome
-    (restarted (do (print-restarted route stuck (str)) unsent))
+    (restarted none)
     ((send-failed reason)
-     (let (message (failure-message stuck reason)
-           delivery (tell-manager route message))
-       (print-restarted route stuck
-                        (str ", prompt failed · "
-                             (manager-note route delivery)))
-       (with-undelivered unsent message delivery)))
+     (some (->restart-failure :reason reason
+                              :status log-status/restarted
+                              :lead (str (restarted-text stuck)
+                                         ", prompt failed · "))))
     ((restart-failed reason)
-     (let (message (failure-message stuck reason)
-           delivery (tell-manager route message))
-       (print-turn route
-                   (:turn stuck)
-                   log-status/stuck
-                   (str (:session (:turn stuck))
-                        " restart failed · "
-                        (manager-note route delivery)))
-       (with-undelivered unsent message delivery)))))
+     (some (->restart-failure :reason reason
+                              :status log-status/stuck
+                              :lead (str (:session (:turn stuck))
+                                         " restart failed · "))))))
 
-(type print-restarted
-  (fn ((ref session-route) (ref stuck-turn) string)
-    unit))
+(type report-failure
+  (fn ((ref session-route)
+       (ref stuck-turn)
+       restart-failure
+       (vec string))
+    (vec string)))
 
-(defn print-restarted (route stuck suffix)
-  (let (turn (:turn stuck))
-    (print-turn route turn log-status/restarted
-                (str "restarted "
-                     (:session turn)
-                     " · was "
-                     (state->text (:state stuck))
-                     suffix))))
+(defn report-failure (route stuck failure unsent)
+  (let (message (failure-message stuck (clone (:reason failure)))
+        delivery (tell-manager route message))
+    (print-turn route
+                (:turn stuck)
+                (:status failure)
+                (str (:lead failure) (manager-note route delivery)))
+    (with-undelivered unsent message delivery)))
+
+(type restarted-text
+  (fn ((ref stuck-turn)) string))
+
+(defn restarted-text (stuck)
+  (str "restarted "
+       (:session (:turn stuck))
+       " · was "
+       (state->text (:state stuck))))
 
 (type manager-note
   (fn ((ref session-route) notice-delivery) string))
@@ -331,7 +354,7 @@
                                 (:item turn)))
     (print-session (:remote route)
                    log-item
-                   (:role turn)
+                   (turn-role-of (:kind turn))
                    status text)))
 
 (type tell-manager
@@ -366,7 +389,7 @@
     (str "kogworks restarted this session because it "
          (state->text (:state stuck))
          " while rmap named it for the "
-         (action-kind->text (:kind turn))
+         (turn-kind->text (:kind turn))
          " action on "
          (:item turn)
          ". Continue item "
@@ -395,7 +418,7 @@
        (read-hint (:turn stuck))))
 
 (defn turn-prefix (turn)
-  (str (action-kind->text (:kind turn))
+  (str (turn-kind->text (:kind turn))
        ": "
        (:item turn)
        ": "))
