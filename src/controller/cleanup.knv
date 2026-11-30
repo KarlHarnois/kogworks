@@ -1,88 +1,86 @@
 (module
-  "Deletes the runner sessions of the roadmap's finished items once their grace time is over, and tells the manager of each one it cannot delete.")
+  "Deletes the runner sessions of the roadmap's finished items and the review sessions a later review replaced once their grace time is over, and tells the manager of each one it cannot delete.")
 
-(use controller/cleanup-plan ->cleanup-scope
-                             any-session-due? cleanup-ledger
-                             cleanup-requests cleanup-scope
+(use controller/cleanup-plan ->cleanup-memory
+                             ->cleanup-scope cleanup-memory
+                             cleanup-requests failure-notice
                              parse-cleanup-ledger)
 
-(use controller/factory factory-config)
 (use controller/merge-time read-clock)
 
-(use controller/process ->command command-detail execute
-                        successful?)
+(use controller/process ->command command command-detail
+                        execute successful?)
 
 (use controller/runner ->send-request delete-request
                        runner-request)
 
-(use controller/runner-adapter command-for
+(use controller/runner-adapter command-for runner
                                runner-error->message
-                               send-command-for
-                               sessions-from-output)
+                               send-command-for)
 
-(export clean-finished-sessions)
+(use controller/session-watch repo-sessions session-view)
+
+(export ->cleanup-route clean-sessions cleanup-route)
+
+(defstruct cleanup-route
+  :repo string
+  :runner runner
+  :manager string
+  :roadmap string
+  :keep-seconds int)
 
 (defenum cleanup-error
   clock-unreadable
   (read-failed string string))
 
-(defn clean-finished-sessions (repo config keep-seconds)
-  (match (planned-deletes repo config keep-seconds)
+(defenum delete-outcome
+  deleted
+  refused)
+
+(type clean-sessions
+  (fn ((ref cleanup-route)
+       (ref session-view)
+       (ref cleanup-memory))
+    cleanup-memory))
+
+(defn clean-sessions (route view memory)
+  (match (planned-deletes route (listed-names view memory))
     ((ok requests)
-     (for-each (iter requests)
-       (fn (request) (delete-session repo config request))))
-    ((err failure)
-     (tell-manager repo config (cleanup-error->message failure)))))
+     (->cleanup-memory :refused (refused-after route requests memory)
+                       :failure-notice failure-notice/unsent))
+    ((err failure) (failed-cleanup route memory failure))))
+
+(defn listed-names (view memory)
+  (-> (repo-sessions view)
+      (map (fn (session) (clone (:name session))))
+      (filter (fn (name)
+                (not (contains? (:refused memory) (clone name)))))
+      collect))
 
 (type planned-deletes
-  (fn ((ref str) (ref factory-config) int)
+  (fn ((ref cleanup-route) (vec string))
     (result (vec delete-request) cleanup-error)))
 
-(defn planned-deletes (repo config keep-seconds)
+(defn planned-deletes (route listed)
   (let-try (now (map-err (read-clock)
                   (fn (_) cleanup-error/clock-unreadable))
-            ledger (read-ledger repo (:roadmap config)))
-    (let (scope (->cleanup-scope :manager (clone (:manager config))
-                                 :now now
-                                 :keep-seconds keep-seconds))
-      (if (any-session-due? ledger scope)
-        (listed-deletes repo config ledger scope)
-        (ok (vec))))))
+            ledger (read-ledger route))
+    (ok (cleanup-requests ledger listed
+                          (->cleanup-scope :manager (clone (:manager route))
+                                           :now now
+                                           :keep-seconds (:keep-seconds
+                                                           route))))))
 
-(type listed-deletes
-  (fn ((ref str)
-       (ref factory-config)
-       (ref cleanup-ledger)
-       (ref cleanup-scope))
-    (result (vec delete-request) cleanup-error)))
-
-(defn listed-deletes (repo config ledger scope)
-  (let-try (listed (read-listed-sessions repo config))
-    (ok (cleanup-requests ledger listed scope))))
-
-(defn read-ledger (repo roadmap)
+(defn read-ledger (route)
   (let (command (export-command))
-    (then-ok (read-output repo command)
+    (then-ok (read-output route command)
       (fn (text)
-        (map-err (parse-cleanup-ledger text roadmap)
+        (map-err (parse-cleanup-ledger text (:roadmap route))
           (fn (reason)
             (cleanup-error/read-failed (clone (:label command)) reason)))))))
 
-(defn read-listed-sessions (repo config)
-  (let-try (command (map-err (command-for (:runner config)
-                                          runner-request/list-sessions)
-                             (fn (failure)
-                               (cleanup-error/read-failed (str "session list")
-                                                          (runner-error->message
-                                                            failure))))
-            text (read-output repo command))
-    (map-err (sessions-from-output (as-str text))
-      (fn (failure)
-        (cleanup-error/read-failed (clone (:label command))
-                                   (runner-error->message failure))))))
-
-(defn read-output (repo command)
-  (let (outcome (execute repo command))
+(defn read-output (route command)
+  (let (outcome (execute (as-str (:repo route)) command))
     (if (successful? outcome)
       (ok (clone (:stdout outcome)))
       (err (cleanup-error/read-failed (clone (:label command))
@@ -93,20 +91,51 @@
              :args (vec (str "export"))
              :label (str "rmap export")))
 
-(defn delete-session (repo config request)
-  (match (command-for (:runner config)
-                      (runner-request/delete-session (clone request)))
-    ((ok command) (run-delete repo config request command))
-    ((err failure)
-     (tell-manager repo config
-                   (refused-message request (runner-error->message failure))))))
+(defn refused-after (route requests memory)
+  (reduce (iter requests) (clone (:refused memory))
+    (fn (refused request)
+      (with-refused refused request
+                    (delete-session route request)))))
 
-(defn run-delete (repo config request command)
-  (let (outcome (execute repo command))
+(defn with-refused (refused request outcome)
+  (match outcome
+    (deleted refused)
+    (refused (do
+               (push! refused (clone (:session request)))
+               refused))))
+
+(defn failed-cleanup (route memory failure)
+  (match (:failure-notice memory)
+    (unsent (tell-manager route (cleanup-error->message failure)))
+    (sent (do)))
+  (->cleanup-memory :refused (clone (:refused memory))
+                    :failure-notice failure-notice/sent))
+
+(defn delete-session (route request)
+  (match (command-for (:runner route)
+                      (runner-request/delete-session (clone request)))
+    ((ok command) (run-delete route request command))
+    ((err failure)
+     (refuse route request (runner-error->message failure)))))
+
+(type run-delete
+  (fn ((ref cleanup-route) (ref delete-request) command)
+    delete-outcome))
+
+(defn run-delete (route request command)
+  (let (outcome (execute (as-str (:repo route)) command))
     (if (successful? outcome)
-      (do)
-      (tell-manager repo config
-                    (refused-message request (command-detail outcome))))))
+      delete-outcome/deleted
+      (refuse route request (command-detail outcome)))))
+
+(type refuse
+  (fn ((ref cleanup-route) (ref delete-request) string)
+    delete-outcome))
+
+(defn refuse (route request detail)
+  (do
+    (tell-manager route (refused-message request detail))
+    delete-outcome/refused))
 
 (defn refused-message (request detail)
   (str "kogworks controller could not delete session `"
@@ -120,10 +149,10 @@
      (str "kogworks controller could not clean up finished sessions: `"
           command "` failed: " detail))))
 
-(defn tell-manager (repo config message)
-  (let (command (send-command-for (:runner config)
+(defn tell-manager (route message)
+  (let (command (send-command-for (:runner route)
                                   (->send-request :session (clone (:manager
-                                                                    config))
+                                                                    route))
                                                   :message message)))
-    (execute repo command)
+    (execute (as-str (:repo route)) command)
     (do)))
