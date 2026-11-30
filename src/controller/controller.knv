@@ -9,6 +9,11 @@
                         cleanup-route)
 
 (use controller/cleanup-plan fresh-cleanup-memory)
+(use controller/delivery ->delivery-clock due-deliveries)
+
+(use controller/delivery-send ->delivery-route
+                              deliver-notices)
+
 (use controller/dispatch dispatch)
 
 (use controller/failure ->action-failure ->failure-report
@@ -55,6 +60,8 @@
 (use controller/merge-target conflict-resolution merge-event
                              merge-outcome merge-report
                              merge-target)
+
+(use controller/merge-time read-clock)
 
 (use controller/notice ->notice-clock notice
                        waiting-actions)
@@ -719,16 +726,44 @@
     (result pass-progress failure-report)))
 
 (defn run-pass-from (repo config settings notices lines merged checked)
-  (let (waiting (waiting-actions lines)
-        sent (send-notices (notice-route-of repo config settings)
-                           notices waiting)
-        manager (configured-manager config))
-    (with-notices (with-earlier-items (sent-back-output merged)
-                                      (continue-from-next
-                                        repo config manager
-                                        settings lines
-                                        (clone (:skip-ids merged))))
-                  sent checked)))
+  (let-try (now (pass-clock config))
+    (let (waiting (waiting-actions lines)
+          sent (send-notices (notice-route-of repo config settings)
+                             notices waiting)
+          manager (configured-manager config)
+          delivered (deliver-due-notices repo config settings lines now))
+      (with-notices (with-earlier-items
+                      (sent-back-output merged)
+                      (continue-from-next
+                        repo config manager settings lines
+                        (clone (:skip-ids merged))))
+                    (assoc sent
+                           :last-line (later-line (clone (:last-line sent))
+                                                  delivered))
+                    checked))))
+
+(defn pass-clock (config)
+  (map-err (read-clock)
+    (fn (failure)
+      (->failure-report :manager (configured-manager config)
+                        :error failure))))
+
+(type deliver-due-notices
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref (vec next-line))
+       int)
+    last-line))
+
+(defn deliver-due-notices (repo config settings lines now)
+  (deliver-notices (->delivery-route :repo (str repo)
+                                     :runner (:runner config)
+                                     :remote (clone (:remote settings)))
+                   (due-deliveries lines
+                                   (->delivery-clock :now now
+                                                     :stall (:stall-seconds
+                                                              settings)))))
 
 (defn sent-back-output (merged)
   (->held-output :items (collect (map (:sent-back merged) sent-back-log-item))
@@ -979,12 +1014,14 @@
   (match outcome
     (merge-outcome/started pass-outcome/merge-started)
     (merge-outcome/waiting pass-outcome/idle)
-    ((merge-outcome/conflicted _) pass-outcome/held)))
+    ((merge-outcome/conflicted _) pass-outcome/held)
+    ((merge-outcome/checks-failed _) pass-outcome/held)))
 
 (defn started-hand-back (outcome)
   (match outcome
     ((merge-outcome/conflicted resolution)
      (resolution-hand-back resolution))
+    ((merge-outcome/checks-failed back) (some (clone back)))
     (_ none)))
 
 (defn resolution-hand-back (resolution)
