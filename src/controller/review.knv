@@ -1,5 +1,5 @@
 (module
-  "Starts a fresh reviewer for a build that rmap marks for review or verify.")
+  "Starts a fresh reviewer for a build that rmap marks for review or verify, and builds the start of a live reviewer session that rmap already holds.")
 
 (use controller/brief ->reviewer-values fill-brief
                       review-scope reviewer-brief)
@@ -21,13 +21,14 @@
 
 (use controller/item criteria->text design-approval
                      design-review item-detail
-                     item-error->message parse-item-detail)
+                     item-error->message parse-item-detail
+                     review-kind session-review-kind)
 
-(use controller/json json-error->message parse-json)
+(use controller/item-show read-item)
 (use controller/merge-target merge-approval)
 
-(use controller/process ->command command-detail execute
-                        join-path successful?)
+(use controller/process ->command command command-detail
+                        execute join-path successful?)
 
 (use controller/runner-adapter command-for message-command
                                runner)
@@ -38,7 +39,7 @@
 
 (export design-gate design-review-gate raised-stop
         review-approval review-mode review-mode->text
-        start-review started-review)
+        reviewer-start start-review started-review)
 
 (defenum review-mode
   review
@@ -50,6 +51,10 @@
   (started started-review)
   (raised raised-stop)
   held)
+
+(defstruct review-seat
+  :review-mode review-mode
+  :role role)
 
 (defstruct started-review
   :session string
@@ -92,6 +97,31 @@
     ((err failure) (err failure))
     ((ok detail)
      (approved-or-stopped repo config item role detail))))
+
+(type reviewer-start
+  (fn ((ref str)
+       (ref factory-config)
+       (ref string)
+       (ref string))
+    (result command controller-error)))
+
+(defn reviewer-start (repo config item session)
+  (let-try (detail (show-item repo review-mode/review item))
+    (let (seat (review-seat-of config session
+                               (session-review-kind (ref detail) session)))
+      (let-try (base (default-branch repo)
+                prompt (reviewer-prompt repo config item
+                                        (:review-mode seat)
+                                        (:role seat)
+                                        (clone detail)
+                                        session
+                                        (ref base)))
+        (reviewer-start-command repo
+                                (:runner config)
+                                (:role seat)
+                                session
+                                (clone (:branch detail))
+                                prompt)))))
 
 (defn approved-or-stopped (repo config item role detail)
   (match (:design-approval detail)
@@ -156,28 +186,41 @@
                                          :latest (clone latest)
                                          :detail (clone detail))))))
 
+(type review-seat-of
+  (fn ((ref factory-config)
+       (ref string)
+       (option review-kind))
+    review-seat))
+
+(defn review-seat-of (config session kind)
+  (match kind
+    ((some review-kind/design) (design-seat config))
+    ((some review-kind/behavior) (behavior-seat config))
+    (none (seat-by-name config session))))
+
+(defn seat-by-name (config session)
+  (if (starts-with? session "design-")
+    (design-seat config)
+    (behavior-seat config)))
+
+(defn design-seat (config)
+  (match (:design-reviewer config)
+    ((some role)
+     (->review-seat :review-mode review-mode/design
+                    :role (clone role)))
+    (none (behavior-seat config))))
+
+(defn behavior-seat (config)
+  (->review-seat :review-mode review-mode/review
+                 :role (clone (:reviewer config))))
+
 (defn show-item (repo mode item)
-  (let (command (show-command item))
-    (let (outcome (execute repo command))
-      (if (successful? outcome)
-        (parse-item-output mode item command (:stdout outcome))
-        (err (command-failure mode item command outcome
-                              command-effect/no-ledger-change))))))
+  (read-item repo
+             (review-mode->text mode)
+             item item-detail-of))
 
-(defn parse-item-output (mode item command text)
-  (match (parse-json (as-str text))
-    ((ok document)
-     (item-detail-result mode item command document))
-    ((err failure)
-     (err (invalid-item-output mode item command
-                               (json-error->message failure))))))
-
-(defn item-detail-result (mode item command document)
-  (match (parse-item-detail document)
-    ((ok detail) (ok detail))
-    ((err failure)
-     (err (invalid-item-output mode item command
-                               (item-error->message failure))))))
+(defn item-detail-of (document)
+  (map-err (parse-item-detail document) item-error->message))
 
 (defn start-review-with-role (repo config item mode role detail)
   (match (default-branch repo)
@@ -243,7 +286,7 @@
 
 (defn review-scope-for (repo item mode detail)
   (match mode
-    (design (design-review-scope repo item detail))
+    (review-mode/design (design-review-scope repo item detail))
     (_ (ok review-scope/behavior))))
 
 (defn design-review-scope (repo item detail)
@@ -351,23 +394,6 @@
                                      :command (clone (:label command))
                                      :code (:code outcome)
                                      :detail (command-detail outcome))))
-
-(defn invalid-item-output (mode item command reason)
-  (controller-error/command-failed
-    (->action-failure :effect command-effect/no-ledger-change
-                      :action (review-mode->text mode)
-                      :item (some (clone item))
-                      :command (clone (:label command))
-                      :code 0
-                      :detail (str "invalid item JSON: " reason))))
-
-(defn show-command (item)
-  (->command :program (str "rmap")
-             :args (vec (str "item")
-                        (str "show")
-                        (clone item)
-                        (str "--json"))
-             :label (str "rmap item show " item " --json")))
 
 (defn review-start-command (item session)
   (->command :program (str "rmap")

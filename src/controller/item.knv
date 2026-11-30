@@ -1,5 +1,5 @@
 (module
-  "Reads the item detail that rmap prints for a review.")
+  "Reads the item detail that rmap prints for a review, with the review kind of each review session.")
 
 (use controller/fields field-error field-error->message
                        required-field required-number
@@ -9,7 +9,8 @@
 
 (export ->design-review ->item-detail criteria->text
         design-approval design-review item-detail item-error
-        item-error->message parse-item-detail)
+        item-error->message parse-item-detail review-kind
+        session-review-kind)
 
 (defstruct item-detail
   :pr string
@@ -20,7 +21,12 @@
   :kind string
   :design-approval design-approval
   :design-reviews (vec design-review)
-  :design-changes (vec design-review))
+  :design-changes (vec design-review)
+  :review-sessions (vec review-session))
+
+(defstruct review-session
+  :reviewer string
+  :kind (option review-kind))
 
 (defstruct design-review
   :head string
@@ -93,7 +99,18 @@
                        :kind (optional-text item "kind" "build")
                        :design-approval (design-approval-of reviews head)
                        :design-reviews (earlier-design-reviews reviews head)
-                       :design-changes (design-changes-of reviews)))))
+                       :design-changes (design-changes-of reviews)
+                       :review-sessions (review-sessions-of pull)))))
+
+(type session-review-kind
+  (fn ((ref item-detail) (ref string))
+    (option review-kind)))
+
+(defn session-review-kind (detail session)
+  (then-some (find (:review-sessions detail)
+               (fn (found)
+                 (= (:reviewer found) (clone session))))
+             (fn (found) (clone (:kind found)))))
 
 (type criteria->text
   (fn ((ref (vec string))) string))
@@ -269,3 +286,30 @@
   (match (json-field value key)
     (none (str default))
     ((some found) (unwrap-or (json-text found) (str default)))))
+
+(defn review-sessions-of (pull)
+  (-> (json-field pull "review_sessions")
+      (then-some (fn (found) (json-array found)))
+      (unwrap-or (vec))
+      (reduce (vec) with-review-session)))
+
+(defn with-review-session (sessions value)
+  (match (review-session-of value)
+    ((some found) (do (push! sessions found) sessions))
+    (none sessions)))
+
+(defn review-session-of (value)
+  (map-some (then-some (json-field value "reviewer")
+              (fn (found) (json-text found)))
+            (fn (reviewer)
+              (->review-session :reviewer reviewer
+                                :kind (then-some (json-field value "kind")
+                                        (fn (found)
+                                          (then-some (json-text found)
+                                                     named-review-kind)))))))
+
+(defn named-review-kind (text)
+  (cond
+    ((= text (str "behavior")) (some review-kind/behavior))
+    ((= text (str "design")) (some review-kind/design))
+    (else none)))
