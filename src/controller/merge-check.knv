@@ -14,13 +14,14 @@
 (use controller/merge enable-auto-merge)
 (use controller/merge-commands pr-show-command)
 
-(use controller/merge-poll auto-merge-state close-item
-                           closed-error disarm
-                           disarm-and-stop head-change-error
-                           item-fixing-error merge-state
-                           not-approved-error pr-state
-                           read-resume-state
-                           timed-out-error)
+(use controller/merge-state auto-merge-state close-item
+                            closed-error disarm
+                            disarm-and-stop
+                            head-change-error
+                            item-fixing-error merge-state
+                            not-approved-error pr-state
+                            read-merge-state
+                            timed-out-error)
 
 (use controller/merge-retry execute-github)
 (use controller/merge-stop sweep-merges)
@@ -39,6 +40,11 @@
 (use controller/process successful?)
 
 (export check-merges merge-pass)
+
+(defenum state-check
+  fixing
+  in-review
+  verdict)
 
 (defenum state-verdict
   merged
@@ -147,41 +153,40 @@
     (ok number)))
 
 (defn check-target-status (repo config settings item target now)
-  (if (unapproved-merge? target)
-    (disarm-and-stop repo settings item
-                     (:pull-request target)
-                     (not-approved-error item target))
-    (check-with-state repo config settings item target now)))
+  (match (:item-status target)
+    (fixing (check-with-state repo config settings item
+                              target now
+                              state-check/fixing))
+    (in-review (check-with-state repo config settings item
+                                 target now
+                                 state-check/in-review))
+    (_ (check-target-approval repo config settings item target now))))
 
-(defn unapproved-merge? (target)
-  (and (approval-gated-status? (:item-status target))
-       (not-approved? (:approval target))))
+(defn check-target-approval (repo config settings item target now)
+  (match (:approval target)
+    (not-approved (disarm-and-stop repo settings item
+                                   (:pull-request target)
+                                   (not-approved-error item target)))
+    (approved (check-with-state repo config settings item
+                                target now
+                                state-check/verdict))))
 
-(defn approval-gated-status? (status)
-  (match status
-    (fixing false)
-    (in-review false)
-    (_ true)))
-
-(defn not-approved? (approval)
-  (match approval (approved false) (not-approved true)))
-
-(defn check-with-state (repo config settings item target now)
-  (match (read-resume-state repo settings item target)
+(defn check-with-state (repo config settings item target now check)
+  (match (read-merge-state repo settings item target)
     ((err failure)
      (disarm-and-stop repo settings item
                       (:pull-request target)
                       failure))
     ((ok state)
-     (check-status-with-state repo config settings item
-                              target state now))))
+     (check-state repo config settings item target state now
+                  check))))
 
-(defn check-status-with-state (repo config settings item target state now)
-  (match (:item-status target)
+(defn check-state (repo config settings item target state now check)
+  (match check
     (fixing (check-fixing-armed repo settings item target state))
     (in-review (check-in-review-armed repo settings item target state))
-    (_ (check-state-verdict repo config settings item target
-                            state now))))
+    (verdict (check-state-verdict repo config settings item
+                                  target state now))))
 
 (defn check-fixing-armed (repo settings item target state)
   (match (:auto-merge state)
