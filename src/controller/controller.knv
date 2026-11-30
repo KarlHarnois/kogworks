@@ -7,7 +7,8 @@
 
 (use controller/failure ->action-failure ->failure-report
                         controller-error error->message
-                        failure-report manager-message?)
+                        failure-report manager-message?
+                        signal-stop-report)
 
 (use controller/factory factory-config read-factory
                         read-manager)
@@ -23,8 +24,8 @@
 
 (use controller/merge ->merge-settings check-merges
                       disarm-unlisted-merges merge-pass
-                      merge-settings start-merge
-                      stop-merges)
+                      merge-settings start-merge stop-merges
+                      stop-other-merges)
 
 (use controller/merge-commands send-command)
 (use controller/merge-target merge-outcome)
@@ -283,7 +284,46 @@
      (err (->failure-report :manager (read-manager repo)
                             :error (controller-error/factory-failed failure))))
     ((ok config)
-     (run-pass-checked repo config settings notices))))
+     (pass-with-signal repo config
+                       (run-pass-checked repo config settings notices)))))
+
+(defn pass-with-signal (repo config pass)
+  (match pass
+    ((ok progress) (ok progress))
+    ((err report) (stop-on-signal repo config report))))
+
+(type stop-on-signal
+  (fn ((ref str) (ref factory-config) failure-report)
+    (result pass-progress failure-report)))
+
+(defn stop-on-signal (repo config report)
+  (match (clone (:error report))
+    ((controller-error/signal-stopped _ _) (err report))
+    ((controller-error/signal-stop stop)
+     (stop-other-builds repo config report stop))
+    (_ (stop-on-pending-signal repo config report))))
+
+(defn stop-on-pending-signal (repo config report)
+  (match (read-stop-signal)
+    ((some signal) (signal-failure repo config signal))
+    (none (err report))))
+
+(defn stop-other-builds (repo config report stop)
+  (match (stop-other-merges repo (:roadmap config) stop)
+    ((ok stops) (err (with-every-stop (clone report) stops)))
+    ((err _) (err report))))
+
+(type with-every-stop
+  (fn (failure-report (vec signal-stop-report))
+    failure-report))
+
+(defn with-every-stop (report stops)
+  (if (> (len stops) 1)
+    (->failure-report :manager (clone (:manager report))
+                      :error (controller-error/signal-stopped
+                               (clone (:signal (at stops 0)))
+                               stops))
+    report))
 
 (defn run-pass-checked (repo config settings notices)
   (match (read-stop-signal)
