@@ -66,6 +66,16 @@ The controller keeps these sessions:
 
 If the runner refuses a delete, the controller keeps the session and keeps running. It sends the manager one message that names the session.
 
+## Design-review stop
+
+The factory's design-review limit caps the design reviews of a build that ask for changes. `:design-review-limit` sets the limit, which is 3 by default. At the limit, the controller starts no further design reviewer for the build. It raises one rmap decision for the owner instead. The decision names the build, the rounds and the latest design review that asked for changes. It offers three options:
+
+1. Accept the remaining findings as follow-ups. The controller then merges the build on its next merge action.
+2. Run one more design round. The controller then starts one more design reviewer. If that review asks for changes, the controller raises a new decision.
+3. Drop the build.
+
+Until the owner accepts option 1 or 2, the controller holds the build and never merges it.
+
 ## Stuck sessions
 
 The controller restarts a worker or reviewer session that stops on its turn, and nudges one that waits at its prompt on its turn. A worker session is on its turn when `rmap next` names it for a `work` or `fix` action. A reviewer session is on its turn when `rmap next` names it as the live session of a `review` action.

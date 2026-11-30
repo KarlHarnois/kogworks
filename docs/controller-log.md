@@ -17,7 +17,7 @@ The controller starts and messages sessions through the session runner named by 
 At 118 columns:
 
 ```
-14:02:11  ● controller started  factory-mvp · manager kw-manager · 3 running
+14:02:11  ● controller started  factory-mvp · manager kw-manager · 3/6 active
 
 14:02:12  rm-8bdc  build ▸ review ○ merge ○  building     Disarm auto-merge when the approved head changes or the ite…
 14:02:13  rm-35cb  build ▸ review ○ merge ○  building     Add kogworks check and remove the module and format commands
@@ -43,7 +43,7 @@ At 118 columns:
           ├─ pr           #34  build-rm-35cb
           ├─ manager      message sent to kw-manager
           ╰─ next         rerun, the new head needs a review
-14:23:02  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2 running
+14:23:02  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
           ├─ running      rm-9a01 building 4m · its session keeps running
           ├─ running      rm-d210 designing 3m · its session keeps running
           ╰─ rerun        kogworks controller --repo . --poll 30
@@ -65,7 +65,7 @@ Below 110 columns the track shows glyphs only:
 
 | Line | Shape |
 |---|---|
-| Start | `time  ● controller started  <name> · manager <session> · <n> running` |
+| Start | `time  ● controller started  <name> · manager <session> · <n>/<max> active` |
 | Item | `time  id  track  status  title` |
 | Sub-line | `├─ label  value`, indented under the item ID |
 | Alive | `time  · running <id> <status> <n>m, ... · <n> merged` |
@@ -74,7 +74,7 @@ Below 110 columns the track shows glyphs only:
 
 Columns are two spaces apart. The time is local wall-clock time as `HH:MM:SS`.
 
-The start line is the first line of a run. `<n> running` is the count of the roadmap's items in the status `dispatched`, `reported`, `in_review`, `fixing` or `merging` when the controller starts, and prints even when it is 0.
+The start line is the first line of a run. It ends with `<n>/<max> active`, such as `6/6 active`, so you see at a glance whether the roadmap has a free slot. `<n>` is the count of the roadmap's active items: the items in the status `dispatched`, `reported`, `in_review`, `fixing` or `merging` when the controller starts. It prints even when it is 0. `<max>` is the roadmap's max active in rmap. When the roadmap has no max active, or the controller stops before it reads one, the line ends with `<n> active`.
 
 When no manager is configured, the start line reads `no manager` in yellow in place of `manager <session>`.
 
@@ -119,6 +119,7 @@ The status is at most 11 characters. It carries no SHA and no duration.
 | `fixing (n)` | build | the item moves to `fixing`; `n` is the round that follows | gray |
 | `new head` | build | a new head is recorded during a review | yellow |
 | `abandoned` | build | a review session ends with no verdict | yellow |
+| `waiting` | build | the build reaches the design-review limit and the controller raises a decision for the owner | yellow |
 | `merging` | build | the item moves to `merging` | gray |
 | `merged #n` | build | the item closes as `merged`; `#n` is the pull request | `merged` green |
 | `reported` | research, design | the item moves to `reported` | gray |
@@ -178,6 +179,21 @@ Under `changes`:
 Under `verifying`: one `criterion <n>` line reading `no verdict on this head` for each criterion without a verdict, then `reviewer`.
 
 Under `abandoned`: `session`, with the session that ended.
+
+Under `waiting`:
+
+| Label | Value |
+|---|---|
+| `decision` | the decision, the count of design reviews that asked for changes, and the design-review limit |
+| `reviewer` | the latest design review that asked for changes, with its head |
+
+```
+15:12:40  rm-2f77  build ✓ review ✓ merge ○  waiting      Stop the design rounds
+          ├─ decision     rm-0b5d for the owner: 3 design reviews asked for changes, the limit is 3
+          ╰─ reviewer     design-rm-2f77-3333333 at 3333333, the latest design review that asked for changes
+```
+
+The controller prints the `waiting` line once, when it raises the decision. While the decision waits, the notice for the decision prints on later passes.
 
 Under `fixing (n)`, only when no review verdict came before it: `moved`, reading `in_review to fixing with no review verdict`.
 
@@ -249,7 +265,7 @@ The line is gray. It names each running item with its status and the whole minut
 
 ## Stop block
 
-When the controller stops, it prints the stop line with the counts of merged, accepted, failed and running items for this run. Under it:
+When the controller stops, it prints the stop line with the counts of merged, accepted and failed items for this run, then the count of active items in the same `<n>/<max> active` or `<n> active` form as the start line. Under it:
 
 | Label | Value |
 |---|---|
@@ -287,7 +303,7 @@ Colors are fixed 24-bit values so that the terminal theme does not change them.
 | `<n> merged` and `<n> accepted` in the stop line | success |
 | `<n> failed` in the stop line | failure |
 | each `·` in the stop line | secondary |
-| `<n> running` in the stop line | default |
+| `<n>/<max> active` or `<n> active` in the stop line | default |
 | the item ID on a `running` sub-line | bold |
 | `· its session keeps running` on a `running` sub-line | secondary |
 | the owner before a sub-line when output is not a terminal | secondary |
@@ -312,11 +328,11 @@ Rules:
 When stderr is a file or a pipe, each sub-line carries the item ID so that a search for the ID finds every line of that item:
 
 ```
-14:02:11  ● controller started  factory-mvp · manager kw-manager · 3 running
+14:02:11  ● controller started  factory-mvp · manager kw-manager · 3/6 active
           rm-35cb  ├─ pr           #34  build-rm-35cb
           rm-35cb  ├─ manager      message sent to kw-manager
           rm-35cb  ╰─ next         rerun, the new head needs a review
-14:23:02  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2 running
+14:23:02  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
           controller  ├─ running      rm-9a01 building 4m · its session keeps running
           controller  ├─ running      rm-d210 designing 3m · its session keeps running
 ```
@@ -327,7 +343,10 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 |---|---|
 | Lifecycle changes | `rmap log --since <event id> --json`, event types `item-claimed`, `item-reported`, `review-started`, `item-reviewed`, `item-advanced`, `head-recorded`, `session-ended`, `item-closed` |
 | Title, kind, criteria, verdicts, reviews | `rmap item show <id> --json`, fields `item`, `criterion_verdicts`, `pull_request.reviews` |
+| `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status |
+| `<max>` in `<n>/<max> active` | `rmap list --json`, field `max_active` of the roadmap |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
+| The decision under `waiting` | `rmap decision propose --roadmap <roadmap> --item <build> --file - --json`, field `decision.id` |
 | Failures | the controller's own errors |
 
 The controller keeps the ID of the last event it has printed and asks only for later events.
