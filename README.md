@@ -60,7 +60,7 @@ At each check, the controller acts on each session on its turn by the state that
 | `waiting` | The controller leaves the session alone. |
 | `exited` or `stopped` | The controller runs `ringleader restart <name>`, then sends the session one prompt to continue its item and record its report. |
 
-The controller restarts a session at most 2 times in one run. The third time the controller finds the session stuck, the controller sends the manager a notice and leaves the session. If the session reports or starts working again, its count starts over. If `ringleader restart` or `ringleader send` fails, the controller sends the manager a notice and keeps running. If `ringleader list` fails, the controller stops.
+The controller restarts a session at most 2 times in one run. The third time the controller finds the session stuck, the controller sends the manager a notice and leaves the session. While `rmap next` names the same turn, the count holds, even when the session works between two checks. The count starts over when `rmap next` names the session for a later turn. If the notice to the manager fails, the controller sends the notice again at the next check. If `ringleader restart` or `ringleader send` fails, the controller sends the manager a notice and keeps running. If `ringleader list` fails, the controller stops.
 
 The controller does not restart or prompt a session that is off its turn.
 

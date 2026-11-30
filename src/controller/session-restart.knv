@@ -7,6 +7,7 @@
 (use controller/log-report print-session read-log-item)
 (use controller/manager list-command)
 (use controller/merge-commands send-command)
+(use controller/notice delivery)
 
 (use controller/process ->command command-detail execute
                         successful?)
@@ -82,6 +83,7 @@
   (match step
     ((restart stuck count) (restart-session route stuck count))
     ((give-up stuck) (give-up-session route stuck))
+    ((retell stuck) (retell-give-up route stuck))
     ((keep record) (clone record))))
 
 (type restart-session
@@ -99,14 +101,35 @@
     stuck-session))
 
 (defn give-up-session (route stuck)
+  (let (sent (tell-manager route (give-up-message stuck)))
+    (print-given-up route stuck sent)
+    (given-up-record stuck sent)))
+
+(type retell-give-up
+  (fn ((ref session-route) (ref stuck-turn))
+    stuck-session))
+
+(defn retell-give-up (route stuck)
+  (let (sent (tell-manager route (give-up-message stuck)))
+    (if (= sent delivery/delivered)
+      (print-given-up route stuck sent)
+      (do))
+    (given-up-record stuck sent)))
+
+(defn given-up-record (stuck sent)
+  (->stuck-session :turn (clone (:turn stuck))
+                   :standing (restart-standing/given-up sent)))
+
+(type print-given-up
+  (fn ((ref session-route) (ref stuck-turn) delivery)
+    unit))
+
+(defn print-given-up (route stuck sent)
   (let (turn (:turn stuck))
-    (tell-manager route (give-up-message stuck))
     (print-turn route turn log-status/stuck
                 (str (:session turn)
-                     " still stuck · message sent to "
-                     (:manager route)))
-    (->stuck-session :turn (clone turn)
-                     :standing restart-standing/given-up)))
+                     " still stuck · "
+                     (manager-note route sent)))))
 
 (type restart-and-prompt
   (fn ((ref session-route) (ref stuck-turn))
@@ -149,9 +172,9 @@
        (tell-manager route (failure-message stuck detail))
        (print-restarted route stuck)))
     ((restart-failed detail)
-     (do
-       (tell-manager route (failure-message stuck detail))
-       (print-restart-failed route stuck)))))
+     (print-restart-failed route stuck
+                           (tell-manager route
+                                         (failure-message stuck detail))))))
 
 (type print-restarted
   (fn ((ref session-route) (ref stuck-turn))
@@ -166,15 +189,20 @@
                      (state->text (:state stuck))))))
 
 (type print-restart-failed
-  (fn ((ref session-route) (ref stuck-turn))
+  (fn ((ref session-route) (ref stuck-turn) delivery)
     unit))
 
-(defn print-restart-failed (route stuck)
+(defn print-restart-failed (route stuck sent)
   (let (turn (:turn stuck))
     (print-turn route turn log-status/stuck
                 (str (:session turn)
-                     " restart failed · message sent to "
-                     (:manager route)))))
+                     " restart failed · "
+                     (manager-note route sent)))))
+
+(defn manager-note (route sent)
+  (match sent
+    (delivered (str "message sent to " (:manager route)))
+    (undelivered (str "message to " (:manager route) " failed"))))
 
 (type print-turn
   (fn ((ref session-route) (ref session-turn) log-status string)
@@ -189,9 +217,10 @@
                    status text)))
 
 (defn tell-manager (route message)
-  (let (_outcome (execute (as-str (:repo route))
-                          (send-command (:manager route) message)))
-    (do)))
+  (let (outcome (execute (as-str (:repo route))
+                         (send-command (:manager route) message)))
+    (if (successful? outcome)
+      delivery/delivered delivery/undelivered)))
 
 (defn restart-command (session)
   (->command :program (str "ringleader")

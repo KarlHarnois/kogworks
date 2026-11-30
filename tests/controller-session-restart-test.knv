@@ -13,6 +13,18 @@
                            (as-str (listing-fixture))))
     root))
 
+(defn write-listing (root number text)
+  (unwrap-ok (write-text (as-str (str root "/sessions-" number ".json"))
+                         (as-str text))))
+
+(defn working-a-listing ()
+  (-> (listing-fixture)
+      as-str
+      (split "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"exited\"")
+      collect
+      (join
+        "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"working\"")))
+
 (defn listing-fixture ()
   (unwrap-ok (slurp "tests/fixtures/ringleader/list.json")))
 
@@ -81,6 +93,47 @@
         output (unwrap-ok (run-once root)))
     (assert (= (exit-code output) 0))
     (assert (not (contains? (sequence-text root) "build-z")))))
+
+(deftest gives-up-when-a-session-alternates-between-working-and-exited
+  (let (root (setup "alternating"
+                    (assoc (settings-for "next-work.json") :stop-after 8)))
+    (write-listing root 2 (working-a-listing))
+    (write-listing root 4 (working-a-listing))
+    (write-listing root 6 (working-a-listing))
+    (let (output (unwrap-ok (run-passes root 0)))
+      (assert (contains? (stderr-text output) "poll limit"))
+      (assert (= (count-of (sequence-text root) "ringleader restart build-a")
+                 2))
+      (assert (= (count-of (sequence-text root)
+                           "ringleader send fake-manager work: rm-dae9: session build-a is still exited after 2 restarts")
+                 1)))))
+
+(deftest retells-an-undelivered-give-up-at-the-next-check
+  (let (root (setup "give-up-undelivered"
+                    (assoc (settings-for "next-work.json")
+                           :stop-after 5
+                           :manager-send-failures 1))
+        output (unwrap-ok (run-passes root 0)))
+    (assert (contains? (stderr-text output)
+                       "build-a still stuck · message to fake-manager failed"))
+    (assert (contains? (stderr-text output)
+                       "build-a still stuck · message sent to fake-manager"))
+    (assert (= (count-of (sequence-text root)
+                         "ringleader send fake-manager work: rm-dae9: session build-a is still exited after 2 restarts")
+               2))))
+
+(deftest logs-an-undelivered-restart-failure
+  (let (root (setup "restart-failure-undelivered"
+                    (assoc (settings-for "next-work.json")
+                           :restart-exit 4
+                           :manager-send-failures 1))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains?
+              (stderr-text output)
+              "build-a restart failed · message to fake-manager failed"))
+    (assert (not (contains? (stderr-text output)
+                            "build-a restart failed · message sent")))))
 
 (deftest gives-up-after-two-restarts-and-tells-the-manager
   (let (root (setup "limit"
