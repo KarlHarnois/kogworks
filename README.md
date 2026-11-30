@@ -18,11 +18,10 @@ The `controller` command runs `rmap`, `ringleader`, `gh` and `git` from the `PAT
 
 ## Factory
 
-A repository describes its factory in `.kogworks/factory.knv`. Each clause of the `roles` form names a role and its agent, and may name a skill and a brief:
+A repository describes its factory in `.kogworks/factory.knv`. Each clause of the `roles` form names a role and its agent, and may name a brief. The brief names the skills of the role:
 
 ```clojure
-(roles (worker :agent "opencode"
-               :skill "writing-knave")
+(roles (worker :agent "opencode")
        (reviewer :agent "opencode"
                  :brief "docs/reviewer-brief.md"))
 ```
