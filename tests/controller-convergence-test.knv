@@ -1,41 +1,46 @@
 (use fixtures/convergence-fixture ->world cap-state
-                                  final-state pass-end
-                                  prepare-world
+                                  final-state fixture-error
+                                  pass-end prepare-world
                                   pull-request-state
                                   read-commands
                                   read-final-state
                                   read-violations
                                   review-roles run-pass
-                                  set-stop-after world)
+                                  set-stop-after stage
+                                  world)
 
 (def actions
   (vec (->convergence-case :action (str "the start steps")
                            :world (->world
-                                    :stage (str "empty")
+                                    :stage stage/empty
                                     :cap cap-state/uncapped
                                     :runner (vec)
                                     :pull-request pull-request-state/clean
                                     :roles review-roles/behavior-only))
        (->convergence-case :action (str "dispatching a build")
-                           :world (started-world (str "open-build") (vec)))
+                           :world (started-world stage/open-build
+                                                 (vec (clone manager))))
        (->convergence-case :action (str "dispatching a research item")
-                           :world (started-world (str "open-research") (vec)))
+                           :world (started-world stage/open-research
+                                                 (vec (clone manager))))
        (->convergence-case :action (str "dispatching a design item")
-                           :world (started-world (str "open-design") (vec)))
+                           :world (started-world stage/open-design
+                                                 (vec (clone manager))))
        (->convergence-case :action (str "starting a reviewer")
-                           :world (started-world (str "in-review")
-                                                 (vec (clone build-session))))
+                           :world (started-world stage/in-review
+                                                 (vec (clone manager)
+                                                      (clone build-session))))
        (->convergence-case :action (str "starting a design reviewer")
-                           :world (design-world (str "behavior-approved")
+                           :world (design-world stage/behavior-approved
                                                 pull-request-state/clean))
        (->convergence-case :action (str "merging")
-                           :world (design-world (str "approved")
+                           :world (design-world stage/approved
                                                 pull-request-state/clean))
        (->convergence-case :action (str "sending a build back for fixes")
-                           :world (design-world (str "merging")
+                           :world (design-world stage/merging
                                                 pull-request-state/conflicting))
        (->convergence-case :action (str "closing a merged build")
-                           :world (design-world (str "merging")
+                           :world (design-world stage/merging
                                                 pull-request-state/merged))))
 
 (def manager (str "fake-manager"))
@@ -48,11 +53,28 @@
   :action string
   :world world)
 
+(defenum convergence-failure
+  (baseline-failed baseline-failure)
+  (stop-point-failed stop-failure))
+
+(defstruct baseline-failure
+  :action string
+  :error harness-error)
+
 (defstruct stop-failure
   :action string
   :stop-point int
   :command string
-  :reason string)
+  :error harness-error)
+
+(defenum harness-error
+  (fixture-failed fixture-error)
+  not-stopped
+  (pass-exited int)
+  stopped-without-stop-point
+  (violation string)
+  (final-mismatch final-state final-state)
+  unsettled)
 
 (defenum stop-progress
   reached
@@ -62,29 +84,37 @@
   :commands (vec string)
   :final final-state)
 
-(defn all-stop-failures ()
+(defn all-failures ()
   (joined (collect (map (range 0 (len actions))
                      (fn (index)
-                       (case-stop-failures index (at actions index)))))))
+                       (case-failures index (at actions index)))))))
 
-(defn case-stop-failures (index case)
-  (match (run-baseline index case)
-    ((err reason) (vec (case-failure case 0 (str) reason)))
+(defn case-failures (index case)
+  (match (run-baseline (case-root index 0) case)
+    ((err error)
+     (vec (convergence-failure/baseline-failed (->baseline-failure
+                                                 :action (clone (:action case))
+                                                 :error error))))
     ((ok baseline) (stop-point-failures index case baseline))))
 
-(defn run-baseline (index case)
-  (let (root (case-root index 0))
-    (let-try (_ (prepare-world root (clone (:world case)))
-              final (settle root)
-              commands (read-commands root)
-              _ (no-violations root))
-      (ok (->baseline :commands commands :final final)))))
+(type run-baseline
+  (fn (string (ref convergence-case))
+    (result baseline harness-error)))
 
-(defn no-violations (root)
-  (let (violations (read-violations root))
-    (if (empty? violations)
-      (ok (do))
-      (err (join violations "; ")))))
+(defn run-baseline (root case)
+  (let-try (_ (prepare-world (ref root)
+                             (clone (:world case)))
+            final (settle (ref root) max-passes)
+            commands (read-commands (ref root))
+            violations (read-violations (ref root))
+            _ (no-violations violations))
+    (ok (->baseline :commands commands :final final))))
+
+(defn no-violations (violations)
+  (match (first violations)
+    ((some violation)
+     (err (harness-error/violation (clone violation))))
+    (none (ok (do)))))
 
 (defn stop-point-failures (index case baseline)
   (joined (collect
@@ -94,29 +124,55 @@
                    (stopped-run-failures index case baseline stop-point))))))
 
 (defn stopped-run-failures (index case baseline stop-point)
-  (let (command (clone (at (:commands baseline) (dec stop-point))))
-    (match (run-stopped (case-root index stop-point) case stop-point)
-      ((err reason)
-       (vec (case-failure case stop-point command reason)))
-      ((ok root)
-       (convergence-failures root case baseline stop-point command)))))
+  (let (command (at (:commands baseline) (dec stop-point))
+        errors (stopped-run-errors (case-root index stop-point)
+                                   case baseline
+                                   stop-point))
+    (collect (map errors
+               (fn (error)
+                 (convergence-failure/stop-point-failed
+                   (->stop-failure :action (clone (:action case))
+                                   :stop-point stop-point
+                                   :command (clone command)
+                                   :error (clone error))))))))
+
+(defn stopped-run-errors (root case baseline stop-point)
+  (match (run-stopped (ref root) case stop-point)
+    ((err error) (vec error))
+    ((ok _) (converged-errors (ref root) baseline))))
+
+(type run-stopped
+  (fn ((ref string) (ref convergence-case) int)
+    (result unit harness-error)))
 
 (defn run-stopped (root case stop-point)
   (let-try (_ (prepare-world root (clone (:world case)))
             _ (set-stop-after root stop-point)
-            _ (run-until-stopped root)
-            _ (set-stop-after root 0))
-    (ok root)))
+            _ (run-until-stopped root max-passes))
+    (ok (try (set-stop-after root 0)))))
 
-(defn run-until-stopped (root)
-  (loop (passes 0)
-    (if (>= passes max-passes)
-      (err (str "the controller was not stopped in "
-                max-passes " passes"))
-      (match (run-pass-to-stop root)
-        ((err reason) (err reason))
-        ((ok stop-progress/reached) (ok (do)))
-        ((ok stop-progress/pending) (recur (inc passes)))))))
+(type run-until-stopped
+  (fn ((ref string) int)
+    (result unit harness-error)))
+
+(defn run-until-stopped (root passes-left)
+  (if (= passes-left 0)
+    (err harness-error/not-stopped)
+    (run-pass-toward-stop root passes-left)))
+
+(type run-pass-toward-stop
+  (fn ((ref string) int)
+    (result unit harness-error)))
+
+(defn run-pass-toward-stop (root passes-left)
+  (match (run-pass-to-stop root)
+    ((err error) (err error))
+    ((ok reached) (ok (do)))
+    ((ok pending) (run-until-stopped root (dec passes-left)))))
+
+(type run-pass-to-stop
+  (fn ((ref string))
+    (result stop-progress harness-error)))
 
 (defn run-pass-to-stop (root)
   (let-try (end (run-pass root))
@@ -126,51 +182,65 @@
   (match end
     (stopped (ok stop-progress/reached))
     ((exited 0) (ok stop-progress/pending))
-    ((exited code)
-     (err (str "a pass before the stop exited " code)))))
+    ((exited code) (err (harness-error/pass-exited code)))))
 
-(defn convergence-failures (root case baseline stop-point command)
-  (let (mismatch (final-mismatch root baseline)
-        reasons (with-mismatch (read-violations root) mismatch))
-    (collect (map reasons
-               (fn (reason)
-                 (case-failure case stop-point
-                               (clone command)
-                               (clone reason)))))))
+(defn converged-errors (root baseline)
+  (match (run-after-stop root baseline)
+    ((err error) (vec error))
+    ((ok errors) errors)))
 
-(defn with-mismatch (reasons mismatch)
-  (match mismatch
-    ((some reason) (do (push! reasons reason) reasons))
-    (none reasons)))
+(type run-after-stop
+  (fn ((ref string) (ref baseline))
+    (result (vec harness-error) harness-error)))
 
-(defn final-mismatch (root baseline)
-  (match (settle root)
-    ((err reason) (some reason))
-    ((ok final)
-     (differing-final final (clone (:final baseline))))))
+(defn run-after-stop (root baseline)
+  (let-try (final (settle root max-passes)
+            violations (read-violations root))
+    (ok (joined (vec (violation-errors violations)
+                     (mismatch-errors final (clone (:final baseline))))))))
 
-(defn differing-final (final expected)
+(defn violation-errors (violations)
+  (collect (map (iter violations)
+             (fn (violation)
+               (harness-error/violation (clone violation))))))
+
+(defn mismatch-errors (final expected)
   (if (= final expected)
-    none
-    (some (str "ended in "
-               (pr-str final)
-               ", not in "
-               (pr-str expected)))))
+    (vec)
+    (vec (harness-error/final-mismatch final expected))))
 
-(defn settle (root)
-  (loop (passes 0)
-    (if (>= passes max-passes)
-      (err (str "every one of " max-passes " passes took an action"))
-      (match (settled-pass root)
-        ((err reason) (err reason))
-        ((ok (some final)) (ok final))
-        ((ok none) (recur (inc passes)))))))
+(type settle
+  (fn ((ref string) int)
+    (result final-state harness-error)))
+
+(defn settle (root passes-left)
+  (if (= passes-left 0)
+    (err harness-error/unsettled)
+    (settle-with-pass root passes-left)))
+
+(type settle-with-pass
+  (fn ((ref string) int)
+    (result final-state harness-error)))
+
+(defn settle-with-pass (root passes-left)
+  (match (settled-pass root)
+    ((err error) (err error))
+    ((ok (some final)) (ok final))
+    ((ok none) (settle root (dec passes-left)))))
+
+(type settled-pass
+  (fn ((ref string))
+    (result (option final-state) harness-error)))
 
 (defn settled-pass (root)
   (let-try (before (read-final-state root)
             _ (run-completed-pass root)
             after (read-final-state root))
     (ok (if (= before after) (some after) none))))
+
+(type run-completed-pass
+  (fn ((ref string))
+    (result unit harness-error)))
 
 (defn run-completed-pass (root)
   (let-try (end (run-pass root))
@@ -179,8 +249,8 @@
 (defn completed-end (end)
   (match end
     ((exited 0) (ok (do)))
-    ((exited code) (err (str "a pass exited " code)))
-    (stopped (err (str "a pass was stopped with no stop point")))))
+    ((exited code) (err (harness-error/pass-exited code)))
+    (stopped (err harness-error/stopped-without-stop-point))))
 
 (defn joined (groups)
   (let (all (vec))
@@ -190,19 +260,13 @@
           (fn (item) (push! all (clone item))))))
     all))
 
-(defn case-failure (case stop-point command reason)
-  (->stop-failure :action (clone (:action case))
-                  :stop-point stop-point
-                  :command command
-                  :reason reason))
-
 (defn case-root (index stop-point)
   (str "target/knave/convergence-tests/" index "-" stop-point))
 
 (defn started-world (stage runner)
   (->world :stage stage
            :cap cap-state/capped
-           :runner (with-manager runner)
+           :runner runner
            :pull-request pull-request-state/clean
            :roles review-roles/behavior-only))
 
@@ -213,8 +277,5 @@
            :pull-request pull-request
            :roles review-roles/with-design))
 
-(defn with-manager (runner)
-  (do (push! runner (clone manager)) runner))
-
 (deftest every-stop-point-of-every-action-converges
-  (assert (= (all-stop-failures) (vec))))
+  (assert (= (all-failures) (vec))))
