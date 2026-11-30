@@ -1,12 +1,31 @@
-(use controller/item criteria->text item-error->message
+(use controller/fields field-error)
+
+(use controller/item ->design-review criteria->text
+                     item-error item-error->message
                      parse-item-detail)
 
+(use fixtures/controller-fixture read-text)
 (use controller/json parse-json)
 
 (def item-json
   (str "{\"item\":{\"criteria\":[\"first criterion\",\"second criterion\"],"
        "\"session\":{\"branch\":\"build-rm-1\"}},"
-       "\"pull_request\":{\"number\":7,\"head\":\"0123456789abcdef\"}}"))
+       "\"pull_request\":{\"number\":7,\"head\":\"0123456789abcdef\","
+       "\"reviews\":[]}}"))
+
+(defn rmap-fixture (name)
+  (unwrap-ok (read-text (as-str (str "tests/fixtures/rmap/" name ".json")))))
+
+(defn replaced (text token value)
+  (-> text as-str
+      (split (as-str token))
+      collect
+      (join (as-str value))))
+
+(defn parsed-fixture (text)
+  (map-ok (parse-item-detail (document-from text))
+    (fn (detail)
+      (clone (:design-changes detail)))))
 
 (defn reason-for (text)
   (match (parse-item-detail (document-from text))
@@ -67,3 +86,47 @@
 (deftest criteria->text-names-every-criterion
   (assert (= (criteria->text (vec (str "one") (str "two")))
              (str "(1) one; (2) two"))))
+
+(deftest parse-item-detail-reads-the-design-changes-reviews
+  (assert (= (parsed-fixture (rmap-fixture "two-changes-item"))
+             (ok (vec (->design-review :reviewer (str "design-rm-fc84-5555555")
+                                       :head (str "5555555555555555555555555555555555555555"))
+                      (->design-review :reviewer (str "design-rm-fc84-6666666")
+                                       :head (str "6666666666666666666666666666666666666666")))))))
+
+(deftest parse-item-detail-reads-a-pull-request-without-reviews
+  (assert (= (parsed-fixture (rmap-fixture "no-reviews-item"))
+             (ok (vec)))))
+
+(deftest parse-item-detail-rejects-reviews-that-are-not-an-array
+  (assert (= (parsed-fixture (replaced (rmap-fixture "no-reviews-item")
+                                       (str "\"reviews\":[]")
+                                       (str "\"reviews\":{}")))
+             (err (item-error/non-array-reviews (str
+                                                  "pull_request.reviews"))))))
+
+(deftest parse-item-detail-rejects-missing-reviews
+  (assert (= (parsed-fixture (replaced (rmap-fixture "no-reviews-item")
+                                       (str ",\"reviews\":[]")
+                                       (str "")))
+             (err (item-error/field (field-error/missing-field (str "pull_request.reviews")))))))
+
+(deftest parse-item-detail-rejects-a-review-without-a-reviewer
+  (assert (= (parsed-fixture (replaced (rmap-fixture "two-changes-item")
+                                       (str "\"reviewer\":\"review-rm-fc84-5555555\",")
+                                       (str "")))
+             (err (item-error/invalid-review 0
+                                             (field-error/missing-field (str "reviewer")))))))
+
+(deftest parse-item-detail-rejects-a-review-without-a-head
+  (assert (= (parsed-fixture (replaced (rmap-fixture "two-changes-item")
+                                       (str "\"head\":\"5555555555555555555555555555555555555555\",\"id\":1,")
+                                       (str "\"id\":1,")))
+             (err (item-error/invalid-review 0
+                                             (field-error/missing-field (str "head")))))))
+
+(deftest names-the-review-in-a-review-field-failure
+  (assert (= (item-error->message
+               (item-error/invalid-review 2
+                                          (field-error/missing-field (str "reviewer"))))
+             (str "`pull_request.reviews[2]`: `reviewer` is missing"))))
