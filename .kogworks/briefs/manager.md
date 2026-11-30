@@ -25,7 +25,7 @@
    - fold it into the fix list
    - drop it
    - turn it into a follow-up item with `rmap item add --roadmap {{roadmap}} --title '<title>' --description '<description>' --criterion '<criterion>' --kind build --origin follow-up --from <item id>`
-4. Send the whole fix list to the build session as one `{{runner}} send <build session>` message. Name the ruling ids from step 3 in the message. The build session is the session that `rmap item show <item id>` names after `claimed by`. If `{{runner}} send` exits nonzero, retry it once. If it still fails, leave the item in its status and stop.
+4. Send the whole fix list to the build session as one `{{message-session}}` message. Name the ruling ids from step 3 in the message. The build session is the session that `rmap item show <item id>` names after `claimed by`. If the send exits nonzero, retry it once. If it still fails, leave the item in its status and stop.
 5. Move the item to `fixing` with `rmap item advance <item id> fixing`.
 
 ## Type signatures

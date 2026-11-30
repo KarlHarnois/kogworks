@@ -72,7 +72,7 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 
 **Write every design problem to `{{findings-file}}` before you send the design problem message.** Create the directory of that file first with `mkdir -p`. For each design problem, name the source file and what to change. Leave follow-up suggestions and questions out of that file. If the write fails, send the design problem message anyway and name the failed write in it.
 
-**Send every design problem to the manager in one `{{message-manager}}` message before you record the design verdict.** For each design problem, name the source file and what to change. If `{{runner}} send` exits nonzero, retry it once. If it still fails, record the design verdict and stop.
+**Send every design problem to the manager in one `{{message-manager}}` message before you record the design verdict.** For each design problem, name the source file and what to change. If the send exits nonzero, retry it once. If it still fails, record the design verdict and stop.
 
 **If no design problem stands, delete `{{findings-file}}` with `rm -f`.** An earlier design review of the same head can leave that file behind.
 
@@ -100,6 +100,6 @@ rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}
 - NEVER decide an open question.
 - NEVER ask the user a question.
 
-**Contact the manager with one `{{message-manager}}` for a question or a block that stops the review.** Send one message and stop. If `{{runner}} send` exits nonzero, retry it once. If it still fails, stop.
+**Contact the manager with one `{{message-manager}}` for a question or a block that stops the review.** Send one message and stop. If the send exits nonzero, retry it once. If it still fails, stop.
 
-**When you finish, send no chat message.** The controller reads the design verdict from rmap and the design problems from `{{findings-file}}`. The manager reads your `{{runner}} send` message.
+**When you finish, send no chat message.** The controller reads the design verdict from rmap and the design problems from `{{findings-file}}`. The manager reads your `{{message-manager}}` message.
