@@ -120,6 +120,7 @@ The status is at most 11 characters. It carries no SHA and no duration.
 | `new head` | build | a new head is recorded during a review | yellow |
 | `abandoned` | build | a review session ends with no verdict | yellow |
 | `waiting` | build | the build reaches the design-review limit and the controller raises a decision for the owner | yellow |
+| `waiting` | any | the controller starts a worker or reviewer session that ringleader does not list | yellow |
 | `merging` | build | the item moves to `merging` | gray |
 | `merged #n` | build | the item closes as `merged`; `#n` is the pull request | `merged` green |
 | `reported` | research, design | the item moves to `reported` | gray |
@@ -188,6 +189,13 @@ Under `waiting`:
 15:12:40  rm-2f77  build ✓ review ✓ merge ○  waiting      Stop the design rounds
           ├─ decision     rm-0b5d for the owner: 3 design reviews asked for changes, the limit is 3
           ╰─ reviewer     design-rm-2f77-3333333 at 3333333, the latest design review that asked for changes
+```
+
+When the controller starts a missing session, the `waiting` line carries one `worker` or `reviewer` sub-line:
+
+```
+15:12:40  rm-2f77  build ▸ review ○ merge ○  waiting      Start the worker again
+          ╰─ worker       started build-rm-2f77 · was missing
 ```
 
 The controller prints the `waiting` line once, when it raises the decision. While the decision waits, the notice for the decision prints on later passes.
