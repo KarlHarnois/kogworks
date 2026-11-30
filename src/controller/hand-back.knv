@@ -1,0 +1,72 @@
+(module
+  "Sends a build back to its worker session with a message, then moves the item to fixing.")
+
+(use controller/events event-error->message latest-id
+                       parse-event-log)
+
+(use controller/failure controller-error merge-error)
+(use controller/merge-commands fixing-command log-command)
+
+(use controller/merge-target ->hand-back hand-back
+                             hand-back-reason invalid-output
+                             ledger-change-failure
+                             merge-command-failure
+                             merge-target run-merge-step)
+
+(use controller/process execute successful?)
+(use controller/runner ->send-request)
+(use controller/runner-adapter runner send-command-for)
+
+(export ->hand-back-request hand-back-request
+        send-build-back)
+
+(defstruct hand-back-request
+  :reason hand-back-reason
+  :message string)
+
+(type send-build-back
+  (fn ((ref str)
+       runner
+       (ref string)
+       (ref merge-target)
+       hand-back-request)
+    (result hand-back controller-error)))
+
+(defn send-build-back (repo runner item target request)
+  (match (clone (:session target))
+    (none (err (no-worker-error item)))
+    ((some worker) (send-back repo runner item request worker))))
+
+(defn send-back (repo runner item request worker)
+  (let-try (after (read-latest-event repo item)
+            _ (run-merge-step repo item
+                              (send-command-for runner
+                                                (->send-request :session (clone worker)
+                                                                :message (clone
+                                                                           (:message
+                                                                             request))))
+                              merge-command-failure)
+            _ (run-merge-step repo item
+                              (fixing-command item)
+                              ledger-change-failure))
+    (ok (->hand-back :reason (clone (:reason request))
+                     :session worker
+                     :after after))))
+
+(defn read-latest-event (repo item)
+  (let (command (log-command item)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (latest-event-of item command (:stdout outcome))
+      (err (merge-command-failure item command outcome)))))
+
+(defn latest-event-of (item command text)
+  (match (parse-event-log text)
+    ((ok log) (ok (latest-id log)))
+    ((err failure)
+     (err (invalid-output item command
+                          (str "invalid event log JSON")
+                          (event-error->message failure))))))
+
+(defn no-worker-error (item)
+  (controller-error/merge-failed (merge-error/no-worker (clone item))))
