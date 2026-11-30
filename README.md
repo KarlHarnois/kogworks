@@ -61,6 +61,14 @@ A merge failure that concerns one build does not stop the controller: the pull r
 
 [`docs/controller-log.md`](docs/controller-log.md) lists what the log prints for each merge state.
 
+When 5 minutes pass with no other line, the controller prints a line that says nothing changed, with the active items and the merges since it started:
+
+```
+16:22:57  controller  no change for 5m
+          ├─ running      rm-4b4f fixing 7m · rm-e06e fixing 8m · rm-bfd7 building 7m · rm-dfeb building 5m
+          ╰─ merged       2 since 16:11
+```
+
 ## Session cleanup
 
 The controller deletes runner sessions at each session check, at start and then once every `--session-check` seconds. It reads the sessions from `rmap export`. It uses the listing of the session check and makes no listing of its own. It deletes only a session that the runner still lists in this repo.
