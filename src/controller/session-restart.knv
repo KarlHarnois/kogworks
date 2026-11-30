@@ -8,6 +8,7 @@
 
 (use controller/json json-error->message parse-json)
 (use controller/log log-status)
+(use controller/log-mark last-line later-line)
 (use controller/log-report print-session read-log-item)
 (use controller/merge-commands log-command)
 (use controller/signal stop-pending?)
@@ -38,9 +39,25 @@
                               with-turn-start)
 
 (export ->session-route read-session-view read-turn-starts
-        restart-stuck session-route)
+        restart-stuck restarted-sessions session-route)
 
 (def session-check-action (str "session check"))
+
+(defstruct restarted-sessions
+  :watched (vec watched-session)
+  :last-line last-line)
+
+(defstruct taken-session
+  :record watched-session
+  :last-line last-line)
+
+(defstruct unsent-report
+  :unsent (vec string)
+  :last-line last-line)
+
+(defstruct retried-notice
+  :delivery notice-delivery
+  :last-line last-line)
 
 (defstruct session-route
   :repo string
@@ -100,11 +117,17 @@
        (ref (vec session-turn))
        (ref session-view)
        (ref idle-clock))
-    (vec watched-session)))
+    restarted-sessions))
 
 (defn restart-stuck (route previous turns view clock)
-  (collect (map (plan-session-steps previous turns view clock)
-             (fn (step) (take-step route step)))))
+  (let (taken (collect (map (plan-session-steps previous turns view clock)
+                         (fn (step) (take-step route step)))))
+    (->restarted-sessions
+      :watched (collect (map taken
+                          (fn (step) (clone (:record step)))))
+      :last-line (reduce taken last-line/silent
+                   (fn (mark step)
+                     (later-line mark (clone (:last-line step))))))))
 
 (defn runner-output (route request parsed)
   (map-err parsed
@@ -164,7 +187,7 @@
 
 (type take-step
   (fn ((ref session-route) (ref session-step))
-    watched-session))
+    taken-session))
 
 (defn take-step (route step)
   (if (stop-pending?)
@@ -172,9 +195,16 @@
     (take-planned-step route step)))
 
 (type untouched-session
-  (fn ((ref session-step)) watched-session))
+  (fn ((ref session-step)) taken-session))
 
 (defn untouched-session (step)
+  (->taken-session :record (untouched-record step)
+                   :last-line last-line/silent))
+
+(type untouched-record
+  (fn ((ref session-step)) watched-session))
+
+(defn untouched-record (step)
   (match step
     ((restart stuck) (clone (:record stuck)))
     ((nudge stuck _) (clone (:record stuck)))
@@ -185,7 +215,7 @@
 
 (type take-planned-step
   (fn ((ref session-route) (ref session-step))
-    watched-session))
+    taken-session))
 
 (defn take-planned-step (route step)
   (match step
@@ -199,53 +229,73 @@
 
 (type restart-session
   (fn ((ref session-route) (ref stuck-turn))
-    watched-session))
+    taken-session))
 
 (defn restart-session (route stuck)
-  (let (unsent (retry-unsent route (turn-of stuck) (unsent-of stuck))
+  (let (retried (retry-unsent route (turn-of stuck) (unsent-of stuck))
         outcome (restart-and-prompt route stuck))
-    (assoc (clone (:record stuck))
-           :unsent (report-outcome route stuck outcome unsent))))
+    (reported-session (:record stuck)
+                      (ref retried)
+                      (report-outcome route stuck outcome
+                                      (clone (:unsent retried))))))
 
 (type nudge-session
   (fn ((ref session-route) (ref stuck-turn) int)
-    watched-session))
+    taken-session))
 
 (defn nudge-session (route stuck idle)
-  (let (unsent (retry-unsent route (turn-of stuck) (unsent-of stuck))
+  (let (retried (retry-unsent route (turn-of stuck) (unsent-of stuck))
         outcome (nudge-prompt route stuck idle))
-    (assoc (clone (:record stuck))
-           :unsent (report-outcome route stuck outcome unsent))))
+    (reported-session (:record stuck)
+                      (ref retried)
+                      (report-outcome route stuck outcome
+                                      (clone (:unsent retried))))))
+
+(type reported-session
+  (fn ((ref watched-session) (ref unsent-report) unsent-report)
+    taken-session))
+
+(defn reported-session (record retried reported)
+  (->taken-session :record (assoc (clone record)
+                                  :unsent (clone (:unsent reported)))
+                   :last-line (later-line (clone (:last-line retried))
+                                          (clone (:last-line reported)))))
 
 (type give-up-session
   (fn ((ref session-route) (ref stuck-turn) give-up-cause)
-    watched-session))
+    taken-session))
 
 (defn give-up-session (route stuck cause)
-  (let (unsent (retry-unsent route (turn-of stuck) (unsent-of stuck))
+  (let (retried (retry-unsent route (turn-of stuck) (unsent-of stuck))
         message (give-up-message stuck cause)
-        delivery (tell-manager route message))
-    (print-turn route
-                (turn-of stuck)
-                (cause-status cause)
-                (str (:session (turn-of stuck))
-                     " still stuck · "
-                     (manager-note route delivery)))
-    (assoc (clone (:record stuck))
-           :unsent (with-undelivered unsent message delivery))))
+        delivery (tell-manager route message)
+        mark (print-turn route
+                         (turn-of stuck)
+                         (cause-status cause)
+                         (str (:session (turn-of stuck))
+                              " still stuck · "
+                              (manager-note route delivery))))
+    (reported-session (:record stuck)
+                      (ref retried)
+                      (->unsent-report :unsent (with-undelivered (clone (:unsent
+                                                                          retried))
+                                                                 message
+                                                                 delivery)
+                                       :last-line mark))))
 
 (type start-session
   (fn ((ref session-route) (ref missing-turn))
-    watched-session))
+    taken-session))
 
 (defn start-session (route missing)
   (let (record (:record missing)
         turn (:turn record)
-        unsent (retry-unsent route turn (:unsent record)))
-    (assoc (clone record)
-           :unsent (report-start route turn
-                                 (start-missing route missing)
-                                 unsent))))
+        retried (retry-unsent route turn (:unsent record)))
+    (reported-session record
+                      (ref retried)
+                      (report-start route turn
+                                    (start-missing route missing)
+                                    (clone (:unsent retried))))))
 
 (type start-missing
   (fn ((ref session-route) (ref missing-turn))
@@ -263,15 +313,16 @@
        (ref session-turn)
        (result string controller-error)
        (vec string))
-    (vec string)))
+    unsent-report))
 
 (defn report-start (route turn started unsent)
   (match started
     ((ok _)
-     (do
-       (print-turn route turn log-status/waiting
-                   (str "started " (:session turn) " · was missing"))
-       unsent))
+     (->unsent-report
+       :unsent unsent
+       :last-line (print-turn
+                    route turn log-status/waiting
+                    (str "started " (:session turn) " · was missing"))))
     ((err failure)
      (report-start-fault route turn failure unsent))))
 
@@ -280,11 +331,11 @@
        (ref session-turn)
        controller-error
        (vec string))
-    (vec string)))
+    unsent-report))
 
 (defn report-start-fault (route turn failure unsent)
   (if (stop-pending?)
-    unsent
+    (->unsent-report :unsent unsent :last-line last-line/silent)
     (report-failed-start route turn failure unsent)))
 
 (type report-failed-start
@@ -292,7 +343,7 @@
        (ref session-turn)
        controller-error
        (vec string))
-    (vec string)))
+    unsent-report))
 
 (defn report-failed-start (route turn failure unsent)
   (let (message (str (turn-prefix turn)
@@ -301,41 +352,48 @@
                      " failed: "
                      (failure-text failure)
                      (read-hint turn))
-        delivery (tell-manager route message))
-    (print-turn route turn log-status/stuck
-                (str (:session turn)
-                     " start failed · "
-                     (manager-note route delivery)))
-    (with-undelivered unsent message delivery)))
+        delivery (tell-manager route message)
+        mark (print-turn route turn log-status/stuck
+                         (str (:session turn)
+                              " start failed · "
+                              (manager-note route delivery))))
+    (->unsent-report :unsent (with-undelivered unsent message delivery)
+                     :last-line mark)))
 
 (type give-up-start
   (fn ((ref session-route) (ref missing-turn))
-    watched-session))
+    taken-session))
 
 (defn give-up-start (route missing)
   (let (record (:record missing)
         turn (:turn record)
-        unsent (retry-unsent route turn (:unsent record))
+        retried (retry-unsent route turn (:unsent record))
         message (str (turn-prefix turn)
                      "session "
                      (:session turn)
                      " is still missing after " max-starts
                      " starts, so the controller leaves it"
                      (read-hint turn))
-        delivery (tell-manager route message))
-    (print-turn route turn log-status/stuck
-                (str (:session turn)
-                     " still missing · "
-                     (manager-note route delivery)))
-    (assoc (clone record)
-           :unsent (with-undelivered unsent message delivery))))
+        delivery (tell-manager route message)
+        mark (print-turn route turn log-status/stuck
+                         (str (:session turn)
+                              " still missing · "
+                              (manager-note route delivery))))
+    (reported-session record
+                      (ref retried)
+                      (->unsent-report :unsent (with-undelivered (clone (:unsent
+                                                                          retried))
+                                                                 message
+                                                                 delivery)
+                                       :last-line mark))))
 
 (type kept-session
-  (fn ((ref session-route) watched-session) watched-session))
+  (fn ((ref session-route) watched-session) taken-session))
 
 (defn kept-session (route record)
-  (let (unsent (retry-unsent route (:turn record) (:unsent record)))
-    (assoc record :unsent unsent)))
+  (let (retried (retry-unsent route (:turn record) (:unsent record)))
+    (->taken-session :record (assoc record :unsent (clone (:unsent retried)))
+                     :last-line (clone (:last-line retried)))))
 
 (type turn-of
   (fn ((ref stuck-turn))
@@ -360,40 +418,51 @@
   (fn ((ref session-route)
        (ref session-turn)
        (ref (vec string)))
-    (vec string)))
+    unsent-report))
 
 (defn retry-unsent (route turn unsent)
-  (reduce unsent (vec)
+  (reduce unsent (->unsent-report :unsent (vec) :last-line last-line/silent)
     (fn (left message)
-      (with-undelivered left
-                        (clone message)
-                        (retried-delivery route turn message)))))
+      (with-retried left
+                    (clone message)
+                    (retried-delivery route turn message)))))
+
+(type with-retried
+  (fn (unsent-report string retried-notice) unsent-report))
+
+(defn with-retried (left message retried)
+  (->unsent-report :unsent (with-undelivered (clone (:unsent left))
+                                             message
+                                             (clone (:delivery retried)))
+                   :last-line (later-line (clone (:last-line left))
+                                          (clone (:last-line retried)))))
 
 (type retried-delivery
   (fn ((ref session-route)
        (ref session-turn)
        (ref string))
-    notice-delivery))
+    retried-notice))
 
 (defn retried-delivery (route turn message)
   (if (stop-pending?)
-    notice-delivery/unsent
+    (->retried-notice :delivery notice-delivery/unsent
+                      :last-line last-line/silent)
     (sent-retry route turn message)))
 
 (type sent-retry
   (fn ((ref session-route)
        (ref session-turn)
        (ref string))
-    notice-delivery))
+    retried-notice))
 
 (defn sent-retry (route turn message)
   (let (delivery (tell-manager route message))
-    (print-retried route turn delivery)
-    delivery))
+    (->retried-notice :delivery (clone delivery)
+                      :last-line (print-retried route turn delivery))))
 
 (type print-retried
   (fn ((ref session-route) (ref session-turn) notice-delivery)
-    unit))
+    last-line))
 
 (defn print-retried (route turn delivery)
   (match delivery
@@ -401,7 +470,7 @@
                       (str (:session turn)
                            " · earlier "
                            (manager-note route delivery))))
-    (unsent (do))))
+    (unsent last-line/silent)))
 
 (type with-undelivered
   (fn ((vec string) string notice-delivery)
@@ -483,17 +552,16 @@
        (ref stuck-turn)
        (result session-success session-fault)
        (vec string))
-    (vec string)))
+    unsent-report))
 
 (defn report-outcome (route stuck outcome unsent)
   (match outcome
     ((ok success)
-     (do
-       (print-turn route
-                   (turn-of stuck)
-                   (success-status success)
-                   (success-text stuck success))
-       unsent))
+     (->unsent-report :unsent unsent
+                      :last-line (print-turn route
+                                             (turn-of stuck)
+                                             (success-status success)
+                                             (success-text stuck success))))
     ((err fault) (report-fault route stuck fault unsent))))
 
 (type report-fault
@@ -501,11 +569,11 @@
        (ref stuck-turn)
        session-fault
        (vec string))
-    (vec string)))
+    unsent-report))
 
 (defn report-fault (route stuck fault unsent)
   (if (stop-pending?)
-    unsent
+    (->unsent-report :unsent unsent :last-line last-line/silent)
     (report-failure route stuck
                     (fault->failure stuck fault)
                     unsent)))
@@ -550,16 +618,17 @@
        (ref stuck-turn)
        session-failure
        (vec string))
-    (vec string)))
+    unsent-report))
 
 (defn report-failure (route stuck failure unsent)
   (let (message (failure-message stuck (clone (:reason failure)))
-        delivery (tell-manager route message))
-    (print-turn route
-                (turn-of stuck)
-                (:status failure)
-                (str (:lead failure) (manager-note route delivery)))
-    (with-undelivered unsent message delivery)))
+        delivery (tell-manager route message)
+        mark (print-turn route
+                         (turn-of stuck)
+                         (:status failure)
+                         (str (:lead failure) (manager-note route delivery))))
+    (->unsent-report :unsent (with-undelivered unsent message delivery)
+                     :last-line mark)))
 
 (type restarted-text
   (fn ((ref stuck-turn)) string))
@@ -588,7 +657,7 @@
 
 (type print-turn
   (fn ((ref session-route) (ref session-turn) log-status string)
-    unit))
+    last-line))
 
 (defn print-turn (route turn status text)
   (let (log-item (read-log-item (as-str (:repo route))

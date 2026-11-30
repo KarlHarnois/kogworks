@@ -75,6 +75,8 @@ rmap decision propose --roadmap {{roadmap}} --file <file>
 rmap decision ask <decision id>
 ```
 
+**NEVER offer an option that keeps output false.** When an approved spec makes the factory print or record something false, say so in the decision's context. Offer only options that fix it.
+
 **A report that chooses among options is the owner's decision.** Propose that choice as a decision, and close the report's item only after the owner answers.
 
 ## Limits
