@@ -20,6 +20,7 @@
 (use controller/item-list active-count read-item-list)
 (use controller/json json-error->message parse-json)
 (use controller/lifecycle empty-progress log-progress)
+(use controller/log ->stop-load active-reading)
 (use controller/log-lines log-item)
 (use controller/manager ensure-manager)
 
@@ -92,6 +93,9 @@
 
 (def stop-check-millis 250)
 
+(def unread-load
+  (->stop-load :active active-reading/unread :max-active none))
+
 (defenum run-mode
   one-pass
   polling)
@@ -125,7 +129,7 @@
   :notices (vec notice)
   :watch session-watch
   :progress log-progress
-  :max-active (option int))
+  :roadmap-scope roadmap-scope)
 
 (defenum run-end
   finished
@@ -135,11 +139,20 @@
 (defstruct signalled-run
   :signal stop-signal
   :progress log-progress
-  :max-active (option int))
+  :roadmap stopped-roadmap)
 
 (defstruct failed-run
   :report failure-report
   :progress log-progress
+  :roadmap stopped-roadmap)
+
+(defenum stopped-roadmap
+  unknown
+  (named string)
+  (scoped roadmap-scope))
+
+(defstruct roadmap-scope
+  :roadmap string
   :max-active (option int))
 
 (defenum pass-halt
@@ -161,7 +174,7 @@
     ((err failure)
      (do
        (print-failure repo none none failure)
-       (print-stop none (empty-progress) 1 rerun none)
+       (print-stop none (empty-progress) 1 rerun unread-load)
        (exit 1)))))
 
 (defn build-controller-settings (poll stall session-check
@@ -191,7 +204,7 @@
   (let (mode (match once (on run-mode/one-pass) (off run-mode/polling)))
     (match (run-guarded-controller repo settings mode)
       (finished (do))
-      ((signalled run) (signal-stop run rerun settings))
+      ((signalled run) (signal-stop repo run rerun settings))
       ((failed run) (fail-stop repo run rerun settings)))))
 
 (defn run-guarded-controller (repo settings mode)
@@ -201,12 +214,12 @@
       (restore-stop-handlers)
       end)))
 
-(defn signal-stop (run rerun settings)
+(defn signal-stop (repo run rerun settings)
   (let (code (stop-signal->exit-code (:signal run)))
     (print-signal-stop (:remote settings)
                        (:progress run)
                        rerun
-                       (:max-active run))
+                       (stop-load repo (:roadmap run)))
     (exit code)))
 
 (defn run-controller (repo settings mode)
@@ -214,30 +227,34 @@
     ((err failure)
      (start-end (->failure-report :manager (read-manager-contact repo)
                                   :error (controller-error/factory-failed
-                                           failure))))
+                                           failure))
+                stopped-roadmap/unknown))
     ((ok config)
      (match (prepare-start repo config)
-       ((err report) (start-end report))
+       ((err report) (start-end report (named-roadmap config)))
        ((ok _) (run-controller-from repo config settings mode))))))
 
-(defn start-end (report)
-  (halt-end (failure-halt report) (empty-progress) none))
+(defn start-end (report roadmap)
+  (halt-end (failure-halt report) (empty-progress) roadmap))
+
+(defn named-roadmap (config)
+  (stopped-roadmap/named (clone (:roadmap config))))
 
 (defn failure-halt (report)
   (match (read-stop-signal)
     ((some signal) (pass-halt/signalled signal))
     (none (pass-halt/failed report))))
 
-(defn halt-end (halt progress max-active)
+(defn halt-end (halt progress roadmap)
   (match halt
     ((pass-halt/failed report)
      (run-end/failed (->failed-run :report report
                                    :progress progress
-                                   :max-active max-active)))
+                                   :roadmap roadmap)))
     ((pass-halt/signalled signal)
      (run-end/signalled (->signalled-run :signal signal
                                          :progress progress
-                                         :max-active max-active)))))
+                                         :roadmap roadmap)))))
 
 (defn prepare-start (repo config)
   (let-try (_ (check-start-agents repo config)
@@ -290,15 +307,17 @@
                       (some (clone (:manager config)))
                       load)
          (start-controller-with repo config settings mode
-                                (:max-active load))))
-      ((err failure) (start-end failure)))))
+                                (->roadmap-scope
+                                  :roadmap (clone (:roadmap config))
+                                  :max-active (:max-active load)))))
+      ((err failure) (start-end failure (named-roadmap config))))))
 
 (type poll-roadmap-load
   (fn ((ref str) (ref factory-config))
     (result roadmap-load failure-report)))
 
 (defn poll-roadmap-load (repo config)
-  (let-try (active (map-err (poll-active-count repo config)
+  (let-try (active (map-err (poll-active-count repo (:roadmap config))
                      (fn (failure) (item-list-start-failure config failure)))
             max-active (map-err (poll-max-active repo config)
                          (fn (failure) (start-failure config failure))))
@@ -312,15 +331,15 @@
   (fn ((ref str)
        (ref factory-config)
        (ref controller-settings)
-       run-mode
-       (option int))
+       run-mode roadmap-scope)
     run-end))
 
-(defn start-controller-with (repo config settings mode max-active)
+(defn start-controller-with (repo config settings mode scope)
   (match (start-progress repo (:roadmap config))
     ((err failure)
      (start-end (->failure-report :manager (configured-manager config)
-                                  :error failure)))
+                                  :error failure)
+                (stopped-roadmap/scoped scope)))
     ((ok progress)
      (run-controller-loop repo config settings mode
                           (->run-state :notices (vec)
@@ -328,7 +347,7 @@
                                                                :watched (vec)
                                                                :cleanup (fresh-cleanup-memory))
                                        :progress progress
-                                       :max-active max-active)))))
+                                       :roadmap-scope scope)))))
 
 (type run-controller-loop
   (fn ((ref str)
@@ -345,7 +364,7 @@
       ((err halt)
        (halt-end halt
                  (print-pending-events repo settings state)
-                 (:max-active state))))))
+                 (scoped-roadmap state))))))
 
 (defn print-pending-events (repo settings state)
   (match (print-events repo
@@ -386,7 +405,7 @@
     ((err halt)
      (halt-end halt
                (clone (:progress state))
-               (:max-active state)))
+               (scoped-roadmap state)))
     ((ok _)
      (run-completed-pass repo config settings mode state outcome))))
 
@@ -404,12 +423,27 @@
       (wait-after settings outcome)
       (run-controller-loop repo config settings mode state))))
 
+(type print-pass-events
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref run-state)
+       (ref pass-progress))
+    (result run-state run-end)))
+
 (defn print-pass-events (repo config settings state progress)
   (map-events-result (print-events repo
                                    (clone (:remote settings))
                                    (clone (:progress state))
                                    (:items progress))
                      config state progress))
+
+(type map-events-result
+  (fn ((result log-progress controller-error)
+       (ref factory-config)
+       (ref run-state)
+       (ref pass-progress))
+    (result run-state run-end)))
 
 (defn map-events-result (result config state progress)
   (match result
@@ -418,12 +452,18 @@
                                                                config)
                                                     :error failure))
                     (clone (:progress state))
-                    (:max-active state))))
+                    (scoped-roadmap state))))
     ((ok next-progress)
      (ok (->run-state :notices (clone (:notices progress))
                       :watch (clone (:watch progress))
                       :progress next-progress
-                      :max-active (:max-active state))))))
+                      :roadmap-scope (clone (:roadmap-scope state)))))))
+
+(type scoped-roadmap
+  (fn ((ref run-state)) stopped-roadmap))
+
+(defn scoped-roadmap (state)
+  (stopped-roadmap/scoped (clone (:roadmap-scope state))))
 
 (defn one-pass? (mode)
   (match mode (one-pass true) (polling false)))
@@ -915,8 +955,8 @@
              :args (vec (str "list") (str "--json"))
              :label (str "rmap list --json")))
 
-(defn poll-active-count (repo config)
-  (map-ok (read-item-list repo (:roadmap config))
+(defn poll-active-count (repo roadmap)
+  (map-ok (read-item-list repo roadmap)
     (fn (items) (active-count items))))
 
 (defn parse-document (action command text)
@@ -976,8 +1016,23 @@
     (print-stop (:remote settings)
                 (:progress failed)
                 1 rerun
-                (:max-active failed))
+                (stop-load repo (:roadmap failed)))
     (exit 1)))
+
+(defn stop-load (repo roadmap)
+  (match roadmap
+    (unknown (clone unread-load))
+    ((named name)
+     (->stop-load :active (read-active-count repo name)
+                  :max-active none))
+    ((scoped scope)
+     (->stop-load :active (read-active-count repo (:roadmap scope))
+                  :max-active (:max-active scope)))))
+
+(defn read-active-count (repo roadmap)
+  (match (poll-active-count repo roadmap)
+    ((ok active) (active-reading/counted active))
+    ((err _) active-reading/unread)))
 
 (defn start-failure (config failure)
   (->failure-report :manager (configured-manager config)

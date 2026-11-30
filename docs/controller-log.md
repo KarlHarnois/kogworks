@@ -274,7 +274,7 @@ The line is gray. It names each running item with its status and the whole minut
 
 ## Stop block
 
-When the controller stops, it prints the stop line with the counts of merged, accepted and failed items for this run, then the count of active items in the same `<n>/<max> active` or `<n> active` form as the start line. Under it:
+When the controller stops, it prints the stop line with the counts of merged, accepted and failed items for this run, then the count of active items in the same `<n>/<max> active` or `<n> active` form as the start line. Both lines count the roadmap's active items in rmap: at stop, the controller reads `rmap item list` again and counts the items in an active status, whether or not this run started them. When that read fails, or the controller stops before it knows the roadmap, the line prints `?` for the count, such as `?/6 active`, and the stop goes on. Under it:
 
 | Label | Value |
 |---|---|
@@ -354,7 +354,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 |---|---|
 | Lifecycle changes | `rmap log --since <event id> --json`, event types `item-claimed`, `item-reported`, `review-started`, `item-reviewed`, `item-advanced`, `head-recorded`, `session-ended`, `item-closed` |
 | Title, kind, criteria, verdicts, reviews | `rmap item show <id> --json`, fields `item`, `criterion_verdicts`, `pull_request.reviews` |
-| `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status |
+| `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status, read at start and again at stop |
 | `<max>` in `<n>/<max> active` | `rmap list --json`, field `max_active` of the roadmap |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
 | The decision under `waiting` | `rmap decision propose --roadmap <roadmap> --item <build> --file - --json`, field `decision.id` |
