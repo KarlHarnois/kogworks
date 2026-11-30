@@ -3,6 +3,7 @@
 
 (use controller/runner ->send-request)
 (use controller/runner-adapter runner send-command-for)
+(use controller/log send-outcome)
 (use controller/log-notice ->item-notice)
 (use controller/log-report print-notice)
 
@@ -13,10 +14,13 @@
 
 (use controller/log-mark last-line later-line)
 (use controller/rules next-line subject)
-(use controller/process execute successful?)
+(use controller/process command-detail execute successful?)
 
 (export ->notice-route notice-route send-notices
         sent-notices)
+
+(def earlier-failure-reason
+  "an earlier message in this pass failed, so this one was not sent")
 
 (defstruct notice-route
   :repo string
@@ -69,9 +73,10 @@
 
 (defn announced (route sent action)
   (let (message (notice-message action)
-        mark (print-announcement route action message))
+        outcome (send-outcome-of route sent message)
+        mark (print-announcement route action message outcome))
     (->taken-notice :notice (->notice :action (clone action)
-                                      :delivery (delivery-of route sent message)
+                                      :delivery (send-outcome->delivery outcome)
                                       :seen-at (:now (:clock route))
                                       :told-at (:now (:clock route)))
                     :last-line mark)))
@@ -79,17 +84,19 @@
 (type print-announcement
   (fn ((ref notice-route)
        (ref waiting-action)
-       (ref string))
+       (ref string)
+       (ref send-outcome))
     last-line))
 
-(defn print-announcement (route action message)
+(defn print-announcement (route action message outcome)
   (match (:subject action)
     ((item id detail)
      (print-notice (:remote route)
                    (->item-notice :id (clone id)
                                   :action (clone action)
                                   :detail (clone detail)
-                                  :manager (clone (:manager route)))))
+                                  :manager (clone (:manager route))
+                                  :send (clone outcome))))
     (_ (print-notice-line message))))
 
 (defn repeated (route sent known)
@@ -119,9 +126,17 @@
     (stall-message known clock)))
 
 (defn delivery-of (route sent message)
+  (send-outcome->delivery (send-outcome-of route sent message)))
+
+(defn send-outcome-of (route sent message)
   (if (earlier-send-failed? sent)
-    delivery/undelivered
+    (send-outcome/failed (str earlier-failure-reason))
     (send-message route message)))
+
+(defn send-outcome->delivery (outcome)
+  (match outcome
+    (sent delivery/delivered)
+    ((failed _) delivery/undelivered)))
 
 (type earlier-send-failed?
   (fn ((ref (vec notice))) bool))
@@ -138,4 +153,5 @@
                                                   :message (clone message)))
         outcome (execute (as-str (:repo route)) command))
     (if (successful? outcome)
-      delivery/delivered delivery/undelivered)))
+      send-outcome/sent
+      (send-outcome/failed (command-detail outcome)))))

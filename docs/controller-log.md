@@ -199,7 +199,7 @@ Under `waiting` for an item whose action waits on the manager or the user, one s
 
 | Label | Value |
 |---|---|
-| `manager` | the action in words, then `· message sent to <manager session>` |
+| `manager` | the action in words, then `· message sent to <manager session>` when the send succeeded, or `· message to <manager session> failed: <reason>` when it failed |
 | `user` | `rmap item show <id>`, the command the person runs next |
 
 ```
@@ -207,7 +207,14 @@ Under `waiting` for an item whose action waits on the manager or the user, one s
           ╰─ manager      send fixes · message sent to kw-manager
 ```
 
-The controller prints this `waiting` line once, the first time it sends the notice for the action, and prints no other text for that notice. The text sent to the manager is unchanged. The line prints even when a `changes` line for the same item printed just before. A stall repeat, an undelivered message and a notice for a decision still print the bare notice text.
+The controller sends the notice to the manager first, then prints this `waiting` line once with the result of the send, and prints no other text for that notice. `<reason>` is the last line of the error from the runner's send command. When an earlier send in the same pass failed, the controller does not try this one, and `<reason>` reads `an earlier message in this pass failed, so this one was not sent`.
+
+```
+04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
+          ╰─ manager      send fixes · message to kw-manager failed: the manager is not at its prompt
+```
+
+The `user` sub-line does not say whether the send succeeded. The text sent to the manager is unchanged. The line prints even when a `changes` line for the same item printed just before. A stall repeat, an undelivered message and a notice for a decision still print the bare notice text.
 
 The track follows the item's status in `rmap`:
 
