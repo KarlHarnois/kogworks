@@ -10,6 +10,14 @@
 
 (def time-placeholder "HH:MM:SS")
 
+(def failing-next-call 3)
+
+(def raise-title
+  "Nitpicks never block a review, and the manager triages each")
+
+(def build-title
+  "Color the banner, time, item ID, tree and stop block in the controller log")
+
 (defstruct send-failure
   :failures int
   :error string)
@@ -26,6 +34,22 @@
     (assert (= (exit-code output) 0))
     (stderr-text output)))
 
+(defn repeat-stderr (fixture run failures)
+  (let (root (fake-root fixture run
+                        (->send-failure :failures failures
+                                        :error (str "the manager is not at its prompt")))
+        output (unwrap-ok (run-polling root 0)))
+    (assert (= (exit-code output) 1))
+    (stderr-text output)))
+
+(defn run-polling (root stall)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll")
+                       (str "0")
+                       (str "--stall")
+                       (str stall))))
+
 (defn colored-waiting-stderr (fixture run)
   (let (root (fake-root fixture run (no-send-failure))
         output (unwrap-ok (run-colored-once root)))
@@ -37,7 +61,8 @@
         settings (assoc (default-settings (fixture-text fixture)
                                           (clone empty-ready))
                         :manager-send-failures (:failures send-failure)
-                        :manager-send-error (clone (:error send-failure))))
+                        :manager-send-error (clone (:error send-failure))
+                        :stop-after failing-next-call))
     (unwrap-ok (prepare-repo (as-str root)))
     (unwrap-ok (write-fakes (as-str root) settings))
     root))
@@ -73,6 +98,12 @@
   (if (starts-with? line " ")
     (str line)
     (str time-placeholder (subs line time-width (len line)))))
+
+(defn item-head (id track title)
+  (str "HH:MM:SS  " id "  " track "waiting      " title))
+
+(defn sub-text (id branch label value)
+  (str "          " id "  " branch " " label value))
 
 (deftest prints-a-waiting-line-for-a-build-that-waits-on-the-manager
   (assert (= (lines-naming (waiting-stderr "next-waiting-manager" "build")
@@ -161,3 +192,106 @@
                     "Nitpicks never block a review, and the manager triages each")
                   (str "          rm-53c5  ╰─ user         "
                        "rmap decision show rm-53c5")))))
+
+(deftest prints-the-line-again-for-a-build-the-manager-must-fix
+  (assert (= (lines-naming (repeat-stderr "next-waiting-manager"
+                                          "repeat-build" 0)
+                           "rm-19f3")
+             (vec (item-head "rm-19f3"
+                             "build ✓ review ↺ merge ○  "
+                             build-title)
+                  (sub-text "rm-19f3" "╰─" "manager      "
+                            "send fixes · message sent to fake-manager")
+                  (item-head "rm-19f3"
+                             "build ✓ review ↺ merge ○  "
+                             build-title)
+                  (sub-text "rm-19f3" "╰─" "manager      "
+                            "send fixes · waiting 0m · message sent again to fake-manager")))))
+
+(deftest prints-not-delivered-on-a-repeat-the-manager-did-not-get
+  (assert
+    (= (lines-naming (repeat-stderr "next-waiting-manager"
+                                    "repeat-undelivered" 2)
+                     "rm-19f3")
+       (vec
+         (item-head "rm-19f3" "build ✓ review ↺ merge ○  "
+                    build-title)
+         (sub-text "rm-19f3" "╰─" "manager      "
+                   "send fixes · message to fake-manager failed: an earlier message in this pass failed, so this one was not sent")
+         (item-head "rm-19f3" "build ✓ review ↺ merge ○  "
+                    build-title)
+         (sub-text "rm-19f3" "╰─" "manager      "
+                   "send fixes · waiting 0m · message not delivered to fake-manager")))))
+
+(deftest prints-the-line-again-for-a-decision-the-manager-must-raise
+  (assert (= (lines-naming (repeat-stderr "next-decision-raise"
+                                          "repeat-raise" 0)
+                           "rm-53c5")
+             (vec (item-head "rm-53c5"
+                             "raise ▸ decide ○          "
+                             raise-title)
+                  (sub-text "rm-53c5" "╰─" "manager      "
+                            "raise · message sent to fake-manager")
+                  (item-head "rm-53c5"
+                             "raise ▸ decide ○          "
+                             raise-title)
+                  (sub-text "rm-53c5" "╰─" "manager      "
+                            "raise · waiting 0m · message sent again to fake-manager")))))
+
+(deftest prints-not-delivered-on-a-raise-repeat-the-manager-did-not-get
+  (assert (= (lines-naming (repeat-stderr "next-decision-raise"
+                                          "repeat-raise-undelivered"
+                                          2)
+                           "rm-53c5")
+             (vec (item-head "rm-53c5"
+                             "raise ▸ decide ○          "
+                             raise-title)
+                  (sub-text "rm-53c5" "╰─" "manager      "
+                            "raise · message to fake-manager failed: the manager is not at its prompt")
+                  (item-head "rm-53c5"
+                             "raise ▸ decide ○          "
+                             raise-title)
+                  (sub-text "rm-53c5" "╰─" "manager      "
+                            "raise · waiting 0m · message not delivered to fake-manager")))))
+
+(deftest prints-the-line-again-for-a-decision-the-owner-must-settle
+  (assert
+    (= (lines-naming (repeat-stderr "next-decision-decide" "repeat-decide" 0)
+                     "rm-53c5")
+       (vec
+         (item-head "rm-53c5" "raise ✓ decide ▸          "
+                    raise-title)
+         (sub-text "rm-53c5" "╰─" "user         "
+                   "rmap decision show rm-53c5")
+         (item-head "rm-53c5" "raise ✓ decide ▸          "
+                    raise-title)
+         (sub-text "rm-53c5" "╰─" "user         "
+                   "rmap decision show rm-53c5 · waiting 0m")))))
+
+(deftest adds-a-manager-sub-line-when-a-decide-notice-is-not-delivered
+  (assert (= (lines-naming (repeat-stderr "next-decision-decide"
+                                          "repeat-decide-undelivered"
+                                          2)
+                           "rm-53c5")
+             (vec (item-head "rm-53c5"
+                             "raise ✓ decide ▸          "
+                             raise-title)
+                  (sub-text "rm-53c5" "├─" "user         "
+                            "rmap decision show rm-53c5")
+                  (sub-text "rm-53c5" "╰─" "manager      "
+                            "message not delivered to fake-manager")
+                  (item-head "rm-53c5"
+                             "raise ✓ decide ▸          "
+                             raise-title)
+                  (sub-text "rm-53c5" "├─" "user         "
+                            "rmap decision show rm-53c5 · waiting 0m")
+                  (sub-text "rm-53c5" "╰─" "manager      "
+                            "message not delivered to fake-manager")))))
+
+(deftest prints-nothing-for-a-resend-before-the-stall-time
+  (let (root (fake-root "next-decision-raise" "resend-quiet"
+                        (one-send-failure "the manager is not at its prompt"))
+        output (unwrap-ok (run-polling root 900)))
+    (assert (= (exit-code output) 1))
+    (assert (= (len (lines-naming (stderr-text output) "rm-53c5"))
+               2))))
