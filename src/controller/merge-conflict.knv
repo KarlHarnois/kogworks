@@ -1,0 +1,113 @@
+(module
+  "Updates a pull request branch that conflicts with its base, or sends the build back to its worker when the update fails.")
+
+(use controller/failure controller-error merge-error)
+
+(use controller/merge-commands fixing-command
+                               record-head-command
+                               update-branch-command)
+
+(use controller/merge-retry execute-github)
+(use controller/merge-state merge-state read-merge-state)
+
+(use controller/merge-target ->hand-back
+                             merge-command-failure
+                             merge-event merge-settings
+                             merge-target report-event)
+
+(use controller/process command-detail execute successful?)
+(use controller/runner ->send-request)
+(use controller/runner-adapter runner send-command-for)
+
+(export resolve-conflict)
+
+(defstruct branch-conflict
+  :base string
+  :code int
+  :detail string)
+
+(type resolve-conflict
+  (fn ((ref str)
+       runner
+       (ref merge-settings)
+       (ref string)
+       (ref merge-target)
+       (ref merge-state))
+    (result unit controller-error)))
+
+(defn resolve-conflict (repo runner settings item target state)
+  (let (command (update-branch-command (:pull-request target))
+        outcome (execute-github repo command
+                                (:retry-delay-seconds settings)))
+    (if (successful? outcome)
+      (record-updated-head repo settings item target)
+      (hand-back repo runner settings item target
+                 (->branch-conflict :base (clone (:base state))
+                                    :code (:code outcome)
+                                    :detail (command-detail outcome))))))
+
+(defn record-updated-head (repo settings item target)
+  (let-try (state (read-merge-state repo settings item target))
+    (if (= (:head state) (:head target))
+      (ok (do))
+      (run-step repo item
+                (record-head-command item (:head state))))))
+
+(type hand-back
+  (fn ((ref str)
+       runner
+       (ref merge-settings)
+       (ref string)
+       (ref merge-target)
+       branch-conflict)
+    (result unit controller-error)))
+
+(defn hand-back (repo runner settings item target conflict)
+  (match (clone (:session target))
+    (none (err (no-worker-error item)))
+    ((some worker)
+     (send-back repo runner settings item target conflict worker))))
+
+(defn send-back (repo runner settings item target conflict worker)
+  (let-try (_ (run-step repo item
+                        (send-command-for
+                          runner
+                          (->send-request
+                            :session (clone worker)
+                            :message (rebase-message item target conflict))))
+            _ (run-step repo item (fixing-command item)))
+    (do
+      (report-event settings
+                    (merge-event/sent-back (->hand-back :base (clone (:base conflict))
+                                                        :session worker))
+                    target)
+      (ok (do)))))
+
+(defn run-step (repo item command)
+  (let (outcome (execute repo command))
+    (if (successful? outcome)
+      (ok (do))
+      (err (merge-command-failure item command outcome)))))
+
+(defn rebase-message (item target conflict)
+  (str "rebase: " item ": PR "
+       (:pull-request target)
+       " has merge conflicts and `gh pr update-branch "
+       (:pull-request target)
+       "` exited "
+       (:code conflict)
+       (detail-suffix (:detail conflict))
+       ". Rebase the pull request branch on "
+       (:base conflict)
+       ", push it, and record"
+       " a fixed report with the new head. A fresh review is needed"
+       " at the new head."))
+
+(defn detail-suffix (detail)
+  (if (empty? detail)
+    (str)
+    (str ": " detail)))
+
+(defn no-worker-error (item)
+  (controller-error/merge-failed (merge-error/settings-refused (clone item)
+                                                               (str "the item has no worker session to rebase"))))
