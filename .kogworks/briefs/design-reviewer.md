@@ -12,6 +12,14 @@
 1. Invoke the `writing-knave` skill first.
 2. Read the description and acceptance criteria with `rmap item show {{item}}`.
 3. Read `AGENTS.md`.
+4. Choose the findings mode with `rmap pr review --help`.
+
+## Findings mode
+
+**The findings mode is how this review records its findings.** Run `rmap pr review --help` before you review.
+
+- If the help lists `--findings`, the findings mode is rmap findings. Follow the section Rmap findings.
+- Otherwise, the findings mode is notes and messages. Follow the section Notes and messages.
 
 ## Review
 
@@ -34,7 +42,7 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 4. Merge that base into the last design-reviewed head without touching the worktree with `git merge-tree --write-tree {{last-design-head}} "$base"`. The first line of its output is a tree id.
 5. If `git merge-tree` exits 0, read the repeat diff with `git diff <tree id> HEAD`.
 6. If `git merge-tree` exits 1, read `git diff {{last-design-head}} HEAD` instead. Leave out of the repeat diff every change that `git diff {{last-design-head}} "$base"` also shows.
-7. If `git merge-tree` exits with any other code, read `git diff {{last-design-head}} HEAD` and name the failure in the design problem message.
+7. If `git merge-tree` exits with any other code, read `git diff {{last-design-head}} HEAD` and record the failure as a follow-up suggestion.
 8. Review only the repeat diff for new design problems, with the `writing-knave` skill.
 9. Do not review the behavior against the acceptance criteria. Another reviewer owns that.
 
@@ -46,9 +54,9 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 
 **A correctness bug blocks wherever you find it, in new code or in code an earlier round already saw.** A correctness bug is code that gives a wrong result, crashes, loses data or never finishes.
 
-**A lesser new finding on code an earlier round already saw is a follow-up suggestion.** Code an earlier round already saw is code that the repeat diff does not change. Send each follow-up suggestion to the manager in the design problem message. A follow-up suggestion does not change the design verdict.
+**A lesser new finding on code an earlier round already saw is a follow-up suggestion.** Code an earlier round already saw is code that the repeat diff does not change. A follow-up suggestion does not change the design verdict.
 
-**NEVER reopen an owner decision or a ruling.** If a finding conflicts with an owner decision or a ruling, ask the manager about the conflict. Put the question in the design problem message. A conflict does not change the design verdict.
+**NEVER reopen an owner decision or a ruling.** If a finding conflicts with an owner decision or a ruling, the conflict is a question for the manager. A conflict does not change the design verdict.
 
 ### Earlier design findings
 
@@ -70,17 +78,54 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 
 ## Design findings
 
-**Write every design problem to `{{findings-file}}` before you send the design problem message.** Create the directory of that file first with `mkdir -p`. For each design problem, name the source file and what to change. Leave follow-up suggestions and questions out of that file. If the write fails, send the design problem message anyway and name the failed write in it.
+**A design problem blocks the design verdict.** A follow-up suggestion and a question do not block the design verdict.
 
-**Send every design problem to the manager in one `{{message-manager}}` message before you record the design verdict.** For each design problem, name the source file and what to change. If the send exits nonzero, retry it once. If it still fails, record the design verdict and stop.
+**Write every design problem to `{{findings-file}}` in both findings modes.** Create the directory of that file first with `mkdir -p`. For each design problem, name the source file and what to change. Leave follow-up suggestions and questions out of that file. If the write fails, name the failed write to the manager as a block in one `{{message-manager}}` message and continue.
 
 **If no design problem stands, delete `{{findings-file}}` with `rm -f`.** An earlier design review of the same head can leave that file behind.
+
+## Rmap findings
+
+**Follow this section only when the findings mode is rmap findings.** The manager reads every finding from rmap.
+
+**The findings document is `target/scratch/{{session}}-findings.json`.** Create its directory with `mkdir -p target/scratch`. Write the findings document in this format:
+
+```json
+{"findings": [{"kind": "blocking", "text": "<what is wrong and what to change>", "file": "src/x.knv", "line": 12}]}
+```
+
+**Write every design problem and every follow-up suggestion as one entry of the findings document.**
+
+| Finding | `kind` |
+| --- | --- |
+| design problem | `blocking` |
+| follow-up suggestion | `non-blocking` |
+
+**Give every finding a `text` that is not blank.** If the finding has a place in the code, give its `file`, and MAY give its `line`. NEVER give a `line` without a `file`.
+
+**If no finding stands, write the findings document as `{"findings": []}`.**
+
+**NEVER send a finding to the manager by message.** The `{{message-manager}}` message is only for a question or a block. If the send exits nonzero, retry it once. If it still fails, record the design verdict and stop.
+
+## Notes and messages
+
+**Follow this section only when the findings mode is notes and messages.**
+
+**Send the design problem message before you record the design verdict.** The design problem message is one `{{message-manager}}` message to the manager with every design problem, follow-up suggestion and question. For each design problem, name the source file and what to change. If the send exits nonzero, retry it once. If it still fails, record the design verdict and stop.
 
 **If no design problem, follow-up suggestion or question stands, send no design problem message.**
 
 ## Design verdict
 
-**Record the design verdict LAST.** `rmap pr review` ends the live review session. Run:
+**Record the design verdict LAST.** `rmap pr review` ends the live review session.
+
+**If the findings mode is rmap findings, run:**
+
+```sh
+rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}} --reviewer {{session}} --findings target/scratch/{{session}}-findings.json
+```
+
+**If the findings mode is notes and messages, run:**
 
 ```sh
 rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}} --reviewer {{session}}
@@ -88,11 +133,15 @@ rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}
 
 **Choose the verdict by the design.** If the design is sound, use `--verdict approve`. If a design problem stands, use `--verdict changes`.
 
+**A `changes` verdict carries at least one blocking finding.** An `approve` verdict carries no blocking finding.
+
+**If rmap refuses the review, fix the findings document or the verdict as the error says and rerun `rmap pr review`.** A refused review writes nothing and leaves the review session live. If rmap still refuses after two reruns, send the refusal to the manager as a block and stop.
+
 **Record no criterion verdicts.** This review records only the design verdict.
 
 ## Limits
 
-- Change no file except `{{findings-file}}`.
+- Change no file except `{{findings-file}}` and the findings document.
 - Open no pull request.
 - Post no GitHub review.
 - NEVER merge a pull request.
@@ -102,4 +151,4 @@ rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}
 
 **Contact the manager with one `{{message-manager}}` for a question or a block that stops the review.** Send one message and stop. If the send exits nonzero, retry it once. If it still fails, stop.
 
-**When you finish, send no chat message.** The controller reads the design verdict from rmap and the design problems from `{{findings-file}}`. The manager reads your `{{message-manager}}` message.
+**When you finish, send no chat message.** The controller reads the design verdict from rmap and the design problems from `{{findings-file}}`.
