@@ -238,7 +238,7 @@ The controller sends the notice to the manager first, then prints this `waiting`
 
 The `user` sub-line does not say whether the send succeeded. The text sent to the manager is unchanged. The line prints even when a `changes` line for the same item printed just before. A stall repeat and an undelivered message still print the bare notice text.
 
-For a decision, the ID column holds the decision's ID and the title is the decision's title. The track shows `raise ▸ decide ○` while the manager must put the decision to the owner, and `raise ✓ decide ▸` while the owner must settle it:
+For a decision, the ID column holds the decision's ID and the title is the decision's title, or its ID when `rmap next` gives no title. The track shows `raise ▸ decide ○` while the manager must put the decision to the owner, and `raise ✓ decide ▸` while the owner must settle it:
 
 ```
 05:38:40  rm-4ea7  raise ▸ decide ○          waiting      Nitpicks never block a review, and the manager triages each
