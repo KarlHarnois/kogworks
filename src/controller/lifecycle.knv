@@ -52,11 +52,6 @@
   changes
   approved)
 
-(defenum running-update
-  (set running-status)
-  remove
-  keep)
-
 (defn empty-progress ()
   (starting-progress 0 none (vec)))
 
@@ -134,12 +129,12 @@
     ((abandoned item _session) (abandoned-line time log-item))
     ((closed item status) (closed-line time status log-item))))
 
-(defn advance-progress (progress change line)
+(defn advance-progress (progress change log-item)
   (-> progress
       (advance-fixing change)
       (advance-review change)
       (advance-close change)
-      (advance-running change line)))
+      (advance-running change log-item)))
 
 (type report-event
   (fn (event-report (ref str) (ref item-event))
@@ -154,9 +149,10 @@
                          (fixing-round-for progress change)
                          change
                          (:item event)))
-    (->event-report :lines (add-line (clone (:lines report))
-                                     (clone line))
-                    :progress (advance-progress (clone progress) change line))))
+    (->event-report
+      :lines (add-line (clone (:lines report))
+                       (clone line))
+      :progress (advance-progress (clone progress) change (:item event)))))
 
 (defn add-line (lines line)
   (match line
@@ -379,70 +375,71 @@
     log-progress))
 
 (defn close-progress (progress item status)
+  (let (counted (count-close progress status))
+    (assoc counted
+           :running (remove-running (:running counted) item))))
+
+(type count-close
+  (fn (log-progress (ref closed-status)) log-progress))
+
+(defn count-close (progress status)
   (match status
-    (closed-status/merged
-      (let (running (remove-running (:running progress) item))
-        (assoc (update progress :merged inc) :running running)))
-    (accepted (let (running (remove-running (:running progress) item))
-                (assoc (update progress :accepted inc) :running running)))
+    (closed-status/merged (update progress :merged inc))
+    (accepted (update progress :accepted inc))
     (other progress)))
 
 (type advance-running
-  (fn (log-progress (ref lifecycle-change) (option item-line))
+  (fn (log-progress (ref lifecycle-change) (ref log-item))
     log-progress))
 
-(defn advance-running (progress change line)
-  (apply-running-update progress
-                        (event-item-id change)
-                        (event-running-update change line)))
-
-(type apply-running-update
-  (fn (log-progress (ref string) running-update) log-progress))
-
-(defn apply-running-update (progress item update)
-  (match update
-    ((set status)
+(defn advance-running (progress change log-item)
+  (match (running-status-of change log-item)
+    ((some status)
      (assoc progress
-            :running (set-running (:running progress) item status)))
-    (remove (assoc progress
-                   :running (remove-running (:running progress) item)))
-    (keep progress)))
+            :running (set-running (:running progress)
+                                  (event-item-id change)
+                                  status)))
+    (none progress)))
 
-(defn event-running-update (change line)
+(defn running-status-of (change log-item)
   (match change
-    ((reported item status)
-     (reported-running-update status line))
-    ((closed item _status) running-update/remove)
-    (_ (line-running-update line))))
+    ((claimed _) (some (claim-running-status (:kind log-item))))
+    ((reported _ status)
+     (some (reported-running-status status)))
+    ((review-started _) (some (review-running-status log-item)))
+    ((reviewed _ verdict) (verdict-running-status verdict))
+    ((advanced _ status)
+     (some (advanced-running-status status)))
+    ((head-recorded _) (some running-status/new-head))
+    ((abandoned _ _) (some running-status/abandoned))
+    ((closed _ _) none)))
 
-(defn reported-running-update (status line)
+(defn claim-running-status (kind)
+  (match kind
+    (build running-status/building)
+    (research running-status/researching)
+    (design running-status/designing)
+    (_ running-status/working)))
+
+(defn reported-running-status (status)
   (match status
-    (reported-status/in-review (running-update/set running-status/reviewing))
-    (reported (line-running-update line))))
+    (reported-status/reported running-status/reported)
+    (in-review running-status/reviewing)))
 
-(defn line-running-update (line)
-  (match line
-    (none running-update/keep)
-    ((some item-line)
-     (status-running-update (:status item-line)))))
+(defn review-running-status (log-item)
+  (match (:approval log-item)
+    (merge-approval/approved running-status/verifying)
+    (merge-approval/not-approved running-status/reviewing)))
 
-(defn status-running-update (status)
+(defn verdict-running-status (verdict)
+  (match verdict
+    (review-verdict/changes (some running-status/changes))
+    (approve none)))
+
+(defn advanced-running-status (status)
   (match status
-    (building (running-update/set running-status/building))
-    (researching (running-update/set running-status/researching))
-    (designing (running-update/set running-status/designing))
-    (working (running-update/set running-status/working))
-    (reviewing (running-update/set running-status/reviewing))
-    (verifying (running-update/set running-status/verifying))
-    (changes (running-update/set running-status/changes))
-    ((fixing _round) (running-update/set running-status/fixing))
-    (new-head (running-update/set running-status/new-head))
-    (abandoned (running-update/set running-status/abandoned))
-    (merging (running-update/set running-status/merging))
-    (reported (running-update/set running-status/reported))
-    ((merged _number) running-update/remove)
-    (accepted running-update/remove)
-    (_ running-update/keep)))
+    (advanced-status/fixing running-status/fixing)
+    (merging running-status/merging)))
 
 (defn remove-running (running item)
   (keep-running (clone running) item 0 (vec)))
