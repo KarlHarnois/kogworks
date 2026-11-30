@@ -2,18 +2,24 @@
   "Defines the roles form of a factory.")
 
 (use code bool-not empty? fail first keyword-name keyword?
-          list list? nth prepend rest symbol symbol-name
-          symbol? value-eq)
+          list list? prepend rest string symbol symbol-name
+          symbol?)
+
+(use factory/keys after-key key-present? key-value
+                  member-name?)
 
 (use factory/types ->role role-name)
 (use prelude/macros template)
 
 (export roles)
 
+(def role-key-names (list "agent" "skill" "brief"))
+
 (defmacro roles (clause ...)
   "Builds a vector of roles from role clauses, as in
   `(roles (worker :agent \"opencode\" :skill \"writing-knave\" :brief \"brief.md\"))`.
-  A clause may leave out `:skill` and its value.
+  A clause may leave out `:skill`. A clause that leaves out `:brief` gets
+  the brief `.kogworks/briefs/<role name>.md`.
   The `:agent` value is the runner's name for an agent."
   (template (vec (splice (role-forms clause)))))
 
@@ -25,59 +31,110 @@
 
 (defn role-form (clause)
   (check-role-clause clause)
-  (if (skilled-clause? clause)
-    (skilled-role-form clause)
-    (unskilled-role-form clause)))
+  (let (name (first clause)
+        agent (role-value clause "agent")
+        brief (brief-value clause))
+    (template (->role :name (unquote (role-name-symbol name))
+                      :agent (str (unquote agent))
+                      :skill (unquote (skill-form clause))
+                      :brief (str (unquote brief))))))
 
-(defn skilled-role-form (clause)
-  (template (->role :name (unquote (role-name-symbol (first clause)))
-                    :agent (str (unquote (nth clause 2)))
-                    :skill (some (str (unquote (nth clause 4))))
-                    :brief (str (unquote (nth clause 6))))))
+(defn skill-form (clause)
+  (if (key-present? (rest clause) "skill")
+    (template (some (str (unquote (role-value clause "skill")))))
+    (template none)))
 
-(defn unskilled-role-form (clause)
-  (template (->role :name (unquote (role-name-symbol (first clause)))
-                    :agent (str (unquote (nth clause 2)))
-                    :skill none
-                    :brief (str (unquote (nth clause 4))))))
+(defn brief-value (clause)
+  (if (key-present? (rest clause) "brief")
+    (role-value clause "brief")
+    (default-brief (first clause))))
+
+(defn default-brief (name)
+  (string ".kogworks/briefs/" (symbol-name name) ".md"))
+
+(defn role-value (clause key)
+  (let (found (key-value (rest clause) key))
+    (if (empty? found)
+      (missing-role-key (first clause) clause key)
+      (first found))))
 
 (defn check-role-clause (clause)
   (cond
     ((bool-not (list? clause)) (malformed-role-clause clause))
+    ((empty? clause) (malformed-role-clause clause))
     ((bool-not (symbol? (first clause)))
      (malformed-role-clause clause))
-    ((skilled-clause? clause) (do))
-    ((unskilled-clause? clause) (do))
-    (else (malformed-role-clause clause))))
+    (else (check-role-keys (rest clause) (first clause) clause))))
 
-(defn skilled-clause? (clause)
-  (keys-named? clause (list "agent" "skill" "brief")))
-
-(defn unskilled-clause? (clause)
-  (keys-named? clause (list "agent" "brief")))
-
-(defn keys-named? (clause names)
-  (keys-named-from? (rest clause) names))
-
-(defn keys-named-from? (parts names)
+(defn check-role-keys (parts role clause)
   (cond
-    ((empty? names) (empty? parts))
-    ((empty? parts) false)
-    ((empty? (rest parts)) false)
-    ((key-named? (first parts) (first names))
-     (keys-named-from? (rest (rest parts))
-                       (rest names)))
-    (else false)))
+    ((empty? parts) (check-role-complete role clause))
+    ((bool-not (keyword? (first parts)))
+     (malformed-role-clause clause))
+    (else (check-role-key parts role)
+          (check-role-keys (after-key parts) role clause))))
 
-(defn key-named? (part name)
-  (if (keyword? part)
-    (value-eq (keyword-name part) name)
-    false))
+(defn check-role-key (parts role)
+  (let (form (first parts)
+        key (keyword-name form))
+    (check-known-role-key form role key)
+    (check-repeated-role-key form role key (after-key parts))
+    (check-role-key-value form role key parts)))
+
+(defn check-known-role-key (form role key)
+  (if (known-role-key? key)
+    (do)
+    (unknown-role-key form role key)))
+
+(defn known-role-key? (key)
+  (member-name? role-key-names key))
+
+(defn unknown-role-key (form role key)
+  (fail (string "role `"
+                (symbol-name role)
+                "` does not know `:" key
+                "`; write `:agent`, `:skill` or `:brief`")
+    form
+    (string "remove `:" key "`, or correct its spelling")))
+
+(defn check-repeated-role-key (form role key parts)
+  (if (key-present? parts key)
+    (repeated-role-key-failure form role key)
+    (do)))
+
+(defn repeated-role-key-failure (form role key)
+  (fail (string "role `"
+                (symbol-name role)
+                "` writes `:" key "` twice")
+    form
+    (string "keep one `:" key "` in the role clause")))
+
+(defn check-role-key-value (form role key parts)
+  (if (empty? (key-value parts key))
+    (missing-role-value form role key)
+    (do)))
+
+(defn missing-role-value (form role key)
+  (fail (string "role `"
+                (symbol-name role)
+                "` needs a value after `:" key "`")
+    form
+    (string "write `:" key " value` in the role clause")))
+
+(defn check-role-complete (role clause)
+  (if (key-present? (rest clause) "agent")
+    (do)
+    (missing-role-key role clause "agent")))
+
+(defn missing-role-key (role clause key)
+  (fail (string "role `" (symbol-name role) "` needs `:" key "`")
+    clause
+    (string "write `:" key " value` in the role clause")))
 
 (defn malformed-role-clause (clause)
   (fail "a role clause is `(name :agent ... :skill ... :brief ...)`"
     clause
-    "write the role name, then `:agent`, `:skill` and `:brief`, each before its value; `:skill` may be left out"))
+    "write the role name, then `:agent`, `:skill` and `:brief`, each before its value; `:skill` and `:brief` may be left out"))
 
 (defn role-name-symbol (name)
   (symbol (quote role-name) "role-name/" (symbol-name name)))
