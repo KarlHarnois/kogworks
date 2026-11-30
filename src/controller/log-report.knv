@@ -1,9 +1,10 @@
 (module
   "Prints the controller log lines to standard error.")
 
-(use controller/events advanced-status event-entry
-                       event-error event-error->message
-                       event-log fixing-baselines latest-id
+(use controller/events advanced-status changes-verdict?
+                       event-entry event-error
+                       event-error->message event-log
+                       fixing-baselines latest-id
                        lifecycle-change parse-event-log
                        roadmap-id-of roadmap-lookup
                        skipped-after skipped-event->message)
@@ -45,6 +46,10 @@
 
 (use controller/review raised-stop review-approval
                        review-mode)
+
+(use controller/review-evidence evidence-error->message
+                                parse-review-evidence
+                                review-evidence-read)
 
 (use controller/merge-commands show-command)
 (use controller/rules item-kind item-kind-of)
@@ -368,13 +373,20 @@
 (defn item-event-for (repo items entries entry)
   (let (change (:change entry)
         item (event-item-id change))
-    (match (find-item items item)
-      ((some found)
-       (->item-event :change (clone change)
-                     :at (:at entry)
-                     :item (entry-log-item found entries entry)
-                     :read-error none))
+    (match (listed-log-item items entries entry)
+      ((some found) (listed-item-event repo found entry))
       (none (shown-item-event repo item entry)))))
+
+(type listed-log-item
+  (fn ((ref (vec log-item))
+       (ref (vec event-entry))
+       (ref event-entry))
+    (option log-item)))
+
+(defn listed-log-item (items entries entry)
+  (match (find-item items (event-item-id (:change entry)))
+    ((some found) (some (entry-log-item found entries entry)))
+    (none none)))
 
 (type entry-log-item
   (fn ((ref log-item)
@@ -422,18 +434,102 @@
         (map (fn (entry) (:id entry)))
         min)))
 
+(type listed-item-event
+  (fn ((ref str) log-item (ref event-entry))
+    item-event))
+
+(defn listed-item-event (repo found entry)
+  (let (evidence (listed-evidence repo (ref found) (:change entry)))
+    (->item-event :change (clone (:change entry))
+                  :at (:at entry)
+                  :item found
+                  :read-error none
+                  :evidence evidence)))
+
+(type listed-evidence
+  (fn ((ref str)
+       (ref log-item)
+       (ref lifecycle-change))
+    review-evidence-read))
+
+(defn listed-evidence (repo found change)
+  (if (needs-evidence? change found)
+    (read-evidence repo (:id found))
+    review-evidence-read/not-read))
+
+(defn read-evidence (repo item)
+  (match (show-item-document repo item)
+    ((ok document) (evidence-of document))
+    ((err failure)
+     (review-evidence-read/unreadable (item-read-error->message failure)))))
+
+(type shown-item-event
+  (fn ((ref str)
+       (ref string)
+       (ref event-entry))
+    item-event))
+
 (defn shown-item-event (repo item entry)
-  (match (show-log-item repo item)
-    ((ok log-item)
-     (->item-event :change (clone (:change entry))
-                   :at (:at entry)
-                   :item log-item
-                   :read-error none))
+  (match (show-item-document repo item)
+    ((ok document) (document-item-event item entry document))
     ((err failure)
      (->item-event :change (clone (:change entry))
                    :at (:at entry)
                    :item (fallback-log-item (str item))
-                   :read-error (some (item-read-error->message failure))))))
+                   :read-error (some (item-read-error->message failure))
+                   :evidence review-evidence-read/not-read))))
+
+(type document-item-event
+  (fn ((ref string)
+       (ref event-entry)
+       (ref json))
+    item-event))
+
+(defn document-item-event (item entry document)
+  (let (log-item (log-item-of-document (str item) document)
+        evidence (document-evidence (:change entry) (ref log-item) document))
+    (->item-event :change (clone (:change entry))
+                  :at (:at entry)
+                  :item log-item
+                  :read-error none
+                  :evidence evidence)))
+
+(type document-evidence
+  (fn ((ref lifecycle-change)
+       (ref log-item)
+       (ref json))
+    review-evidence-read))
+
+(defn document-evidence (change log-item document)
+  (if (needs-evidence? change log-item)
+    (evidence-of document)
+    review-evidence-read/not-read))
+
+(type needs-evidence?
+  (fn ((ref lifecycle-change) (ref log-item))
+    bool))
+
+(defn needs-evidence? (change log-item)
+  (match change
+    ((lifecycle-change/reviewed _ verdict _)
+     (changes-verdict? verdict))
+    ((advanced _ status) (fixing-status? status))
+    ((review-started _ _) (approved? (:approval log-item)))
+    (_ false)))
+
+(defn fixing-status? (status)
+  (match status (advanced-status/fixing true) (merging false)))
+
+(defn approved? (approval)
+  (match approval
+    (merge-approval/approved true)
+    (not-approved false)))
+
+(defn evidence-of (document)
+  (match (parse-review-evidence document)
+    ((ok evidence) (review-evidence-read/read evidence))
+    ((err failure)
+     (review-evidence-read/unreadable (evidence-error->message failure)))))
 
 (defn item-read-error->message (failure)
   (match failure
@@ -503,21 +599,24 @@
     ((err _) none)))
 
 (defn show-log-item (repo item)
+  (map-ok (show-item-document repo item)
+    (fn (document)
+      (log-item-of-document (str item) document))))
+
+(defn show-item-document (repo item)
   (let (command (show-command item)
         outcome (execute repo command))
     (if (successful? outcome)
-      (parse-log-item item (:stdout outcome) command)
+      (parse-item-document (:stdout outcome) command)
       (err (item-read-error/show-failed (clone (:label command))
                                         (:code outcome)
                                         (command-detail outcome))))))
 
-(defn parse-log-item (item text command)
-  (match (parse-json (as-str text))
-    ((ok document)
-     (ok (log-item-of-document (str item) document)))
-    ((err cause)
-     (err (item-read-error/invalid-item (clone (:label command))
-                                        (json-error->message cause))))))
+(defn parse-item-document (text command)
+  (map-err (parse-json (as-str text))
+    (fn (cause)
+      (item-read-error/invalid-item (clone (:label command))
+                                    (json-error->message cause)))))
 
 (defn log-item-of-document (item document)
   (match (json-field document "item")

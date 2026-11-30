@@ -16,6 +16,13 @@
                              merge-approval)
 
 (use controller/review review-mode)
+(use controller/review-evidence review-evidence-read)
+
+(use controller/review-reasons abandoned-reasons
+                               changes-reasons
+                               fixing-reasons
+                               verifying-reasons)
+
 (use controller/rules item-kind)
 
 (export ->item-event ->item-review ->log-progress
@@ -37,7 +44,8 @@
   :change lifecycle-change
   :at (option int)
   :item log-item
-  :read-error (option string))
+  :read-error (option string)
+  :evidence review-evidence-read)
 
 (defstruct event-report
   :lines (vec item-line)
@@ -123,7 +131,7 @@
     ((claimed item) (str item))
     ((reported item _status) (str item))
     ((review-started item _session) (str item))
-    ((reviewed item _verdict) (str item))
+    ((reviewed item _verdict _mark) (str item))
     ((advanced item _status) (str item))
     ((head-recorded item) (str item))
     ((abandoned item _session) (str item))
@@ -159,7 +167,7 @@
     ((reported item status)
      (reported-line time status log-item))
     ((review-started item _session) (review-line time log-item))
-    ((reviewed item verdict)
+    ((reviewed item verdict _mark)
      (reviewed-line time verdict log-item))
     ((advanced item status)
      (advanced-line time last-review fixing-round status
@@ -183,9 +191,55 @@
                          change
                          (:item event)))
     (->event-report :lines (add-line (clone (:lines report))
-                                     (with-read-error (clone line)
+                                     (with-read-error (with-reasons line event)
                                                       (:read-error event)))
                     :progress (advance-progress (clone progress) event))))
+
+(type with-reasons
+  (fn ((option item-line) (ref item-event))
+    (option item-line)))
+
+(defn with-reasons (line event)
+  (match line
+    (none none)
+    ((some found)
+     (let (reasons (line-reasons event))
+       (some (assoc found
+                    :sub-lines (with-sub-lines (clone (:sub-lines found))
+                                               (ref reasons))))))))
+
+(type with-sub-lines
+  (fn ((vec sub-line) (ref (vec sub-line)))
+    (vec sub-line)))
+
+(defn with-sub-lines (lines added)
+  (reduce added lines
+    (fn (joined line)
+      (do (push! joined (clone line)) joined))))
+
+(type line-reasons
+  (fn ((ref item-event)) (vec sub-line)))
+
+(defn line-reasons (event)
+  (match (:evidence event)
+    (not-read (unread-reasons (:change event)))
+    ((read evidence) (read-reasons (:change event) evidence))
+    ((unreadable message)
+     (vec (sub-line/error (clone message))))))
+
+(defn unread-reasons (change)
+  (match change
+    ((lifecycle-change/abandoned _ session)
+     (abandoned-reasons session))
+    (_ (vec))))
+
+(defn read-reasons (change evidence)
+  (match change
+    ((lifecycle-change/reviewed _ _ mark)
+     (changes-reasons evidence mark))
+    ((review-started _ _) (verifying-reasons evidence))
+    ((advanced _ _) (fixing-reasons evidence))
+    (_ (vec))))
 
 (type with-read-error
   (fn ((option item-line)
@@ -385,9 +439,12 @@
                                                                      item)))
     (merging progress)))
 
+(type advance-review
+  (fn (log-progress (ref lifecycle-change)) log-progress))
+
 (defn advance-review (progress change)
   (match change
-    ((reviewed item verdict)
+    ((reviewed item verdict _mark)
      (assoc progress
             :reviews (record-review (clone (:reviews progress)) item verdict)))
     (_ progress)))
@@ -457,7 +514,7 @@
      (some (reported-running-status status)))
     ((review-started _ _)
      (some (review-running-status log-item)))
-    ((reviewed _ verdict) (verdict-running-status verdict))
+    ((reviewed _ verdict _) (verdict-running-status verdict))
     ((advanced _ status)
      (some (advanced-running-status status)))
     ((head-recorded _) (head-running-status session))
@@ -482,7 +539,7 @@
   (match change
     ((review-started item session)
      (add-open-review open item session))
-    ((reviewed item _) (remove-first-review open item))
+    ((reviewed item _ _) (remove-first-review open item))
     ((abandoned _ session) (remove-review-session open session))
     ((closed item _) (remove-item-reviews open item))
     (_ (clone open))))

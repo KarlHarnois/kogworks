@@ -187,7 +187,7 @@ Under `changes`:
 | Label | Value |
 |---|---|
 | `criterion <n>` | the reviewer's note, for each criterion with the verdict `failed` |
-| `criteria` | `all <n> met on this head`, when no criterion failed |
+| `criteria` | when no criterion failed: `all <n> met on this head` when every criterion has a met verdict on the reviewed head, otherwise `<m> of <n> met on this head, <k> without a verdict` |
 | `reviewer` | the review session and the review kind |
 
 Under `verifying`: one `criterion <n>` line reading `no verdict on this head` for each criterion without a verdict, then `reviewer`.
