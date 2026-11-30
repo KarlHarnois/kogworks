@@ -48,7 +48,11 @@ A repeat design reviewer checks that the head fixed each earlier finding or that
 
 ## Merges
 
-The controller merges each approved pull request itself. It never arms GitHub auto-merge, so no pull request merges while the controller is stopped.
+The controller merges each approved pull request itself with the `gh-direct` merge method. It never arms GitHub auto-merge, so no pull request merges while the controller is stopped.
+
+Before a build moves to `merging`, the controller checks that the base branch has at least one required status check.
+
+You can stop the controller with Ctrl-C or SIGTERM at any moment. The controller prints the stop line alone and exits with 130 for SIGINT or 143 for SIGTERM. The next start reads each build in `merging` and continues from what GitHub and rmap show.
 
 On each pass, the controller reads every build in `merging` once. When GitHub reports a pull request ready, the controller runs `gh pr merge <n> --merge --match-head-commit <approved head>`. The controller merges at most one pull request in a pass. A pull request that is not ready waits for the next pass, up to `--merge-timeout`.
 
@@ -88,7 +92,7 @@ Until the owner accepts option 1 or 2, the controller holds the build and never 
 
 ## Stuck sessions
 
-The controller restarts a worker or reviewer session that stops on its turn, and nudges one that waits at its prompt on its turn. A worker session is on its turn when `rmap next` names it for a `work` or `fix` action. A reviewer session is on its turn when `rmap next` names it as the live session of a `review` action.
+The controller restarts a worker or reviewer session that stops on its turn, and nudges one that waits at its prompt on its turn. The controller starts a worker or reviewer session that ringleader does not list on its turn. A worker session is on its turn when `rmap next` names it for a `work` or `fix` action. A reviewer session is on its turn when `rmap next` names it as the live session of a `review` action.
 
 The controller checks the sessions at start, then once every `--session-check` seconds. The default is 300 seconds, because one listing can take 10 seconds. A pass between two checks does not list the sessions. Each check runs these commands:
 
@@ -107,8 +111,16 @@ At each check, the controller acts on each session on its turn by the state that
 | `working` | The controller leaves the session alone. |
 | `waiting` | The controller sends the session one prompt that says it is its turn and must continue or record its report, once the session has waited `--stall` seconds. |
 | `exited` or `stopped` | The controller runs `ringleader restart <name>`, then sends the session one prompt to continue its item and record its report. |
+| not listed, on a `work` or `review` turn | The controller runs `ringleader new` with the name rmap holds and the brief of the item and role. |
+| not listed, on a `fix` turn | The controller leaves the session alone. |
+
+A session is missing when ringleader does not list it. A worker goes missing when a controller stops between `rmap item claim` and the start of the worker. A reviewer goes missing when a controller stops between `rmap review start` and the start of the reviewer. The controller does not run `rmap item claim` or `rmap review start` again for a missing session.
+
+A missing worker gets the worker brief with the branch that rmap holds. A missing reviewer gets the brief of the review kind that `rmap item show --json` gives for its live review session, at the head that rmap holds. A `design` review gets the design reviewer brief. A `behavior` review gets the reviewer brief.
 
 The controller restarts a session at most 2 times in one turn. The third time the controller finds the session stuck, the controller sends the manager a notice and leaves the session.
+
+The controller starts a missing session at most 2 times in one turn. The third time the controller finds the session missing, the controller sends the manager a notice and leaves the session. Each start prints a `waiting` item line with the sub-line `started <session> · was missing`.
 
 The controller measures the wait from the first check that sees the session `waiting` on its turn. The default `--stall` is 900 seconds. A check that sees the session in another state ends the wait. A check that does not find the session in the runner's listing keeps the wait. The controller nudges a session at most 1 time in one turn. After the nudge, the wait starts again. If the session waits `--stall` seconds again, the controller sends the manager a notice and leaves the session.
 
@@ -124,9 +136,21 @@ A turn starts at one rmap event:
 
 While `rmap next` names the same turn, the count holds, even when the session works between two checks. The count starts over at the next turn, such as a second fix round.
 
-If `ringleader restart` or `ringleader send` fails, the controller sends the manager a notice and keeps running. A failed nudge counts as the nudge. If a notice to the manager fails, the controller logs the failure. The controller sends the notice again at the next check. If one of the commands of a check fails, the controller stops. If no repo has the `--repo` path, the controller stops.
+If `ringleader restart`, `ringleader new` or `ringleader send` fails, the controller sends the manager a notice and keeps running. A failed nudge counts as the nudge. If a notice to the manager fails, the controller logs the failure. The controller sends the notice again at the next check. If one of the commands of a check fails, the controller stops. If no repo has the `--repo` path, the controller stops.
 
-The controller does not restart, nudge or prompt a session that is off its turn.
+The controller does not restart, start, nudge or prompt a session that is off its turn.
+
+## Status
+
+`kogworks status` prints the progress of the factory's roadmap on one screen. The command prints these parts:
+
+- The number of merged or accepted items out of the items not dropped, and its percent rounded down.
+- Each active item with its status, priority and title. For a build, the line also holds the pull request number and its GitHub mergeable state: `mergeable`, `conflicting` or `unknown`.
+- Each proposed decision with its id and title.
+
+With `--target <item id>`, the command also prints the items the target still waits on and the longest chain among them. An item still waits on each item it reaches through dependencies that is not merged or accepted. The chain starts with the item that must finish first.
+
+The command runs only `rmap item list`, `rmap item show`, `rmap decision list` and `gh pr view`, so it changes nothing. If `gh pr view` fails, the mergeable state shows as `unknown` and the command still exits 0. If an `rmap` call fails, the command prints the error and exits 1.
 
 ## Usage
 
@@ -140,6 +164,7 @@ Commands:
   synth       Write factory.json from factory.knv
   check       Check factory.knv and factory.json
   apply       Set the roadmap's max active from the factory
+  status      Print the roadmap's progress on one screen
   help        Print the help of a command
 
 Options:
