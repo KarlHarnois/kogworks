@@ -1,16 +1,25 @@
 (module
   "Builds and fills the briefs that the factory points at.")
 
+(use controller/design-history design-round design-scope
+                               earlier-finding
+                               recorded-findings ruling)
+
 (use controller/failure brief-role controller-error)
 (use controller/process read-text-file)
 (use controller/rules item-kind)
 
 (export ->brief ->manager-values ->reviewer-values
         ->worker-values brief fill-brief manager-brief
-        manager-values reviewer-brief reviewer-values
-        worker-brief worker-values)
+        manager-values review-scope reviewer-brief
+        reviewer-values worker-brief worker-values)
 
 (def no-item (str "-"))
+
+(def no-findings-text
+  (str "No design problem was recorded for this head."))
+
+(def no-rulings-text (str "No ruling on this item."))
 
 (defenum section-state
   keeping
@@ -18,12 +27,14 @@
 
 (defenum line-marker
   (content string)
-  (begin worker-section)
-  (end worker-section))
+  (begin brief-section)
+  (end brief-section))
 
-(defenum worker-section
+(defenum brief-section
   build
-  report)
+  report
+  first-review
+  repeat-review)
 
 (defstruct manager-values
   :roadmap string
@@ -48,12 +59,17 @@
   :criteria string
   :base string
   :skill (option string)
-  :manager string)
+  :manager string
+  :review-scope review-scope)
+
+(defenum review-scope
+  behavior
+  (design design-scope))
 
 (defstruct brief
   :item string
   :role brief-role
-  :section (option worker-section)
+  :section (option brief-section)
   :placeholders (vec placeholder))
 
 (defstruct placeholder
@@ -81,8 +97,9 @@
 (defn reviewer-brief (values)
   (->brief :item (clone (:item values))
            :role brief-role/reviewer
-           :section none
-           :placeholders (reviewer-placeholders values)))
+           :section (review-section (:review-scope values))
+           :placeholders (with-scope (:review-scope values)
+                                     (reviewer-placeholders values))))
 
 (defn fill-brief (path values)
   (match (read-text-file path)
@@ -97,8 +114,18 @@
 
 (defn section-of (kind)
   (match kind
-    (item-kind/build worker-section/build)
-    (_ worker-section/report)))
+    (item-kind/build brief-section/build)
+    (_ brief-section/report)))
+
+(defn review-section (scope)
+  (match scope
+    (behavior none)
+    ((design found) (some (round-section (:round found))))))
+
+(defn round-section (round)
+  (match round
+    (first brief-section/first-review)
+    ((repeat _) brief-section/repeat-review)))
 
 (defn select-section (text section)
   (match section
@@ -149,11 +176,18 @@
 
 (defn line-marker-of (line)
   (match (trim (as-str line))
-    ("<!-- build -->" (line-marker/begin worker-section/build))
-    ("<!-- /build -->" (line-marker/end worker-section/build))
-    ("<!-- report -->"
-     (line-marker/begin worker-section/report))
-    ("<!-- /report -->" (line-marker/end worker-section/report))
+    ("<!-- build -->" (line-marker/begin brief-section/build))
+    ("<!-- /build -->" (line-marker/end brief-section/build))
+    ("<!-- report -->" (line-marker/begin brief-section/report))
+    ("<!-- /report -->" (line-marker/end brief-section/report))
+    ("<!-- first-review -->"
+     (line-marker/begin brief-section/first-review))
+    ("<!-- /first-review -->"
+     (line-marker/end brief-section/first-review))
+    ("<!-- repeat-review -->"
+     (line-marker/begin brief-section/repeat-review))
+    ("<!-- /repeat-review -->"
+     (line-marker/end brief-section/repeat-review))
     (_ (line-marker/content (clone line)))))
 
 (type manager-placeholders
@@ -206,6 +240,68 @@
                                   :value (clone (:base values)))
                    (->placeholder :token (str "{{manager}}")
                                   :value (clone (:manager values))))))
+
+(defn with-scope (scope placeholders)
+  (match scope
+    (behavior placeholders)
+    ((design found) (with-design found placeholders))))
+
+(defn with-design (scope placeholders)
+  (with-round (:round scope)
+              (appended placeholders
+                        (->placeholder :token (str "{{findings-file}}")
+                                       :value (clone (:findings-file scope))))))
+
+(defn with-round (round placeholders)
+  (match round
+    (first placeholders)
+    ((repeat history)
+     (-> placeholders
+         (appended (->placeholder :token (str "{{last-design-head}}")
+                                  :value (clone (:last-head history))))
+         (appended (->placeholder :token (str "{{design-findings}}")
+                                  :value (findings->text (:findings history))))
+         (appended (->placeholder :token (str "{{rulings}}")
+                                  :value (rulings->text (:rulings
+                                                          history))))))))
+
+(type findings->text
+  (fn ((ref (vec earlier-finding)))
+    string))
+
+(defn findings->text (findings)
+  (join (collect (map findings earlier-finding->text)) "\n\n"))
+
+(defn earlier-finding->text (finding)
+  (str "#### Design review `"
+       (:reviewer finding)
+       "` at `"
+       (:head finding)
+       "`\n\n"
+       (recorded-findings->text (:findings finding))))
+
+(defn recorded-findings->text (findings)
+  (match findings
+    ((recorded text) (clone text))
+    (none-recorded (clone no-findings-text))))
+
+(type rulings->text
+  (fn ((ref (vec ruling))) string))
+
+(defn rulings->text (rulings)
+  (if (empty? rulings)
+    (clone no-rulings-text)
+    (join (collect (map rulings ruling->line)) "\n")))
+
+(defn ruling->line (found)
+  (str "- `"
+       (:id found)
+       "`: "
+       (:question found)
+       " Choice: "
+       (:choice found)
+       " Reason: "
+       (:reason found)))
 
 (defn with-skill (skill placeholders)
   (match skill

@@ -2,9 +2,11 @@
 
 (use fixtures/controller-fixture absolute-path
                                  default-settings exit-code
+                                 make-dir
                                  prepare-design-repo
                                  read-text run-controller
-                                 stderr-text write-fakes)
+                                 stderr-text write-fakes
+                                 write-text)
 
 (def design-next
   (str "{\"next\":[{\"item\":\"" design-item
@@ -31,9 +33,9 @@
        "\"head\":\"" design-head "\"," "\"approved\":true,"
        "\"approval\":{\"head\":\"" design-head "\"},"
        "\"reviews\":["
-       "{\"kind\":\"behavior\",\"verdict\":\"approve\",\"head\":\""
+       "{\"kind\":\"behavior\",\"reviewer\":\"review-rm-0009-abcdef0\",\"verdict\":\"approve\",\"head\":\""
        design-head "\"},"
-       "{\"kind\":\"design\",\"verdict\":\"approve\",\"head\":\""
+       "{\"kind\":\"design\",\"reviewer\":\"design-rm-0009-abcdef0\",\"verdict\":\"approve\",\"head\":\""
        design-head "\"}]}}"))
 
 (def merged-view
@@ -82,7 +84,57 @@
   }}"
     (fn ((ref str)) (result unit string))))
 
+(def repeat-item (str "rm-19dd"))
+
+(def twice-item (str "rm-f582"))
+
+(def repeat-session (str "design-rm-19dd-bbbbbbb"))
+
+(def earlier-design-session (str "design-rm-19dd-aaaaaaa"))
+
+(def last-design-head
+  (str "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+
+(def earlier-finding
+  (str "1. src/parser.knv: split the parser from the printer."))
+
 (deftype process-output (rust "std::process::Output"))
+
+(defn repeat-settings ()
+  (assoc (design-settings)
+         :next-json (merge-next repeat-item)
+         :item-json (fixture-text "repeat-design-item.json")
+         :rulings-json (fixture-text "rulings.json")))
+
+(defn twice-settings ()
+  (assoc (design-settings)
+         :next-json (merge-next twice-item)
+         :item-json (fixture-text "twice-design-item.json")
+         :rulings-json (fixture-text "rulings-empty.json")))
+
+(defn merge-next (item)
+  (str "{\"next\":[{\"item\":\"" item "\",\"actions\":["
+       "{\"action\":\"merge\",\"actor\":\"controller\"}]}]}"))
+
+(defn fixture-text (name)
+  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/" name)))))
+
+(defn write-earlier-finding (root item)
+  (let (directory (findings-directory root item))
+    (unwrap-ok (make-dir (as-str directory)))
+    (unwrap-ok (write-text (as-str (str directory "/" last-design-head ".md"))
+                           (as-str (str earlier-finding "\n"))))))
+
+(defn occurrences (text needle)
+  (dec (len (collect (split (as-str text) (as-str needle))))))
+
+(defn without (text part)
+  (join (collect (split (as-str text) (as-str part)))
+        ""))
+
+(defn findings-directory (root item)
+  (str (unwrap-ok (absolute-path (as-str root)))
+       "/git-common/kogworks/design-findings/" item))
 
 (defn design-settings ()
   (assoc (default-settings (clone design-next)
@@ -202,6 +254,106 @@
       (assert (contains? (prompt-text root)
                          (as-str (str "session=" design-session))))
       (assert (contains? (prompt-text root) "skill=fake-design-skill")))))
+
+(deftest gives-a-first-design-reviewer-the-whole-pull-request
+  (let (root (unwrap-ok (setup "design-first" (design-settings))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 0))
+      (assert (contains? (prompt-text root) "first design review"))
+      (assert (not (contains? (prompt-text root) "last=")))
+      (assert (not (contains? (sequence-text root) "rmap ruling list")))
+      (assert (contains? (prompt-text root)
+                         (as-str (str "findings-file="
+                                      (findings-directory root design-item)
+                                      "/" design-head
+                                      ".md")))))))
+
+(deftest gives-a-repeat-design-reviewer-the-earlier-findings-and-rulings
+  (let (root (unwrap-ok (setup "design-repeat" (repeat-settings))))
+    (write-earlier-finding root repeat-item)
+    (let (output (unwrap-ok (run root))
+          prompt (prompt-text root))
+      (assert (= (exit-code output) 0))
+      (assert (contains? (sequence-text root)
+                         (as-str (str
+                                   "rmap ruling list --item "
+                                   repeat-item " --json\n"
+                                   "rmap review start "
+                                   repeat-item " --session "
+                                   repeat-session "\n"))))
+      (assert (contains? prompt (as-str (str "last=" last-design-head))))
+      (assert (contains? prompt
+                         (as-str
+                           (str "#### Design review `"
+                                earlier-design-session
+                                "` at `" last-design-head
+                                "`\n\n" earlier-finding))))
+      (assert (contains? prompt
+                         (as-str (str
+                                   "- `rm-1724`: How should the two findings "
+                                   "from design-rm-19dd-aaaaaaa be handled? "
+                                   "Choice: Send finding 1 as a fix and "
+                                   "dismiss finding 2. Reason: Finding 2 "
+                                   "reopens an owner decision."))))
+      (assert (not (contains? prompt "first design review"))))))
+
+(deftest notes-an-earlier-design-review-without-a-findings-file
+  (let (root (unwrap-ok (setup "design-repeat-no-findings" (repeat-settings))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 0))
+      (assert (contains? (prompt-text root)
+                         "No design problem was recorded for this head.")))))
+
+(deftest notes-an-item-without-rulings-in-a-repeat-design-review
+  (let (root (unwrap-ok (setup "design-repeat-no-rulings"
+                               (assoc (repeat-settings)
+                                      :rulings-json (fixture-text
+                                                      "rulings-empty.json")))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 0))
+      (assert (contains? (prompt-text root) "No ruling on this item.")))))
+
+(deftest fails-the-review-when-the-rulings-are-not-json
+  (let (root (unwrap-ok (setup "design-repeat-bad-rulings"
+                               (assoc (repeat-settings)
+                                      :rulings-json (str "not json")))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "invalid rulings JSON"))
+      (assert (not (contains? (sequence-text root) "ringleader new"))))))
+
+(deftest prints-each-earlier-findings-file-once
+  (let (root (unwrap-ok (setup "design-repeat-twice" (twice-settings))))
+    (write-earlier-finding root twice-item)
+    (let (output (unwrap-ok (run root))
+          prompt (prompt-text root))
+      (assert (= (exit-code output) 0))
+      (assert (= (occurrences prompt earlier-finding) 1))
+      (assert (contains?
+                prompt
+                (as-str (str "#### Design review `design-"
+                             twice-item "-aaaaaaa-2` at `"
+                             last-design-head "`")))))))
+
+(deftest fails-the-review-when-a-findings-file-cannot-be-read
+  (let (root (unwrap-ok (setup "design-repeat-unreadable" (repeat-settings))))
+    (unwrap-ok (make-dir (as-str (str (findings-directory root repeat-item)
+                                      "/" last-design-head
+                                      ".md"))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output)
+                         "cannot read the design findings file"))
+      (assert (not (contains? (sequence-text root) "ringleader new"))))))
+
+(deftest fails-the-review-when-the-rulings-field-is-missing
+  (let (root (unwrap-ok (setup "design-repeat-no-rulings-field"
+                               (assoc (repeat-settings)
+                                      :rulings-json (without (fixture-text "rulings-empty.json")
+                                                             (str "\"rulings\":[],"))))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "`rulings` is missing")))))
 
 (deftest merges-after-a-design-approve
   (let (root (unwrap-ok (setup "design-merge"
