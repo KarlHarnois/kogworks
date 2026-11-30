@@ -42,11 +42,13 @@
   :runner runner
   :remote (option string))
 
-(defenum session-outcome
+(defenum session-success
   restarted
+  (nudged int))
+
+(defenum session-fault
   (restart-failed string)
   (restart-prompt-failed string)
-  (nudged int)
   (nudge-failed int string))
 
 (defstruct session-failure
@@ -277,16 +279,17 @@
 
 (type restart-and-prompt
   (fn ((ref session-route) (ref stuck-turn))
-    session-outcome))
+    (result session-success session-fault)))
 
 (defn restart-and-prompt (route stuck)
   (let (session (:session (turn-of stuck)))
     (match (run-runner route (runner-request/restart (clone session)))
       ((ok _) (restart-prompt-outcome route stuck))
       ((err failure)
-       (session-outcome/restart-failed
-         (str "the restart of session " session " failed: "
-              (failure-text failure)))))))
+       (err (session-fault/restart-failed (str "the restart of session "
+                                               session
+                                               " failed: "
+                                               (failure-text failure))))))))
 
 (type run-runner
   (fn ((ref session-route) runner-request)
@@ -299,32 +302,33 @@
 
 (type restart-prompt-outcome
   (fn ((ref session-route) (ref stuck-turn))
-    session-outcome))
+    (result session-success session-fault)))
 
 (defn restart-prompt-outcome (route stuck)
   (let (session (:session (turn-of stuck)))
     (match (send-session route stuck (restart-prompt stuck))
-      ((ok _) session-outcome/restarted)
+      ((ok _) (ok session-success/restarted))
       ((err failure)
-       (session-outcome/restart-prompt-failed (str "session "
-                                                   session
-                                                   " restarted, but its prompt failed: "
-                                                   (failure-text failure)))))))
+       (err (session-fault/restart-prompt-failed
+              (str "session " session
+                   " restarted, but its prompt failed: "
+                   (failure-text failure))))))))
 
 (type nudge-prompt
   (fn ((ref session-route) (ref stuck-turn) int)
-    session-outcome))
+    (result session-success session-fault)))
 
 (defn nudge-prompt (route stuck idle)
   (let (session (:session (turn-of stuck))
         minutes (idle-minutes idle))
     (match (send-session route stuck (nudge-text stuck minutes))
-      ((ok _) (session-outcome/nudged minutes))
+      ((ok _) (ok (session-success/nudged minutes)))
       ((err failure)
-       (session-outcome/nudge-failed
-         minutes
-         (str "the nudge to session " session " failed: "
-              (failure-text failure)))))))
+       (err (session-fault/nudge-failed minutes
+                                        (str "the nudge to session "
+                                             session
+                                             " failed: "
+                                             (failure-text failure))))))))
 
 (defn idle-minutes (idle) (/ idle 60))
 
@@ -342,57 +346,58 @@
 (type report-outcome
   (fn ((ref session-route)
        (ref stuck-turn)
-       session-outcome
+       (result session-success session-fault)
        (vec string))
     (vec string)))
 
 (defn report-outcome (route stuck outcome unsent)
-  (match (session-failure-of stuck outcome)
-    ((some failure) (report-failure route stuck failure unsent))
-    (none (do
-            (print-turn route
-                        (turn-of stuck)
-                        (outcome-status outcome)
-                        (done-text stuck outcome))
-            unsent))))
-
-(defn outcome-status (outcome)
   (match outcome
-    ((nudged _) log-status/waiting)
-    (_ log-status/restarted)))
+    ((ok success)
+     (do
+       (print-turn route
+                   (turn-of stuck)
+                   (success-status success)
+                   (success-text stuck success))
+       unsent))
+    ((err fault)
+     (report-failure route stuck
+                     (fault->failure stuck fault)
+                     unsent))))
 
-(type done-text
-  (fn ((ref stuck-turn) (ref session-outcome))
+(defn success-status (success)
+  (match success
+    (restarted log-status/restarted)
+    ((nudged _) log-status/waiting)))
+
+(type success-text
+  (fn ((ref stuck-turn) (ref session-success))
     string))
 
-(defn done-text (stuck outcome)
-  (match outcome
-    ((nudged minutes) (nudged-text stuck (clone minutes)))
-    (_ (restarted-text stuck))))
+(defn success-text (stuck success)
+  (match success
+    (restarted (restarted-text stuck))
+    ((nudged minutes) (nudged-text stuck (clone minutes)))))
 
-(type session-failure-of
-  (fn ((ref stuck-turn) (ref session-outcome))
-    (option session-failure)))
+(type fault->failure
+  (fn ((ref stuck-turn) session-fault) session-failure))
 
-(defn session-failure-of (stuck outcome)
-  (match outcome
-    (restarted none)
-    ((nudged _) none)
-    ((restart-prompt-failed reason)
-     (some (->session-failure :reason (clone reason)
-                              :status log-status/restarted
-                              :lead (str (restarted-text stuck)
-                                         ", prompt failed · "))))
+(defn fault->failure (stuck fault)
+  (match fault
     ((restart-failed reason)
-     (some (->session-failure :reason (clone reason)
-                              :status log-status/stuck
-                              :lead (str (:session (turn-of stuck))
-                                         " restart failed · "))))
+     (->session-failure :reason reason
+                        :status log-status/stuck
+                        :lead (str (:session (turn-of stuck))
+                                   " restart failed · ")))
+    ((restart-prompt-failed reason)
+     (->session-failure :reason reason
+                        :status log-status/restarted
+                        :lead (str (restarted-text stuck)
+                                   ", prompt failed · ")))
     ((nudge-failed minutes reason)
-     (some (->session-failure :reason (clone reason)
-                              :status log-status/waiting
-                              :lead (str (nudged-text stuck (clone minutes))
-                                         ", prompt failed · "))))))
+     (->session-failure :reason reason
+                        :status log-status/waiting
+                        :lead (str (nudged-text stuck minutes)
+                                   ", prompt failed · ")))))
 
 (type report-failure
   (fn ((ref session-route)
