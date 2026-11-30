@@ -78,7 +78,7 @@ If the runner refuses a delete, the controller keeps the session for the rest of
 
 ## Design-review stop
 
-The factory's design-review limit caps the design reviews of a build that ask for changes. `:design-review-limit` sets the limit, which is 3 by default. At the limit, the controller starts no further design reviewer for the build. It raises one rmap decision for the owner instead. The decision names the build, the rounds and the latest design review that asked for changes. It offers three options:
+The factory's design-review limit caps the design reviews of a build that ask for changes. `:design-review-limit` sets the limit, which is 3 by default. The count starts after the build's latest design review that approved, on any head. A design approval resets the count to 0. A build with no design approval counts every design review that asked for changes. At the limit, the controller starts no further design reviewer for the build. It raises one rmap decision for the owner instead. The decision names the build, the rounds and the latest design review that asked for changes. It offers three options:
 
 1. Accept the remaining findings as follow-ups. The controller then merges the build on its next merge action.
 2. Run one more design round. The controller then starts one more design reviewer. If that review asks for changes, the controller raises a new decision.

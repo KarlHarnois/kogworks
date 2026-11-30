@@ -184,7 +184,7 @@ Under `waiting`:
 
 | Label | Value |
 |---|---|
-| `decision` | the decision, the count of design reviews that asked for changes, and the design-review limit |
+| `decision` | the decision, the count of design reviews that asked for changes since the latest design approval, and the design-review limit |
 | `reviewer` | the latest design review that asked for changes, with its head |
 
 ```
