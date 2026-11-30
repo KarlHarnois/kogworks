@@ -16,44 +16,25 @@
 
 (def approved-item-json (item-json (str "in_review") true))
 
-(def in-review-moved-item-json
-  (str "{\"item\":{\"id\":\"" merge-item "\","
-       "\"title\":\"Merge the approved head\","
-       "\"kind\":\"build\",\"status\":\"in_review\","
-       "\"session\":{\"name\":\"" merge-worker
-       "\",\"branch\":\"" merge-worker "\"}},"
-       "\"pull_request\":{\"number\":" merge-pr ","
-       "\"head\":\"" moved-head "\",\"approved\":false,"
-       "\"approval\":{\"head\":\"" moved-head "\"}}}"))
-
 (def review-and-merge-items
   (str "{\"items\":[{" "\"id\":\"" merge-item
        "\",\"status\":\"merging\"}," "{\"id\":\""
        review-item "\",\"status\":\"in_review\"}]}"))
 
 (def merged-view
-  (str "{\"state\":\"MERGED\",\"headRefOid\":\""
-       approved-head "\"," "\"autoMergeRequest\":null}"))
+  (view-json approved-head "UNKNOWN" "MERGED"))
 
-(def open-view
-  (str "{\"state\":\"OPEN\",\"headRefOid\":\"" approved-head
-       "\"," "\"autoMergeRequest\":null}"))
+(def clean-view (view-json approved-head "CLEAN" "OPEN"))
 
-(def armed-view
-  (str "{\"state\":\"OPEN\",\"headRefOid\":\"" approved-head
-       "\","
-       "\"autoMergeRequest\":{\"enabledAt\":\"2026-11-26T00:00:00Z\","
-       "\"mergeMethod\":\"MERGE\"}}"))
+(def blocked-view
+  (view-json approved-head "BLOCKED" "OPEN"))
 
-(def moved-view
-  (str "{\"state\":\"OPEN\",\"headRefOid\":\"" moved-head
-       "\"," "\"autoMergeRequest\":null}"))
+(def unknown-view
+  (view-json approved-head "UNKNOWN" "OPEN"))
 
-(def moved-armed-view
-  (str "{\"state\":\"OPEN\",\"headRefOid\":\"" moved-head
-       "\","
-       "\"autoMergeRequest\":{\"enabledAt\":\"2026-11-26T00:00:00Z\","
-       "\"mergeMethod\":\"MERGE\"}}"))
+(def dirty-view (view-json approved-head "DIRTY" "OPEN"))
+
+(def moved-view (view-json moved-head "CLEAN" "OPEN"))
 
 (def review-next
   (str "{\"next\":[{\"item\":\"" review-item
@@ -70,6 +51,10 @@
        "\"pull_request\":{\"number\":21,\"head\":\""
        approved-head "\",\"approved\":false,"
        "\"approval\":{\"head\":\"" approved-head "\"}}}"))
+
+(def not-mergeable-error
+  (str "X Pull request " merge-slug "#" merge-pr
+       " is not mergeable: the base branch policy prohibits the merge."))
 
 (def merge-slug (str "fake-owner/fake-repo"))
 
@@ -93,12 +78,8 @@
 
 (def empty-ready (str "{\"ready\":[]}"))
 
-(def clean-status-error
-  (str "failed to enable auto-merge: Pull request is in clean status"
-       " (enablePullRequestAutoMerge)"))
-
-(def conflict-error
-  (str "Pull Request has merge conflicts"))
+(def merge-refused-error
+  (str "GraphQL: Resource not accessible by integration (mergePullRequest)"))
 
 (def network-error
   (str "Post \"https://api.github.com/graphql\":"
@@ -119,13 +100,41 @@
 
 (def review-branch (str "build-rm-0002"))
 
+(defn view-json (head merge-state state)
+  (str "{\"headRefOid\":\"" head
+       "\",\"mergeStateStatus\":\"" merge-state
+       "\",\"state\":\"" state "\"}"))
+
+(defn setup-view (name view)
+  (setup-merging name
+                 (merging-settings view)
+                 (clone merging-item-json)))
+
+(defn merging-settings (view)
+  (assoc (merge-settings)
+         :items-json (merging-items (vec (clone merge-item)))
+         :view-json view))
+
+(defn run-timeout (root)
+  (run-with root
+            (vec (str "--once")
+                 (str "--merge-retry-delay")
+                 (str "0")
+                 (str "--merge-timeout")
+                 (str "1"))))
+
+(defn merge-count (root)
+  (occurrences (sequence-text root) (str "gh pr merge")))
+
+(defn show-once (root)
+  (write-file root "show-count" (str "1")))
+
 (defn preflight-lines ()
   (str (show-line merge-item)
        (repo-view-line)
        (auto-merge-line)
        (required-checks-line)
-       (advance-line)
-       (merge-line)))
+       (advance-line)))
 
 (defn setup-timeout (name settings)
   (match (setup-merging name settings merging-item-json)
@@ -156,8 +165,8 @@
             _ (item-file
                 root second-item
                 (item-json-for second-item (str "merging") true second-pr))
-            _ (write-file root (str "view-" merge-pr ".json") armed-view))
-    (write-file root (str "view-" second-pr ".json") armed-view)))
+            _ (write-file root (str "view-" merge-pr ".json") clean-view))
+    (write-file root (str "view-" second-pr ".json") clean-view)))
 
 (defn item-file (root id text)
   (write-file root (str "item-" id ".json") text))
@@ -225,46 +234,15 @@
 (defn advance-line ()
   (str "rmap item advance " merge-item " merging\n"))
 
-(defn fixing-line ()
-  (str "rmap item advance " merge-item " fixing\n"))
-
-(defn merge-line ()
-  (str "gh pr merge " merge-pr
-       " --auto --merge --match-head-commit " approved-head
-       "\n"))
-
-(defn direct-merge-line ()
-  (str "gh pr merge " merge-pr
-       " --merge --match-head-commit " approved-head "\n"))
-
-(defn update-branch-line ()
-  (str "gh pr update-branch " merge-pr "\n"))
-
-(defn disarm-line (pr)
-  (str "gh pr merge " pr " --disable-auto\n"))
+(defn merge-line (pr)
+  (str "gh pr merge " pr " --merge --match-head-commit "
+       approved-head "\n"))
 
 (defn resume-view-line (pr)
   (str "gh pr view " pr
-       " --json state,headRefOid,autoMergeRequest\n"))
+       " --json state,headRefOid,mergeStateStatus\n"))
 
 (defn close-line (item) (str "rmap item close " item "\n"))
-
-(defn pr-show-line (item)
-  (str "rmap pr show " item " --json\n"))
-
-(defn record-head-line (head)
-  (str "rmap pr head " merge-item " " head "\n"))
-
-(defn worker-send-line (message)
-  (str "ringleader send " merge-worker " " message "\n"))
-
-(defn rebase-text ()
-  (str "rebase: " merge-item ": PR " merge-pr
-       " has merge conflicts and `gh pr update-branch "
-       merge-pr "` exited 4: branch cannot be updated."
-       " Rebase the pull request branch on main, push it, and record"
-       " a fixed report with the new head. A fresh review is needed"
-       " at the new head."))
 
 (defn merge-settings ()
   (assoc (default-settings (clone merge-next) (clone empty-ready))
@@ -306,24 +284,78 @@
              ",")
        "]}"))
 
-(deftest arms-without-waiting
-  (let (root (unwrap-ok (setup "merge-arm" (merge-settings)))
+(deftest starts-a-merge-without-merging
+  (let (root (unwrap-ok (setup "merge-start" (merge-settings)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 0))
     (assert (= (sequence-text root)
                (str (next-line) (preflight-lines))))
-    (assert (not (contains? (sequence-text root) "pr view")))
-    (assert (not (contains? (sequence-text root) "item close")))
     (assert (= (occurrences (stderr-text output) (str "merging"))
                1))))
 
-(deftest prints-nothing-while-the-pull-request-is-open
-  (let (root (unwrap-ok (setup-merging "merge-open"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :view-json (clone armed-view))
+(deftest merges-a-ready-pull-request-and-closes-it
+  (let (root (unwrap-ok (setup-merging "merge-ready"
+                                       (assoc
+                                         (merging-settings (clone clean-view))
+                                         :later-view-json (clone merged-view))
                                        (clone merging-item-json)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (= (sequence-text root)
+               (str (show-line merge-item)
+                    (resume-view-line merge-pr)
+                    (merge-line merge-pr)
+                    (resume-view-line merge-pr)
+                    (close-line merge-item)
+                    (next-line)
+                    (ready-line))))
+    (assert (= (occurrences (stderr-text output) (str "merged #12"))
+               1))))
+
+(deftest waits-for-github-to-report-the-merge
+  (let (root (unwrap-ok (setup-merging "merge-not-yet-merged"
+                                       (assoc
+                                         (merging-settings (clone clean-view))
+                                         :later-view-json (clone clean-view))
+                                       (clone merging-item-json)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (= (merge-count root) 1))
+    (assert (not (contains? (sequence-text root) "item close")))
+    (assert (not (stderr-has? output (str "merged #"))))))
+
+(deftest logs-merging-once-and-merged-once
+  (let (root (unwrap-ok (setup "merge-lifecycle"
+                               (assoc (merge-settings)
+                                      :item-later-json (clone merging-item-json)
+                                      :view-json (clone clean-view)
+                                      :later-view-json (clone merged-view)
+                                      :stop-after 2)))
+        _items (unwrap-ok (write-file root
+                                      "items-after-advance.json"
+                                      (merging-items (vec (clone merge-item)))))
+        output (unwrap-ok (poll root)))
+    (assert (= (merge-count root) 1))
+    (assert (contains? (sequence-text root)
+                       (as-str (close-line merge-item))))
+    (assert (= (occurrences (stderr-text output) (str "merging"))
+               1))
+    (assert (= (occurrences (stderr-text output) (str "merged #12"))
+               1))
+    (assert (not (stderr-has? output (str "disarmed"))))))
+
+(deftest never-arms-or-disarms-auto-merge
+  (let (root (unwrap-ok (setup-merging "merge-no-auto"
+                                       (assoc
+                                         (merging-settings (clone clean-view))
+                                         :later-view-json (clone merged-view))
+                                       (clone merging-item-json)))
+        _output (unwrap-ok (run root)))
+    (assert (not (contains? (sequence-text root) "--auto")))
+    (assert (not (contains? (sequence-text root) "--disable-auto")))))
+
+(deftest leaves-a-pull-request-with-a-running-check
+  (let (root (unwrap-ok (setup-view "merge-blocked" (clone blocked-view)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 0))
     (assert (= (sequence-text root)
@@ -331,16 +363,109 @@
                     (resume-view-line merge-pr)
                     (next-line)
                     (ready-line))))
-    (assert (not (stderr-has? output (str "merging"))))
     (assert (not (stderr-has? output (str "merged #"))))))
 
-(deftest closes-a-merge-that-finished-while-the-controller-was-down
-  (let (root (unwrap-ok (setup-merging "merge-finished"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :view-json (clone merged-view))
+(deftest leaves-a-pull-request-with-an-unknown-merge-state
+  (let (root (unwrap-ok (setup-view "merge-unknown" (clone unknown-view)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (= (merge-count root) 0))))
+
+(deftest leaves-a-conflicted-pull-request-merging
+  (let (root (unwrap-ok (setup-view "merge-dirty" (clone dirty-view)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (= (merge-count root) 0))
+    (assert (not (contains? (sequence-text root) "item advance")))))
+
+(deftest leaves-the-build-when-github-refuses-the-merge
+  (let (root (unwrap-ok (setup-merging "merge-not-ready"
+                                       (assoc (merging-settings (clone
+                                                                  clean-view))
+                                              :merge-exit 1
+                                              :merge-error (clone not-mergeable-error))
                                        (clone merging-item-json)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (= (sequence-text root)
+               (str (show-line merge-item)
+                    (resume-view-line merge-pr)
+                    (merge-line merge-pr)
+                    (next-line)
+                    (ready-line))))))
+
+(deftest stops-when-github-refuses-the-merge-for-another-reason
+  (let (root (unwrap-ok (setup-merging "merge-refused"
+                                       (assoc (merging-settings (clone
+                                                                  clean-view))
+                                              :merge-exit 1
+                                              :merge-error (clone merge-refused-error))
+                                       (clone merging-item-json)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 1))
+    (assert (stderr-has? output (str "Resource not accessible")))
+    (assert (not (contains? (sequence-text root) "item close")))))
+
+(deftest merges-at-most-one-pull-request-per-pass
+  (let (root (unwrap-ok (setup-two "merge-one-per-pass"
+                                   (assoc (merge-settings)
+                                          :items-json (merging-items (vec
+                                                                       (clone merge-item)
+                                                                       (clone second-item))))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (= (sequence-text root)
+               (str (show-line merge-item)
+                    (resume-view-line merge-pr)
+                    (merge-line merge-pr)
+                    (resume-view-line merge-pr)
+                    (show-line second-item)
+                    (resume-view-line second-pr)
+                    (next-line)
+                    (ready-line))))))
+
+(deftest merges-nothing-after-a-merged-build-fails-to-close
+  (let (root (unwrap-ok (setup "merge-close-fails-then-second"
+                               (assoc (merge-settings)
+                                      :items-json (merging-items (vec (clone merge-item)
+                                                                      (clone second-item)))
+                                      :view-json (clone clean-view)
+                                      :later-view-json (clone merged-view)
+                                      :close-exit 5
+                                      :close-error (str "close refused"))))
+        _first (unwrap-ok (item-file root merge-item (clone merging-item-json)))
+        _second (unwrap-ok
+                  (item-file
+                    root second-item
+                    (item-json-for second-item (str "merging") true second-pr)))
+        _view (unwrap-ok
+                (write-file root (str "view-" second-pr ".json") clean-view))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 1))
+    (assert (stderr-has? output (str "close refused")))
+    (assert (contains? (sequence-text root)
+                       (as-str (resume-view-line second-pr))))
+    (assert (= (merge-count root) 1))
+    (assert (not (contains? (sequence-text root)
+                            (as-str (merge-line second-pr)))))))
+
+(deftest tries-the-next-build-after-a-refused-merge
+  (let (root (unwrap-ok (setup-two "merge-after-refusal"
+                                   (assoc
+                                     (merge-settings)
+                                     :items-json (merging-items (vec (clone merge-item)
+                                                                     (clone second-item)))
+                                     :merge-exit 1
+                                     :merge-error (clone not-mergeable-error))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root)
+                       (as-str (merge-line merge-pr))))
+    (assert (contains? (sequence-text root)
+                       (as-str (merge-line second-pr))))))
+
+(deftest closes-a-merge-that-finished-while-the-controller-was-down
+  (let (root (unwrap-ok (setup-view "merge-finished" (clone merged-view)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 0))
     (assert (= (sequence-text root)
@@ -352,44 +477,10 @@
     (assert (= (occurrences (stderr-text output) (str "merged #12"))
                1))))
 
-(deftest closes-on-a-later-pass
-  (let (root (unwrap-ok (setup-merging "merge-later"
-                                       (assoc
-                                         (merge-settings)
-                                         :items-json (merging-items (vec (clone merge-item)))
-                                         :view-json (clone open-view)
-                                         :later-view-json (clone merged-view)
-                                         :stop-after 3)
-                                       (clone merging-item-json)))
-        output (unwrap-ok (poll root)))
-    (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (close-line merge-item))))
-    (assert (= (occurrences (stderr-text output) (str "merged #12"))
-               1))))
-
-(deftest checks-every-merging-build-each-pass
-  (let (root (unwrap-ok (setup-two "merge-two"
-                                   (assoc (merge-settings)
-                                          :items-json (merging-items (vec
-                                                                       (clone merge-item)
-                                                                       (clone second-item))))))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 0))
-    (assert (= (sequence-text root)
-               (str (show-line merge-item)
-                    (resume-view-line merge-pr)
-                    (show-line second-item)
-                    (resume-view-line second-pr)
-                    (next-line)
-                    (ready-line))))))
-
-(deftest dispatches-while-a-pull-request-stays-open
+(deftest dispatches-while-a-pull-request-waits
   (let (root (unwrap-ok (setup-merging "merge-dispatch"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :view-json (clone armed-view)
+                                       (assoc (merging-settings (clone
+                                                                  blocked-view))
                                               :next-json (clone empty-next)
                                               :ready-json (clone build-ready))
                                        (clone merging-item-json)))
@@ -399,16 +490,15 @@
                        (as-str (str "rmap item claim rm-0001"))))
     (assert (not (contains? (sequence-text root) "item close")))))
 
-(deftest starts-a-review-while-a-pull-request-stays-open
+(deftest starts-a-review-while-a-pull-request-waits
   (let (root (unwrap-ok (setup-merging "merge-review"
                                        (assoc (merge-settings)
                                               :items-json (clone review-and-merge-items)
-                                              :view-json (clone armed-view)
+                                              :view-json (clone blocked-view)
                                               :next-json (clone review-next)
                                               :item-json (clone
                                                            review-item-json))
                                        (clone merging-item-json)))
-        _view (unwrap-ok (write-file root "view-21.json" (clone open-view)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 0))
     (assert (contains?
@@ -417,87 +507,18 @@
                            " --session " review-session))))
     (assert (not (contains? (sequence-text root) "item close")))))
 
-(deftest re-arms-an-open-pull-request-that-is-not-armed
-  (let (root (unwrap-ok (setup-merging "merge-rearm"
+(deftest ignores-a-build-that-is-not-merging
+  (let (root (unwrap-ok (setup-merging "merge-fixing-listed"
                                        (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :view-json (clone open-view))
-                                       (clone merging-item-json)))
+                                              :items-json (status-items (vec (clone
+                                                                               merge-item))
+                                                                        (str "fixing"))
+                                              :view-json (clone clean-view))
+                                       (clone fixing-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 0))
-    (assert (= (sequence-text root)
-               (str (show-line merge-item)
-                    (resume-view-line merge-pr)
-                    (merge-line)
-                    (next-line)
-                    (ready-line))))
-    (assert (not (contains? (sequence-text root) "item close")))))
-
-(deftest merges-directly-when-auto-merge-is-refused-for-a-clean-pull-request
-  (let (root (unwrap-ok (setup "merge-clean"
-                               (assoc (merge-settings)
-                                      :merge-exit 1
-                                      :merge-error (clone clean-status-error))))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 0))
-    (assert (= (sequence-text root)
-               (str (next-line)
-                    (preflight-lines)
-                    (direct-merge-line)
-                    (close-line merge-item))))
-    (assert (= (occurrences (stderr-text output) (str "merged #12"))
-               1))))
-
-(deftest records-the-new-head-when-the-update-moves-the-head
-  (let (root (unwrap-ok (setup "merge-update-moved"
-                               (assoc (merge-settings)
-                                      :merge-exit 1
-                                      :merge-error (clone conflict-error)
-                                      :view-json (clone moved-view))))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 0))
-    (assert (= (sequence-text root)
-               (str (next-line)
-                    (preflight-lines)
-                    (update-branch-line)
-                    (resume-view-line merge-pr)
-                    (record-head-line moved-head))))
-    (assert (not (contains? (sequence-text root) "item close")))))
-
-(deftest retries-the-merge-when-the-update-leaves-the-head
-  (let (root (unwrap-ok (setup "merge-update-same"
-                               (assoc (merge-settings)
-                                      :merge-exit 1
-                                      :merge-error (clone conflict-error)
-                                      :view-json (clone open-view))))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 0))
-    (assert (= (sequence-text root)
-               (str (next-line)
-                    (preflight-lines)
-                    (update-branch-line)
-                    (resume-view-line merge-pr)
-                    (merge-line))))
-    (assert (not (contains? (sequence-text root) "item close")))))
-
-(deftest rebases-a-conflicted-branch-when-the-update-is-refused
-  (let (root (unwrap-ok (setup "merge-rebase"
-                               (assoc (merge-settings)
-                                      :merge-exit 1
-                                      :merge-error (clone conflict-error)
-                                      :update-branch-exit 4
-                                      :update-branch-error (str "branch cannot be updated"))))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 0))
-    (assert (= (sequence-text root)
-               (str (next-line)
-                    (preflight-lines)
-                    (update-branch-line)
-                    (fixing-line)
-                    (show-line merge-item)
-                    (worker-send-line (rebase-text)))))
-    (assert (not (contains? (sequence-text root) "item close")))))
+    (assert (not (contains? (sequence-text root) "pr view")))
+    (assert (not (stderr-has? output (str "is fixing"))))))
 
 (deftest stops-before-advancing-when-auto-merge-is-disabled
   (let (root (unwrap-ok (setup "merge-auto-off"
@@ -511,122 +532,73 @@
 
 (deftest times-out-from-the-rmap-move-time
   (let (root (unwrap-ok (setup-timeout "merge-timeout"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :view-json (clone armed-view))))
-        output (unwrap-ok (run-with root
-                                    (vec (str "--once")
-                                         (str "--merge-retry-delay")
-                                         (str "0")
-                                         (str "--merge-timeout")
-                                         (str "1")))))
+                                       (merging-settings (clone blocked-view))))
+        output (unwrap-ok (run-timeout root)))
     (assert (= (exit-code output) 1))
     (assert (contains? (sequence-text root)
                        (as-str (resume-view-line merge-pr))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
+    (assert (= (merge-count root) 0))
     (assert (stderr-has? output
                          (str "PR 12 did not merge within 1 seconds")))))
 
 (deftest closes-a-merge-older-than-the-timeout
   (let (root (unwrap-ok (setup-timeout "merge-merged-after-timeout"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :view-json (clone merged-view))))
-        output (unwrap-ok (run-with root
-                                    (vec (str "--once")
-                                         (str "--merge-retry-delay")
-                                         (str "0")
-                                         (str "--merge-timeout")
-                                         (str "1")))))
+                                       (merging-settings (clone merged-view))))
+        output (unwrap-ok (run-timeout root)))
     (assert (= (exit-code output) 0))
     (assert (contains? (sequence-text root)
-                       (as-str (resume-view-line merge-pr))))
-    (assert (contains? (sequence-text root)
                        (as-str (close-line merge-item))))
-    (assert (not (contains? (sequence-text root) "--disable-auto")))
     (assert (= (occurrences (stderr-text output) (str "merged #12"))
                1))))
 
 (deftest stops-when-the-head-moved
-  (let (root (unwrap-ok (setup-merging "merge-head-moved"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :view-json (clone moved-view))
-                                       (clone merging-item-json)))
+  (let (root (unwrap-ok (setup-view "merge-head-moved" (clone moved-view)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (show-line merge-item))))
-    (assert (contains? (sequence-text root)
-                       (as-str (resume-view-line merge-pr))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (stderr-has? output (str "not the approved")))
+    (assert (= (merge-count root) 0))
+    (assert (stderr-has? output
+                         (str
+                           "PR 12 head is 1234567, not the approved abcdef0")))
+    (assert (not (stderr-has? output (str "disarmed"))))
     (assert (not (contains? (sequence-text root) "item close")))))
 
-(deftest disarms-when-the-item-returns-to-fixing
+(deftest stops-when-the-item-returns-to-fixing
   (let (root (unwrap-ok (setup-merging "merge-fixing"
-                                       (assoc (merge-settings)
-                                              :items-json (status-items (vec (clone
-                                                                               merge-item))
-                                                                        (str "fixing"))
-                                              :view-json (clone armed-view))
+                                       (merging-settings (clone clean-view))
                                        (clone fixing-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (show-line merge-item))))
-    (assert (contains? (sequence-text root)
-                       (as-str (resume-view-line merge-pr))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
+    (assert (= (merge-count root) 0))
+    (assert (not (contains? (sequence-text root) "pr view")))
     (assert (stderr-has? output
                          (str "the item is fixing, so auto-merge on PR 12 is disarmed")))))
 
-(deftest disarms-when-the-approval-is-gone
+(deftest stops-when-the-approval-is-gone
   (let (root (unwrap-ok (setup-merging "merge-unapproved"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item))))
+                                       (merging-settings (clone clean-view))
                                        (clone unapproved-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (show-line merge-item))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
+    (assert (= (merge-count root) 0))
     (assert (stderr-has? output (str "is not approved at head")))
     (assert (not (contains? (sequence-text root) "pr view")))))
 
-(deftest disarms-when-the-view-is-refused
+(deftest stops-when-the-view-is-refused
   (let (root (unwrap-ok (setup-merging "merge-view-refused"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
+                                       (assoc (merging-settings (clone
+                                                                  clean-view))
                                               :view-exit 9
                                               :view-error (str "view refused"))
                                        (clone merging-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (show-line merge-item))))
-    (assert (contains? (sequence-text root)
-                       (as-str (resume-view-line merge-pr))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (stderr-has? output (str "view refused")))
-    (assert (not (contains? (sequence-text root) "item close")))))
+    (assert (= (merge-count root) 0))
+    (assert (stderr-has? output (str "view refused")))))
 
 (deftest stops-when-the-close-is-refused
   (let (root (unwrap-ok (setup-merging "merge-close-refused"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :view-json (clone merged-view)
+                                       (assoc (merging-settings (clone
+                                                                  merged-view))
                                               :close-exit 5
                                               :close-error (str "not-approved"))
                                        (clone merging-item-json)))
@@ -644,26 +616,24 @@
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
     (assert (contains? (sequence-text root)
-                       (as-str (next-line))))
-    (assert (contains? (sequence-text root)
                        (as-str (advance-line))))
-    (assert (not (contains? (sequence-text root) "pr merge")))))
+    (assert (= (merge-count root) 0))))
 
 (deftest retries-the-merge-after-a-transient-network-error
-  (let (root (unwrap-ok (setup "merge-network-retry"
-                               (assoc (merge-settings)
-                                      :merge-network-failures 1
-                                      :network-error (clone network-error))))
+  (let (root (unwrap-ok (setup-merging "merge-network-retry"
+                                       (assoc
+                                         (merging-settings (clone clean-view))
+                                         :later-view-json (clone merged-view)
+                                         :merge-network-failures 1
+                                         :network-error (clone network-error))
+                                       (clone merging-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 0))
-    (assert (= (sequence-text root)
-               (str (next-line)
-                    (preflight-lines)
-                    (merge-line))))
-    (assert (contains? (stderr-text output)
-                       (as-str (str "● controller started"))))))
+    (assert (= (merge-count root) 2))
+    (assert (contains? (sequence-text root)
+                       (as-str (close-line merge-item))))))
 
-(deftest disarms-every-merging-build-on-a-signal
+(deftest exits-on-a-signal-without-touching-merging-builds
   (let (root (unwrap-ok (setup-two "merge-signal"
                                    (assoc (merge-settings)
                                           :items-json (merging-items (vec
@@ -673,253 +643,92 @@
                                           :next-signal (str "INT"))))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line second-pr))))
-    (assert (stderr-has? output (str "SIGINT")))
-    (assert (not (contains? (sequence-text root) "item close")))))
+    (assert (stderr-has? output
+                         (str "stopped on SIGINT; no merge was armed")))
+    (assert (= (occurrences (stderr-text output) (str "stopped on SIGINT"))
+               1))
+    (assert (not (contains? (sequence-text root) "--disable-auto")))))
 
-(deftest exits-on-a-signal-with-no-merging-build
-  (let (root (unwrap-ok (setup "merge-signal-none"
-                               (assoc (merge-settings)
-                                      :next-signal (str "INT"))))
+(deftest stops-on-a-signal-after-a-merge
+  (let (root (unwrap-ok (setup-merging "merge-signal-merge"
+                                       (assoc
+                                         (merging-settings (clone clean-view))
+                                         :later-view-json (clone merged-view)
+                                         :merge-signal (str "INT"))
+                                       (clone merging-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
+    (assert (contains? (sequence-text root)
+                       (as-str (close-line merge-item))))
     (assert (stderr-has? output (str "SIGINT")))
-    (assert (stderr-has? output (str "no merge was armed")))
-    (assert (not (contains? (sequence-text root) "pr merge")))))
+    (assert (not (contains? (sequence-text root) "--disable-auto")))))
 
-(deftest disarms-when-the-pass-item-show-is-refused
+(deftest stops-when-the-pass-item-show-is-refused
   (let (root (unwrap-ok (setup "merge-pass-show-refused"
-                               (assoc (merge-settings)
+                               (assoc (merging-settings (clone clean-view))
                                       :later-show-exit 9
                                       :later-show-error (str "show refused"))))
-        _first (unwrap-ok (run root))
-        _items (unwrap-ok (write-file root "items.json"
-                                      (merging-items (vec (clone merge-item)))))
+        _first (unwrap-ok (show-once root))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (pr-show-line merge-item))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (stderr-has? output (str "show refused")))
-    (assert (stderr-has? output (str "disarmed")))))
+    (assert (= (merge-count root) 0))
+    (assert (stderr-has? output (str "show refused")))))
 
-(deftest disarms-when-the-pass-item-show-is-invalid
+(deftest stops-when-the-pass-item-show-is-invalid
   (let (root (unwrap-ok (setup "merge-pass-show-invalid"
-                               (assoc (merge-settings)
+                               (assoc (merging-settings (clone clean-view))
                                       :item-later-json (str "{"))))
-        _first (unwrap-ok (run root))
-        _items (unwrap-ok (write-file root "items.json"
-                                      (merging-items (vec (clone merge-item)))))
+        _first (unwrap-ok (show-once root))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (pr-show-line merge-item))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
+    (assert (= (merge-count root) 0))
     (assert (stderr-has? output
-                         (str "invalid item JSON: unexpected end at 1")))
-    (assert (stderr-has? output (str "disarmed")))))
+                         (str "invalid item JSON: unexpected end at 1")))))
 
-(deftest disarms-when-the-timeout-log-fails
+(deftest stops-when-the-timeout-log-fails
   (let (root (unwrap-ok (setup-merging "merge-timeout-log-fails"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :view-json (clone armed-view)
+                                       (assoc (merging-settings (clone
+                                                                  clean-view))
                                               :log-exit 7
                                               :log-error (str "log refused"))
                                        (clone merging-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (stderr-has? output (str "log refused")))
-    (assert (stderr-has? output (str "disarmed")))))
+    (assert (= (merge-count root) 0))
+    (assert (stderr-has? output (str "log refused")))))
 
-(deftest stops-without-disarming-when-the-pr-show-also-fails
-  (let (root (unwrap-ok (setup "merge-pass-pr-show-fails"
-                               (assoc (merge-settings)
-                                      :later-show-exit 9
-                                      :later-show-error (str "show refused")
-                                      :pr-show-exit 8
-                                      :pr-show-error (str "pr show refused"))))
-        _first (unwrap-ok (run root))
-        _items (unwrap-ok (write-file root "items.json"
-                                      (merging-items (vec (clone merge-item)))))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
-    (assert (not (contains? (sequence-text root) "--disable-auto")))
-    (assert (not (stderr-has? output (str "disarmed"))))
-    (assert (stderr-has? output (str "show refused")))))
-
-(deftest disarms-an-in-review-build-without-approval
-  (let (root (unwrap-ok (setup-merging "merge-in-review-unapproved"
-                                       (assoc
-                                         (merge-settings)
-                                         :items-json (status-items (vec (clone merge-item))
-                                                                   (str "in_review"))
-                                         :view-json (clone moved-armed-view))
-                                       (clone in-review-moved-item-json)))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (show-line merge-item))))
-    (assert (contains? (sequence-text root)
-                       (as-str (resume-view-line merge-pr))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (stderr-has? output (str "is not approved at head")))))
-
-(deftest disarms-an-in-review-build-with-a-moved-head
-  (let (root (unwrap-ok (setup-merging "merge-in-review-moved"
-                                       (assoc
-                                         (merge-settings)
-                                         :items-json (status-items (vec (clone merge-item))
-                                                                   (str "in_review"))
-                                         :view-json (clone moved-armed-view))
-                                       (clone approved-item-json)))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (show-line merge-item))))
-    (assert (contains? (sequence-text root)
-                       (as-str (resume-view-line merge-pr))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (stderr-has? output (str "not the approved")))))
-
-(deftest ignores-an-unarmed-fixing-build
-  (let (root (unwrap-ok (setup-merging "merge-fixing-unarmed"
-                                       (assoc (merge-settings)
-                                              :items-json (status-items (vec (clone
-                                                                               merge-item))
-                                                                        (str "fixing"))
-                                              :view-json (clone open-view))
-                                       (clone fixing-item-json)))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 0))
-    (assert (not (contains? (sequence-text root) "--disable-auto")))
-    (assert (not (stderr-has? output (str "is fixing"))))))
-
-(deftest disarms-when-the-item-list-fails
+(deftest stops-when-the-item-list-fails
   (let (root (unwrap-ok (setup "merge-list-fails"
                                (assoc (merge-settings)
                                       :list-exit 9
                                       :list-error (str "list refused")
                                       :item-json (clone merging-item-json)
-                                      :view-json (clone armed-view)
-                                      :next-json (clone merge-next))))
+                                      :view-json (clone clean-view))))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
     (assert (stderr-has? output (str "list refused")))
-    (assert (not (contains? (sequence-text root) "item close")))))
+    (assert (not (stderr-has? output (str "armed builds"))))
+    (assert (= (merge-count root) 0))))
 
-(deftest disarms-on-sigint-while-arming
-  (let (root (unwrap-ok (setup "merge-signal-arm"
-                               (assoc (merge-settings)
-                                      :merge-signal (str "INT"))))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (merge-line))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (stderr-has? output (str "SIGINT")))
-    (assert (not (contains? (sequence-text root) "item close")))))
-
-(deftest disarms-every-merging-build-when-next-fails-on-a-signal
-  (let (root (unwrap-ok (setup-two "merge-next-signal"
-                                   (assoc (merge-settings)
-                                          :items-json (merging-items (vec
-                                                                       (clone merge-item)
-                                                                       (clone second-item)))
-                                          :next-signal (str "INT")
-                                          :stop-after 1)))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line second-pr))))
-    (assert (stderr-has? output (str "SIGINT")))
-    (assert (not (contains? (sequence-text root) "item close")))))
-
-(deftest disarms-every-merging-build-when-the-first-view-fails-on-a-signal
-  (let (root (unwrap-ok (setup "merge-view-signal"
-                               (assoc (merge-settings)
-                                      :items-json (merging-items (vec (clone merge-item)
-                                                                      (clone second-item)))
-                                      :view-json (clone armed-view)
-                                      :later-view-json (clone armed-view)
-                                      :view-signal (str "INT")
-                                      :view-signal-pr (clone merge-pr)
-                                      :view-exit 9
-                                      :view-exit-pr (clone merge-pr)
-                                      :view-error (str "view refused"))))
-        _first (unwrap-ok (item-file root merge-item (clone merging-item-json)))
-        _second (unwrap-ok
-                  (item-file
-                    root second-item
-                    (item-json-for second-item (str "merging") true second-pr)))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line second-pr))))
-    (assert (stderr-has? output (str "SIGINT")))
-    (assert (not (contains? (sequence-text root) "item close")))))
-
-(deftest disarms-every-merging-build-on-sigint-while-arming
-  (let (root (unwrap-ok (setup "merge-signal-arm-two"
-                               (assoc (merge-settings)
-                                      :items-json (merging-items (vec (clone second-item)))
-                                      :merge-signal (str "INT"))))
-        _second (unwrap-ok
-                  (item-file
-                    root second-item
-                    (item-json-for second-item (str "merging") true second-pr)))
-        _view (unwrap-ok
-                (write-file root (str "view-" second-pr ".json") armed-view))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line second-pr))))
-    (assert (stderr-has? output (str "SIGINT")))
-    (assert (not (contains? (sequence-text root) "item close")))))
-
-(deftest disarms-a-merge-with-no-merging-event-in-the-log
+(deftest stops-a-merge-with-no-merging-event-in-the-log
   (let (root (unwrap-ok (setup-merging "merge-no-start"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :log-json (str "{\"events\":[]}")
-                                              :view-json (clone armed-view))
-                                       merging-item-json))
+                                       (assoc (merging-settings (clone
+                                                                  clean-view))
+                                              :log-json (str "{\"events\":[]}"))
+                                       (clone merging-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
+    (assert (= (merge-count root) 0))
     (assert (stderr-has? output
                          (str
                            "PR 12 has no move to merging in the rmap log")))))
 
 (deftest reads-the-item-list-once-per-pass
   (let (root (unwrap-ok (setup-merging "merge-one-list"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :next-json (clone empty-next)
-                                              :view-json (clone armed-view))
-                                       merging-item-json))
+                                       (assoc (merging-settings (clone
+                                                                  blocked-view))
+                                              :next-json (clone empty-next))
+                                       (clone merging-item-json)))
         output (unwrap-ok (run root))
         startup-and-pass 2)
     (assert (= (exit-code output) 0))
@@ -928,92 +737,35 @@
                             (str "rmap item list"))
                startup-and-pass))))
 
-(deftest disarms-the-armed-build-when-the-stop-cannot-list-items
-  (let (root (unwrap-ok (setup "merge-signal-unlisted"
-                               (assoc (merge-settings)
-                                      :merge-signal (str "INT")
-                                      :list-exit 9
-                                      :list-error (str "list refused")
-                                      :list-fail-from 3
-                                      :stop-after 2)))
+(deftest fails-a-closed-pull-request
+  (let (root (unwrap-ok (setup-view
+                          "merge-closed"
+                          (view-json approved-head "UNKNOWN" "CLOSED")))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (stderr-has? output
-                         (str "the armed builds could not be listed")))))
-
-(deftest logs-one-item-line-per-build-disarmed-on-a-signal
-  (let (root (unwrap-ok (setup-two "merge-signal-lines"
-                                   (assoc (merge-settings)
-                                          :items-json (merging-items (vec
-                                                                       (clone merge-item)
-                                                                       (clone second-item)))
-                                          :next-json (clone empty-next)
-                                          :next-signal (str "INT"))))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
-    (assert (= (occurrences (stderr-text output) (str "stopped on SIGINT"))
-               2))
-    (assert (stderr-has? output (str "PR 12 stopped on SIGINT")))
-    (assert (stderr-has? output (str "PR 13 stopped on SIGINT")))
-    (assert (stderr-has? output (clone merge-item)))
-    (assert (stderr-has? output (clone second-item)))))
-
-(deftest disarms-and-fails-a-closed-pull-request
-  (let (root (unwrap-ok (setup-merging "merge-closed"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :view-json (str "{\"state\":\"CLOSED\",\"headRefOid\":\""
-                                                              approved-head
-                                                              "\",\"autoMergeRequest\":null}"))
-                                       merging-item-json))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (not (contains? (sequence-text root) "--auto")))
+    (assert (= (merge-count root) 0))
     (assert (not (contains? (sequence-text root) "item close")))
     (assert (stderr-has? output
                          (str "PR 12 was closed without merging")))))
 
-(deftest disarms-and-fails-an-unknown-pull-request-state
-  (let (root (unwrap-ok (setup-merging "merge-unknown-state"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :view-json (str "{\"state\":\"LOCKED\",\"headRefOid\":\""
-                                                              approved-head
-                                                              "\",\"autoMergeRequest\":null}"))
-                                       merging-item-json))
+(deftest fails-an-unknown-pull-request-state
+  (let (root (unwrap-ok (setup-view "merge-unknown-state"
+                                    (view-json approved-head "CLEAN" "LOCKED")))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
-    (assert (not (contains? (sequence-text root) "--auto")))
+    (assert (= (merge-count root) 0))
     (assert (stderr-has? output
                          (str "unknown pull request state `LOCKED`")))))
 
-(deftest disarms-when-the-merge-state-view-is-invalid
-  (let (root (unwrap-ok (setup-merging "merge-view-invalid"
-                                       (assoc (merge-settings)
-                                              :items-json (merging-items (vec (clone
-                                                                                merge-item)))
-                                              :view-json (str "{"))
-                                       (clone merging-item-json)))
+(deftest fails-when-the-merge-state-view-is-invalid
+  (let (root (unwrap-ok (setup-view "merge-view-invalid" (str "{")))
         output (unwrap-ok (run root))
         message (str "merge: " merge-item ": `gh pr view "
                      merge-pr
-                     " --json state,headRefOid,autoMergeRequest`"
+                     " --json state,headRefOid,mergeStateStatus`"
                      " exited 0: invalid merge state JSON:"
                      " unexpected end at 1"))
     (assert (= (exit-code output) 1))
-    (assert (contains? (sequence-text root)
-                       (as-str (resume-view-line merge-pr))))
-    (assert (contains? (sequence-text root)
-                       (as-str (disarm-line merge-pr))))
     (assert (contains? (sequence-text root) (as-str message)))
-    (assert (stderr-has? output
-                         (str "disarmed     gh pr merge 12 --disable-auto")))
+    (assert (not (stderr-has? output (str "disarmed"))))
     (assert (not (contains? (sequence-text root) "item close")))))

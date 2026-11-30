@@ -1,49 +1,45 @@
 (module
-  "Reads a pull request's merge state, closes a merged item and disarms auto-merge before a failure that leaves the item open.")
+  "Reads a pull request's merge state and closes a merged item.")
 
-(use controller/failure ->disarmed-command-failure
-                        controller-error disarm-outcome
-                        merge-error)
-
+(use controller/failure controller-error merge-error)
 (use controller/fields field-error->message required-text)
+(use controller/item-list item-status)
+(use controller/json json-error->message parse-json)
 
-(use controller/json json-error->message json-field
-                     json-object? parse-json)
-
-(use controller/merge-commands close-command disarm-command
+(use controller/merge-commands close-command
                                merge-state-view-command)
 
 (use controller/merge-retry execute-github)
 
 (use controller/merge-target invalid-output
                              ledger-change-failure
+                             merge-approval
                              merge-command-failure
-                             merge-event merge-outcome
-                             report-event)
+                             merge-event report-event)
 
-(use controller/process command-detail execute successful?)
+(use controller/process execute successful?)
 
-(export auto-merge-state close-item closed-error disarm
-        disarm-and-stop disarm-once head-change-error
-        item-fixing-error merge-state not-approved-error
+(export check-merge-target close-item closed-error
+        head-change-error merge-readiness merge-state
         pr-state read-merge-state timed-out-error)
 
-(def already-disarmed-message
-  (str "Pull request is not in auto merge state"))
+(def ready-merge-states
+  (vec (str "CLEAN")
+       (str "HAS_HOOKS")
+       (str "UNSTABLE")))
 
 (defstruct merge-state
   :state pr-state
-  :head string
-  :auto-merge auto-merge-state)
+  :head string)
 
 (defenum pr-state
-  open
+  (open merge-readiness)
   merged
   closed)
 
-(defenum auto-merge-state
-  armed
-  not-armed)
+(defenum merge-readiness
+  ready
+  not-ready)
 
 (defn read-merge-state (repo settings item target)
   (let (command (merge-state-view-command (:pull-request target))
@@ -53,10 +49,19 @@
       (parse-merge-state item command (:stdout outcome))
       (err (merge-command-failure item command outcome)))))
 
-(defn item-fixing-error (item target)
-  (let (pull-request (clone (:pull-request target)))
-    (controller-error/merge-failed (merge-error/item-fixing (clone item)
-                                                            pull-request))))
+(defn close-item (repo settings item target)
+  (let (command (close-command item)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (do
+        (report-event settings merge-event/closed target)
+        (ok (do)))
+      (err (ledger-change-failure item command outcome)))))
+
+(defn check-merge-target (item target)
+  (match (:item-status target)
+    (fixing (err (item-fixing-error item target)))
+    (_ (check-approval item target))))
 
 (defn closed-error (item target)
   (controller-error/merge-failed (merge-error/pr-closed (clone item)
@@ -70,42 +75,21 @@
                                    (clone (:head target))
                                    (clone (:head state)))))
 
-(defn disarm-and-stop (repo settings item pull-request failure)
-  (match (disarm repo settings item pull-request)
-    ((err disarm-failure) (err disarm-failure))
-    ((ok command) (err (with-disarmed-command failure command)))))
-
-(defn close-item (repo settings item target)
-  (let (command (close-command item)
-        outcome (execute repo command))
-    (if (successful? outcome)
-      (do
-        (report-event settings merge-event/closed target)
-        (ok merge-outcome/merged))
-      (err (ledger-change-failure item command outcome)))))
-
-(defn disarm-once (repo pull-request)
-  (let (command (disarm-command pull-request)
-        outcome (execute repo command))
-    (if (or (successful? outcome) (already-disarmed? outcome))
-      (disarm-outcome/disarmed (clone pull-request))
-      (disarm-outcome/not-disarmed (clone pull-request)
-                                   (:code outcome)
-                                   (command-detail outcome)))))
-
 (defn timed-out-error (item target settings)
   (controller-error/merge-failed (merge-error/timed-out
                                    (clone item)
                                    (clone (:pull-request target))
                                    (:timeout-seconds settings))))
 
-(defn disarm (repo settings item pull-request)
-  (let (command (disarm-command pull-request)
-        outcome (execute-github repo command
-                                (:retry-delay-seconds settings)))
-    (if (or (successful? outcome) (already-disarmed? outcome))
-      (ok (clone (:label command)))
-      (err (merge-command-failure item command outcome)))))
+(defn check-approval (item target)
+  (match (:approval target)
+    (approved (ok (do)))
+    (not-approved (err (not-approved-error item target)))))
+
+(defn item-fixing-error (item target)
+  (let (pull-request (clone (:pull-request target)))
+    (controller-error/merge-failed (merge-error/item-fixing (clone item)
+                                                            pull-request))))
 
 (defn not-approved-error (item target)
   (controller-error/merge-failed (merge-error/not-approved
@@ -126,49 +110,30 @@
 (defn merge-state-fields (document)
   (let-try (state (state-text document "state")
             head (state-text document "headRefOid")
-            pr-state (pr-state-of state))
-    (ok (->merge-state :state pr-state
-                       :head head
-                       :auto-merge (auto-merge-field document)))))
+            status (state-text document "mergeStateStatus")
+            pr-state (pr-state-of state (text->merge-readiness status)))
+    (ok (->merge-state :state pr-state :head head))))
 
 (defn state-text (document key)
   (map-err (required-text document key key)
            field-error->message))
 
-(defn pr-state-of (text)
-  (ok-or (text->pr-state (as-str text))
+(defn pr-state-of (text readiness)
+  (ok-or (text->pr-state (as-str text) readiness)
          (str "unknown pull request state `" text "`")))
 
-(defn auto-merge-field (document)
-  (match (json-field document "autoMergeRequest")
-    (none auto-merge-state/not-armed)
-    ((some value) (auto-merge-value value))))
-
-(defn auto-merge-value (value)
-  (if (json-object? value)
-    auto-merge-state/armed auto-merge-state/not-armed))
-
-(defn already-disarmed? (outcome)
-  (let (stderr (lower-case (as-str (:stderr outcome)))
-        marker (lower-case (as-str already-disarmed-message)))
-    (contains? (as-str stderr) (as-str marker))))
+(defn text->merge-readiness (text)
+  (if (contains? ready-merge-states (str text))
+    merge-readiness/ready merge-readiness/not-ready))
 
 (defn invalid-merge-state-output (item command reason)
   (invalid-output item command
                   (str "invalid merge state JSON")
                   reason))
 
-(defn with-disarmed-command (failure command)
-  (match failure
-    ((command-failed report)
-     (controller-error/disarmed-command-failed (->disarmed-command-failure
-                                                 :failure (clone report)
-                                                 :command (clone command))))
-    (_ (clone failure))))
-
-(defn text->pr-state (text)
+(defn text->pr-state (text readiness)
   (cond
-    ((= text "OPEN") (some pr-state/open))
+    ((= text "OPEN") (some (pr-state/open readiness)))
     ((= text "MERGED") (some pr-state/merged))
     ((= text "CLOSED") (some pr-state/closed))
     (else none)))

@@ -1,93 +1,49 @@
 (module
-  "Starts the merge of an approved pull request: runs the preflight, moves the item to merging and arms auto-merge.")
+  "Starts the merge of an approved pull request: runs the preflight and moves the item to merging.")
 
 (use controller/failure controller-error merge-error)
 (use controller/item-list item-status)
 
-(use controller/json json-error->message json-field
-                     json-text parse-json)
-
 (use controller/merge-commands advance-command
                                auto-merge-command
-                               fixing-command merge-command
-                               merge-mode
-                               record-head-command
                                repo-view-command
-                               required-checks-command
-                               show-command
-                               update-branch-command)
+                               required-checks-command)
 
-(use controller/merge-state close-item disarm-and-stop
-                            item-fixing-error
-                            not-approved-error
-                            read-merge-state)
-
+(use controller/merge-state check-merge-target)
 (use controller/merge-retry execute-github)
-(use controller/runner ->send-request)
-(use controller/runner-adapter send-command-for)
 
-(use controller/merge-target ->merge-settings ->merge-target
-                             invalid-item-output
+(use controller/merge-target ->merge-settings
                              ledger-change-failure
-                             merge-approval
                              merge-command-failure
                              merge-event merge-outcome
                              merge-settings
                              read-merge-target report-event)
 
-(use controller/process ->command command command-detail
-                        execute successful?)
+(use controller/process command execute successful?)
 
-(export ->merge-settings enable-auto-merge merge-settings
-        start-merge)
+(export ->merge-settings merge-settings start-merge)
 
-(def clean-status-message
-  (str "Pull request is in clean status"))
+(defn start-merge (repo settings item)
+  (let-try (target (read-merge-target repo item)
+            _ (check-merge-target item target))
+    (start-checked-merge repo settings item target)))
 
-(defenum arming-failure
-  recover
-  report)
-
-(defn start-merge (repo config settings item)
-  (match (read-merge-target repo item)
-    ((err failure) (err failure))
-    ((ok target)
-     (guard-merge-target repo config settings item target))))
-
-(defn enable-auto-merge (repo config settings item target)
-  (arm-auto-merge repo config settings item target
-                  (merge-command (:merge config) merge-mode/auto target)
-                  arming-failure/recover))
-
-(defn guard-merge-target (repo config settings item target)
-  (match (:item-status target)
-    (fixing (disarm-and-stop repo settings item
-                             (:pull-request target)
-                             (item-fixing-error item target)))
-    (_ (guard-approval repo config settings item target))))
-
-(defn guard-approval (repo config settings item target)
-  (match (:approval target)
-    (approved (prepare-merge repo config settings item target))
-    (not-approved (disarm-and-stop repo settings item
-                                   (:pull-request target)
-                                   (not-approved-error item target)))))
-
-(defn prepare-merge (repo config settings item target)
+(defn start-checked-merge (repo settings item target)
   (match (:item-status target)
     (merging (ok merge-outcome/waiting))
-    (_ (first-merge repo config settings item target))))
+    (_ (first-merge repo settings item target))))
 
-(defn first-merge (repo config settings item target)
-  (match (preflight repo settings item)
-    ((err failure) (err failure))
-    ((ok _)
-     (advance-and-enable repo config settings item target))))
+(defn first-merge (repo settings item target)
+  (let-try (_ (preflight repo settings item)
+            _ (advance-item repo item))
+    (do
+      (report-event settings merge-event/merging target)
+      (ok merge-outcome/started))))
 
 (defn preflight (repo settings item)
-  (match (repo-slug repo settings item)
-    ((err failure) (err failure))
-    ((ok slug) (check-settings repo settings item slug))))
+  (let-try (slug (repo-slug repo settings item)
+            _ (auto-merge-enabled repo settings item slug))
+    (required-status-checked repo settings item slug)))
 
 (defn repo-slug (repo settings item)
   (let (command (repo-view-command))
@@ -102,11 +58,6 @@
     (err (settings-refused-error (clone item)
                                  (str "the repository slug is empty")))
     (ok (str text))))
-
-(defn check-settings (repo settings item slug)
-  (match (auto-merge-enabled repo settings item slug)
-    ((err failure) (err failure))
-    ((ok _) (required-status-checked repo settings item slug))))
 
 (defn auto-merge-enabled (repo settings item slug)
   (let (command (auto-merge-command slug))
@@ -156,184 +107,12 @@
                                       (:label command)
                                       "` reports no required status check")))))
 
-(defn advance-and-enable (repo config settings item target)
-  (match (advance-item repo item)
-    ((err failure) (err failure))
-    ((ok _)
-     (do
-       (report-event settings merge-event/merging target)
-       (enable-auto-merge repo config settings item target)))))
-
 (defn advance-item (repo item)
   (let (command (advance-command item))
     (let (outcome (execute repo command))
       (if (successful? outcome)
         (ok (do))
         (err (ledger-change-failure item command outcome))))))
-
-(defn arm-auto-merge (repo config settings item target command recovery)
-  (let (outcome (execute-github repo command
-                                (:retry-delay-seconds settings)))
-    (armed-result repo config settings item target command
-                  outcome recovery)))
-
-(defn armed-result (repo config settings item target command outcome recovery)
-  (if (successful? outcome)
-    (ok merge-outcome/armed)
-    (failed-arming repo config settings item target command
-                   outcome recovery)))
-
-(defn failed-arming (repo config settings item target command outcome recovery)
-  (match recovery
-    (recover (handle-merge-failure repo config settings item
-                                   target command outcome))
-    (report (err (merge-command-failure item command outcome)))))
-
-(defn handle-merge-failure (repo config settings item target command outcome)
-  (if (clean-status-refusal? outcome)
-    (merge-directly repo config settings item target)
-    (handle-other-merge-failure repo config settings item
-                                target command outcome)))
-
-(defn handle-other-merge-failure (repo config settings item
-                                       target command
-                                       outcome)
-  (if (merge-conflict? outcome)
-    (update-branch-after-conflict repo config settings item
-                                  target)
-    (err (merge-command-failure item command outcome))))
-
-(defn merge-conflict? (outcome)
-  (or (contains? (lower-case (as-str (:stderr outcome)))
-                 "merge conflict")
-      (contains? (lower-case (as-str (:stdout outcome)))
-                 "merge conflict")))
-
-(defn update-branch-after-conflict (repo config settings item target)
-  (let (command (update-branch-command (:pull-request target))
-        outcome (execute-github repo command
-                                (:retry-delay-seconds settings)))
-    (if (successful? outcome)
-      (resume-after-update repo config settings item target)
-      (rebase-fallback repo (:runner config) item target outcome))))
-
-(defn resume-after-update (repo config settings item target)
-  (match (read-merge-state repo settings item target)
-    ((err failure) (err failure))
-    ((ok state)
-     (resume-at-head repo config settings item target
-                     (clone (:head state))))))
-
-(defn resume-at-head (repo config settings item target head)
-  (let (current (clone (:head target)))
-    (if (= head current)
-      (retry-enable-auto-merge repo config
-                               (clone settings)
-                               item target)
-      (record-head repo item head))))
-
-(defn record-head (repo item head)
-  (let (command (record-head-command item head)
-        outcome (execute repo command))
-    (if (successful? outcome)
-      (ok merge-outcome/handed-back)
-      (err (ledger-change-failure item command outcome)))))
-
-(defn retry-enable-auto-merge (repo config settings item target)
-  (arm-auto-merge repo config settings item target
-                  (merge-command (:merge config) merge-mode/auto target)
-                  arming-failure/report))
-
-(defn rebase-fallback (repo runner item target outcome)
-  (match (advance-to-fixing repo item)
-    ((err failure) (err failure))
-    ((ok _) (send-rebase-fix repo runner item target outcome))))
-
-(defn advance-to-fixing (repo item)
-  (let (command (fixing-command item)
-        outcome (execute repo command))
-    (if (successful? outcome)
-      (ok (do))
-      (err (ledger-change-failure item command outcome)))))
-
-(defn send-rebase-fix (repo runner item target outcome)
-  (let-try (worker (read-worker repo item))
-    (send-rebase-with-worker repo runner item target worker
-                             outcome)))
-
-(defn read-worker (repo item)
-  (let (command (show-command item)
-        outcome (execute repo command))
-    (if (successful? outcome)
-      (parse-worker item command (:stdout outcome))
-      (err (merge-command-failure item command outcome)))))
-
-(defn parse-worker (item command text)
-  (match (parse-json (as-str text))
-    ((ok document) (ok (optional-worker document)))
-    ((err failure)
-     (err (invalid-item-output item command
-                               (json-error->message failure))))))
-
-(defn optional-worker (document)
-  (match (json-field document "item")
-    (none none)
-    ((some item) (worker-from-item item))))
-
-(defn worker-from-item (item)
-  (match (json-field item "session")
-    (none none)
-    ((some session) (worker-from-session session))))
-
-(defn worker-from-session (session)
-  (match (json-field session "name")
-    (none none)
-    ((some name) (json-text name))))
-
-(defn send-rebase-with-worker (repo runner item target worker outcome)
-  (match worker
-    (none (err (settings-refused-error (clone item)
-                                       (str "the item has no worker session to rebase"))))
-    ((some name)
-     (send-rebase-message repo runner item target name outcome))))
-
-(defn send-rebase-message (repo runner item target worker outcome)
-  (let (command (send-command-for
-                  runner
-                  (->send-request
-                    :session (clone worker)
-                    :message (rebase-message item target outcome)))
-        outcome (execute repo command))
-    (if (successful? outcome)
-      (ok merge-outcome/handed-back)
-      (err (merge-command-failure item command outcome)))))
-
-(defn rebase-message (item target outcome)
-  (let (detail (command-detail outcome)
-        suffix (if (empty? detail)
-                 (str)
-                 (str ": " detail)))
-    (str "rebase: " item ": PR "
-         (:pull-request target)
-         " has merge conflicts and `gh pr update-branch "
-         (:pull-request target)
-         "` exited "
-         (:code outcome)
-         suffix
-         ". Rebase the pull request branch on main, push it, and record"
-         " a fixed report with the new head. A fresh review is needed"
-         " at the new head.")))
-
-(defn merge-directly (repo config settings item target)
-  (let (command (merge-command (:merge config) merge-mode/direct target))
-    (let (outcome (execute-github repo command
-                                  (:retry-delay-seconds settings)))
-      (if (successful? outcome)
-        (close-item repo settings item target)
-        (err (merge-command-failure item command outcome))))))
-
-(defn clean-status-refusal? (outcome)
-  (contains? (:stderr outcome) (as-str clean-status-message)))
 
 (defn settings-refused-error (item detail)
   (controller-error/merge-failed (merge-error/settings-refused item detail)))

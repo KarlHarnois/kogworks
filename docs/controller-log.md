@@ -17,7 +17,7 @@ The controller starts and messages sessions through the session runner named by 
 At 118 columns:
 
 ```
-14:02:11  ● controller started  factory-mvp · manager kw-manager · 3 running
+14:02:11  ● controller started  factory-mvp · manager kw-manager · 3/6 active
 
 14:02:12  rm-8bdc  build ▸ review ○ merge ○  building     Disarm auto-merge when the approved head changes or the ite…
 14:02:13  rm-35cb  build ▸ review ○ merge ○  building     Add kogworks check and remove the module and format commands
@@ -41,10 +41,9 @@ At 118 columns:
 14:23:02  rm-35cb  build ✓ review ✓ merge ✗  head moved   Add kogworks check and remove the module and format commands
           ├─ error        PR 34 head is 4f5a6b7, not the approved 9f1c2ab
           ├─ pr           #34  build-rm-35cb
-          ├─ disarmed     gh pr merge 34 --disable-auto
           ├─ manager      message sent to kw-manager
           ╰─ next         rerun, the new head needs a review
-14:23:02  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2 running
+14:23:02  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
           ├─ running      rm-9a01 building 4m · its session keeps running
           ├─ running      rm-d210 designing 3m · its session keeps running
           ╰─ rerun        kogworks controller --repo . --poll 30
@@ -66,7 +65,7 @@ Below 110 columns the track shows glyphs only:
 
 | Line | Shape |
 |---|---|
-| Start | `time  ● controller started  <name> · manager <session> · <n> running` |
+| Start | `time  ● controller started  <name> · manager <session> · <n>/<max> active` |
 | Item | `time  id  track  status  title` |
 | Sub-line | `├─ label  value`, indented under the item ID |
 | Alive | `time  · running <id> <status> <n>m, ... · <n> merged` |
@@ -75,7 +74,7 @@ Below 110 columns the track shows glyphs only:
 
 Columns are two spaces apart. The time is local wall-clock time as `HH:MM:SS`.
 
-The start line is the first line of a run. `<n> running` is the count of the roadmap's items in the status `dispatched`, `reported`, `in_review`, `fixing` or `merging` when the controller starts, and prints even when it is 0.
+The start line is the first line of a run. It ends with `<n>/<max> active`, such as `6/6 active`, so you see at a glance whether the roadmap has a free slot. `<n>` is the count of the roadmap's active items: the items in the status `dispatched`, `reported`, `in_review`, `fixing` or `merging` when the controller starts. It prints even when it is 0. `<max>` is the roadmap's max active in rmap. When the roadmap has no max active, or the controller stops before it reads one, the line ends with `<n> active`.
 
 When no manager is configured, the start line reads `no manager` in yellow in place of `manager <session>`.
 
@@ -131,6 +130,17 @@ The status is at most 11 characters. It carries no SHA and no duration.
 
 Red statuses stop the controller. Yellow statuses do not.
 
+### Merge
+
+The controller merges a pull request itself and never arms GitHub auto-merge. The controller prints `merging` once, when the item moves to `merging`. On each pass, the controller reads the pull request of each build in `merging` once:
+
+- An already merged pull request: the controller closes the item and prints `merged #n`.
+- The merge state `CLEAN`, `HAS_HOOKS` or `UNSTABLE`: the controller runs `gh pr merge <n> --merge --match-head-commit <approved head>`. In the same pass or the next, the controller closes the item and prints `merged #n` once the pull request reports merged.
+- Any other merge state: the controller prints nothing and reads the pull request again on the next pass. A running check, an unknown state and a conflict each wait this way.
+- A merge that GitHub refuses as not mergeable yet waits for the next pass too.
+
+The controller merges at most one pull request in a pass, because each merge moves the base branch. A build in `merging` for longer than `--merge-timeout` fails as `timed out`.
+
 ### Title
 
 The title is last on the line. It uses the default text color. It is cut with `…` to fit the terminal width, and never for any other reason.
@@ -148,7 +158,6 @@ Under a failure, in this order:
 | `error` | the error message, in red | always |
 | `exit <code>` | the command that failed | a command failed |
 | `pr` | `#n`, the branch, and the head when known | the item has a pull request |
-| `disarmed` | the command that turned auto-merge off | auto-merge was turned off |
 | `cleanup` | the command that ended the session | a session failed to start |
 | `manager` | `message sent to <session>` | a manager is configured |
 | `next` | what the person does next | always, and last |
@@ -199,7 +208,6 @@ Failures:
 14:52:57  rm-9a01  build ✓ review ✓ merge ✗  timed out    Show a heartbeat line while the controller waits on long bu…
           ├─ error        PR 35 did not merge within 3600 seconds
           ├─ pr           #35  build-rm-9a01 @ 4be21c0
-          ├─ disarmed     gh pr merge 35 --disable-auto
           ├─ manager      message sent to kw-manager
           ╰─ next         find what holds #35 open, then rerun
 
@@ -238,7 +246,7 @@ The line is gray. It names each running item with its status and the whole minut
 
 ## Stop block
 
-When the controller stops, it prints the stop line with the counts of merged, accepted, failed and running items for this run. Under it:
+When the controller stops, it prints the stop line with the counts of merged, accepted and failed items for this run, then the count of active items in the same `<n>/<max> active` or `<n> active` form as the start line. Under it:
 
 | Label | Value |
 |---|---|
@@ -276,7 +284,7 @@ Colors are fixed 24-bit values so that the terminal theme does not change them.
 | `<n> merged` and `<n> accepted` in the stop line | success |
 | `<n> failed` in the stop line | failure |
 | each `·` in the stop line | secondary |
-| `<n> running` in the stop line | default |
+| `<n>/<max> active` or `<n> active` in the stop line | default |
 | the item ID on a `running` sub-line | bold |
 | `· its session keeps running` on a `running` sub-line | secondary |
 | the owner before a sub-line when output is not a terminal | secondary |
@@ -301,12 +309,11 @@ Rules:
 When stderr is a file or a pipe, each sub-line carries the item ID so that a search for the ID finds every line of that item:
 
 ```
-14:02:11  ● controller started  factory-mvp · manager kw-manager · 3 running
+14:02:11  ● controller started  factory-mvp · manager kw-manager · 3/6 active
           rm-35cb  ├─ pr           #34  build-rm-35cb
-          rm-35cb  ├─ disarmed     gh pr merge 34 --disable-auto
           rm-35cb  ├─ manager      message sent to kw-manager
           rm-35cb  ╰─ next         rerun, the new head needs a review
-14:23:02  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2 running
+14:23:02  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
           controller  ├─ running      rm-9a01 building 4m · its session keeps running
           controller  ├─ running      rm-d210 designing 3m · its session keeps running
 ```
@@ -317,6 +324,8 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 |---|---|
 | Lifecycle changes | `rmap log --since <event id> --json`, event types `item-claimed`, `item-reported`, `review-started`, `item-reviewed`, `item-advanced`, `head-recorded`, `session-ended`, `item-closed` |
 | Title, kind, criteria, verdicts, reviews | `rmap item show <id> --json`, fields `item`, `criterion_verdicts`, `pull_request.reviews` |
+| `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status |
+| `<max>` in `<n>/<max> active` | `rmap list --json`, field `max_active` of the roadmap |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
 | Failures | the controller's own errors |
 
