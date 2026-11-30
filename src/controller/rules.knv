@@ -1,7 +1,9 @@
 (module
   "Reads rmap's next, ready, item list and roadmap list JSON into the controller's decisions and counts.")
 
-(use controller/fields field-error->message required-field)
+(use controller/fields field-error field-error->message
+                       required-field)
+
 (use controller/json json json-array json-field json-text)
 
 (export ->roadmap-load action-kind action-kind->text actor
@@ -114,12 +116,15 @@
     (none 0)
     ((some found) (count-running found))))
 
+(type roadmap-max-active
+  (fn ((ref json) (ref str))
+    (result (option int) field-error)))
+
 (defn roadmap-max-active (document roadmap)
-  (-> (json-field document "roadmaps")
-      (then-some json-array)
-      (then-some (fn (roadmaps) (named-roadmap roadmaps roadmap)))
-      (then-some (fn (found) (json-field found "max_active")))
-      (then-some json-whole-number)))
+  (let-try (roadmaps (required-field document "roadmaps" "roadmaps")
+            found (named-roadmap roadmaps roadmap))
+    (optional-whole-number (json-field found "max_active")
+                           (str (roadmap-path roadmap) ".max_active"))))
 
 (defn first-dispatch (items)
   (match (first items)
@@ -361,20 +366,34 @@
     (else false)))
 
 (defn named-roadmap (roadmaps roadmap)
-  (map-some (find (iter roadmaps)
-              (fn (found) (roadmap-named? found roadmap)))
-            clone))
+  (ok-or (roadmap-in roadmaps roadmap)
+         (field-error/missing-field (roadmap-path roadmap))))
+
+(defn roadmap-in (roadmaps roadmap)
+  (then-some (json-array roadmaps)
+    (fn (items)
+      (map-some (find (iter items)
+                  (fn (found) (roadmap-named? found roadmap)))
+                clone))))
+
+(defn roadmap-path (roadmap)
+  (str "roadmaps[name=" roadmap "]"))
 
 (defn roadmap-named? (found roadmap)
   (= (-> (json-field found "name") (then-some json-text))
      (some (str roadmap))))
 
-(defn json-whole-number (value)
-  (match value
-    ((number text) (ok-value (parse (as-str text))))
-    (_ none)))
+(defn optional-whole-number (value path)
+  (match (unwrap-or value json/null)
+    (null (ok none))
+    ((number text) (map-ok (whole-number text path) some))
+    (_ (err (field-error/non-number-field path)))))
 
-(defn ok-value (parsed)
-  (match parsed
-    ((ok whole) (some whole))
-    ((err _) none)))
+(type whole-number
+  (fn ((ref string) (ref string))
+    (result int field-error)))
+
+(defn whole-number (text path)
+  (map-err (parse (as-str text))
+    (fn (cause)
+      (field-error/non-whole-number-field (clone path) cause))))
