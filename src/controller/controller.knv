@@ -21,7 +21,8 @@
 (use controller/manager ensure-manager)
 
 (use controller/log-report print-action print-failure
-                           print-merge-line print-start
+                           print-merge-line
+                           print-signal-stop print-start
                            print-stop read-log-item
                            review-log-item)
 
@@ -55,7 +56,8 @@
 
 (use controller/signal install-stop-handlers
                        read-stop-signal
-                       restore-stop-handlers)
+                       restore-stop-handlers
+                       stop-signal->exit-code)
 
 (use controller/rules action-kind action-kind->text
                       first-controller-action-skipping
@@ -148,13 +150,31 @@
 
 (defn run-controller-and-exit (repo settings once rerun)
   (let (mode (match once (on run-mode/one-pass) (off run-mode/polling)))
-    (match (run-controller repo settings mode)
+    (match (run-guarded-controller repo settings mode)
       ((ok _) (do))
       ((err failed)
-       (fail-stop repo
-                  (:report failed)
-                  (:merged failed)
-                  rerun settings)))))
+       (stop-after-failure repo failed rerun settings)))))
+
+(defn run-guarded-controller (repo settings mode)
+  (do
+    (install-stop-handlers)
+    (let (result (run-controller repo settings mode))
+      (restore-stop-handlers)
+      result)))
+
+(defn stop-after-failure (repo failed rerun settings)
+  (match (read-stop-signal)
+    ((some signal)
+     (signal-stop signal (:merged failed) rerun settings))
+    (none (fail-stop repo
+                     (:report failed)
+                     (:merged failed)
+                     rerun settings))))
+
+(defn signal-stop (signal merged rerun settings)
+  (do
+    (print-signal-stop (:remote settings) merged rerun)
+    (exit (stop-signal->exit-code signal))))
 
 (defn run-controller (repo settings mode)
   (match (read-factory repo)
@@ -222,24 +242,16 @@
                       (:roadmap config)
                       (some (clone (:manager config)))
                       running)
-         (run-guarded-loop repo config settings mode)))
+         (run-controller-loop
+           repo config settings mode
+           (->run-state :notices (vec)
+                        :watch (->session-watch :checked-at none :stuck (vec))
+                        :merged 0))))
       ((err failure)
        (err (->failed-run :report (start-failure config
                                                  (controller-error/item-list-failed
                                                    failure))
                           :merged 0))))))
-
-(defn run-guarded-loop (repo config settings mode)
-  (do
-    (install-stop-handlers)
-    (let (result (run-controller-loop
-                   repo config settings mode
-                   (->run-state :notices (vec)
-                                :watch (->session-watch :checked-at none
-                                                        :stuck (vec))
-                                :merged 0)))
-      (restore-stop-handlers)
-      result)))
 
 (type run-controller-loop
   (fn ((ref str)

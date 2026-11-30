@@ -254,6 +254,8 @@ When the controller stops, it prints the stop line with the counts of merged, ac
 | `running` | one line for each item still running: the ID, its status, the minutes, and `its session keeps running` |
 | `rerun` | the command that started the controller, in bold |
 
+A stop by SIGINT or SIGTERM shows the stop line alone. The stop block has no failure block and counts no failed item for the signal. If standard error is a terminal, the controller first prints a line break. The stop line then starts at the first column, below the `^C` that the terminal echoes. The controller exits with 130 for SIGINT and 143 for SIGTERM.
+
 ## Color
 
 Colors are fixed 24-bit values so that the terminal theme does not change them.

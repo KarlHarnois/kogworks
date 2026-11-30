@@ -48,7 +48,11 @@ A repeat design reviewer checks that the head fixed each earlier finding or that
 
 ## Merges
 
-The controller merges each approved pull request itself. It never arms GitHub auto-merge, so no pull request merges while the controller is stopped.
+The controller merges each approved pull request itself with the `gh-direct` merge method. It never arms GitHub auto-merge, so no pull request merges while the controller is stopped.
+
+Before a build moves to `merging`, the controller checks that the base branch has at least one required status check.
+
+You can stop the controller with Ctrl-C or SIGTERM at any moment. The controller prints the stop line alone and exits with 130 for SIGINT or 143 for SIGTERM. The next start reads each build in `merging` and continues from what GitHub and rmap show.
 
 On each pass, the controller reads every build in `merging` once. When GitHub reports a pull request ready, the controller runs `gh pr merge <n> --merge --match-head-commit <approved head>`. The controller merges at most one pull request in a pass. A pull request that is not ready waits for the next pass, up to `--merge-timeout`.
 

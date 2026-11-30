@@ -100,6 +100,8 @@
 
 (def review-branch (str "build-rm-0002"))
 
+(def kill-runs 4)
+
 (defn view-json (head merge-state state)
   (str "{\"headRefOid\":\"" head
        "\",\"mergeStateStatus\":\"" merge-state
@@ -173,6 +175,68 @@
 (defn write-file (root name text)
   (write-text (as-str (str root "/" name))
               (as-str text)))
+
+(defn kill-baseline-count ()
+  (let-try (root (setup-kill (str "merge-kill-baseline") 0)
+            _ (run root)
+            _ (run root))
+    (if (closed? root)
+      (map-err (parse-int-text (sequence-file root "kill-count"))
+        (fn (failure) (str failure)))
+      (err (str "the baseline run did not close the item")))))
+
+(defn setup-kill (name kill-after)
+  (let-try (root (setup name (kill-settings))
+            _ (item-file root merge-item approved-item-json)
+            _ (write-file root
+                          (str "items-after-advance.json")
+                          (merging-items (vec (clone merge-item))))
+            _ (write-file root
+                          (str "item-" merge-item "-after-advance.json")
+                          merging-item-json)
+            _ (write-file root (str "merged-view.json") merged-view)
+            _ (write-file root (str "kill-after") (str kill-after)))
+    (ok root)))
+
+(defn kill-settings ()
+  (assoc (merge-settings)
+         :view-json (clone clean-view)
+         :later-view-json (clone clean-view)))
+
+(defn assert-merged-after-kill (kill-after)
+  (let (root (unwrap-ok (setup-kill (str "merge-kill-" kill-after) kill-after))
+        codes (run-times root kill-runs))
+    (assert (= (filter-count codes 143) 1))
+    (assert (= (filter-count codes 0) (dec kill-runs)))
+    (assert (closed? root))
+    (assert (not (contains? (sequence-text root) "--auto")))))
+
+(defn run-times (root times)
+  (loop (index 0
+         codes (vec))
+    (if (>= index times)
+      codes
+      (recur (inc index)
+             (push-code! codes
+                         (exit-code (unwrap-ok (run root))))))))
+
+(defn push-code! (codes code)
+  (do (push! codes code) codes))
+
+(defn filter-count (codes code)
+  (len (collect (filter (iter codes)
+                  (fn (value) (= (deref value) code))))))
+
+(defn closed? (root)
+  (contains? (sequence-text root)
+             (as-str (close-line merge-item))))
+
+(defn sequence-file (root name)
+  (unwrap-ok (read-text (as-str (str root "/" name)))))
+
+(defn parse-int-text (text)
+  (the (result int parse-int-error)
+       (parse (as-str text))))
 
 (defn setup (name settings)
   (let (root (str "target/knave/controller-tests/" name))
@@ -631,7 +695,7 @@
     (assert (contains? (sequence-text root)
                        (as-str (close-line merge-item))))))
 
-(deftest exits-on-a-signal-without-touching-merging-builds
+(deftest prints-the-stop-line-alone-on-sigint
   (let (root (unwrap-ok (setup-two "merge-signal"
                                    (assoc (merge-settings)
                                           :items-json (merging-items (vec
@@ -640,12 +704,32 @@
                                           :next-json (clone empty-next)
                                           :next-signal (str "INT"))))
         output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
-    (assert (stderr-has? output
-                         (str "stopped on SIGINT; no merge was armed")))
-    (assert (= (occurrences (stderr-text output) (str "stopped on SIGINT"))
-               1))
+    (assert (= (exit-code output) 130))
+    (assert (stderr-has? output (str "controller stopped")))
+    (assert (stderr-has? output (str "0 failed")))
+    (assert (not (stderr-has? output (str "SIGINT"))))
+    (assert (not (stderr-has? output (str "error"))))
+    (assert (not (contains? (sequence-text root) "ringleader send")))
     (assert (not (contains? (sequence-text root) "--disable-auto")))))
+
+(deftest prints-the-stop-line-alone-on-sigterm
+  (let (root (unwrap-ok (setup "merge-signal-term"
+                               (assoc (merge-settings)
+                                      :next-json (clone empty-next)
+                                      :next-signal (str "TERM"))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 143))
+    (assert (stderr-has? output (str "controller stopped")))
+    (assert (stderr-has? output (str "0 failed")))
+    (assert (not (stderr-has? output (str "SIGTERM"))))))
+
+(deftest starts-the-stop-line-on-its-own-line-off-a-terminal
+  (let (root (unwrap-ok (setup "merge-signal-first-line"
+                               (assoc (merge-settings)
+                                      :next-json (clone empty-next)
+                                      :next-signal (str "INT"))))
+        output (unwrap-ok (run root)))
+    (assert (not (contains? (stderr-text output) "\n\n")))))
 
 (deftest stops-on-a-signal-after-a-merge
   (let (root (unwrap-ok (setup-merging "merge-signal-merge"
@@ -655,11 +739,21 @@
                                          :merge-signal (str "INT"))
                                        (clone merging-item-json)))
         output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 1))
+    (assert (= (exit-code output) 130))
     (assert (contains? (sequence-text root)
                        (as-str (close-line merge-item))))
-    (assert (stderr-has? output (str "SIGINT")))
+    (assert (stderr-has? output (str "0 failed")))
     (assert (not (contains? (sequence-text root) "--disable-auto")))))
+
+(deftest finishes-a-merge-after-a-kill-after-any-command
+  (let (total (unwrap-ok (kill-baseline-count)))
+    (assert (> total 10))
+    (loop (kill-after 1)
+      (if (> kill-after total)
+        (do)
+        (do
+          (assert-merged-after-kill kill-after)
+          (recur (inc kill-after)))))))
 
 (deftest stops-when-the-pass-item-show-is-refused
   (let (root (unwrap-ok (setup "merge-pass-show-refused"
