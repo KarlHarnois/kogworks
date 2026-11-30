@@ -18,13 +18,12 @@ The `controller` command runs `rmap`, `ringleader`, `gh` and `git` from the `PAT
 
 ## Factory
 
-A repository describes its factory in `.kogworks/factory.knv`. Each clause of the `roles` form names a role and its agent, and may name a skill and a brief:
+A repository describes its factory in `.kogworks/factory.knv`. Each clause of the `roles` form names a role and its agent, and may name a brief. The brief names the skills of the role:
 
 ```clojure
 (roles (manager :agent "claude"
                 :session "acme-manager")
-       (worker :agent "opencode"
-               :skill "writing-knave")
+       (worker :agent "opencode")
        (reviewer :agent "opencode"
                  :brief "docs/reviewer-brief.md"))
 ```
@@ -60,7 +59,17 @@ You can stop the controller with Ctrl-C or SIGTERM at any moment. The controller
 
 On each pass, the controller reads every build in `merging` once. When GitHub reports a pull request ready, the controller runs `gh pr merge <n> --merge --match-head-commit <approved head>`. The controller merges at most one pull request in a pass. A pull request that is not ready waits for the next pass, up to `--merge-timeout`.
 
+If an approved build's new head only merges the base branch cleanly, the controller carries the approval to that head. The controller runs `rmap pr carry` and starts no review. A merge that resolves a conflict, or any other change, gets a review as before.
+
 [`docs/controller-log.md`](docs/controller-log.md) lists what the log prints for each merge state.
+
+When 5 minutes pass with no other line, the controller prints a line that says nothing changed, with the active items and the merges since it started:
+
+```
+16:22:57  controller  no change for 5m
+          ├─ running      rm-4b4f fixing 7m · rm-e06e fixing 8m · rm-bfd7 building 7m · rm-dfeb building 5m
+          ╰─ merged       2 since 16:11
+```
 
 ## Session cleanup
 

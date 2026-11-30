@@ -2,13 +2,13 @@
   "Renders the controller log lines from the line model.")
 
 (use controller/log-model ->stage-entry active-reading
-                          log-settings log-status
+                          alive-line log-settings log-status
                           output-target pr-summary
                           running-item running-status
-                          skipped-line stage-entry
-                          stage-state start-line stop-line
-                          sub-line track track-form
-                          tree-branch)
+                          send-outcome skipped-line
+                          stage-entry stage-state start-line
+                          stop-line sub-line track
+                          track-form tree-branch)
 
 (use controller/log-palette color-mode style-open
                             text-style)
@@ -47,24 +47,26 @@
   :before string
   :after string)
 
+(type render-alive
+  (fn ((ref log-settings) (ref alive-line))
+    (vec string)))
+
 (defn render-alive (settings alive)
-  (let (full (full-alive-text alive))
-    (if (alive-full? settings alive full)
-      (vec (styled settings text-style/secondary (as-str full)))
-      (vec (styled settings text-style/secondary
-                   (as-str (counts-alive-text alive)))))))
+  (with-first-line (controller-header settings
+                                      (as-str (:time alive))
+                                      (as-str (quiet-status alive)))
+                   (render-sub-lines settings "controller"
+                                     (alive-sub-lines alive))))
 
 (defn render-start (settings start)
   (vec (start-text settings start)))
 
 (defn render-controller-failure (settings failure)
-  (let (line (str (styled settings text-style/secondary
-                          (as-str (:time failure)))
-                  "  controller  "
-                  (:status failure)))
-    (with-first-line line
-                     (render-sub-lines settings "controller"
-                                       (:sub-lines failure)))))
+  (with-first-line (controller-header settings
+                                      (as-str (:time failure))
+                                      (as-str (:status failure)))
+                   (render-sub-lines settings "controller"
+                                     (:sub-lines failure))))
 
 (type render-skipped
   (fn ((ref log-settings) (ref skipped-line))
@@ -108,15 +110,21 @@
                                              (branch-at sub-lines index)
                                              (at sub-lines index)))))))
 
-(defn alive-full? (settings alive text)
-  (if (empty? (:running alive))
-    false
-    (alive-fits? settings text)))
+(type controller-header
+  (fn ((ref log-settings) (ref str) (ref str))
+    string))
 
-(defn alive-fits? (settings text)
-  (match (:width settings)
-    (none true)
-    ((some width) (<= (display-width (as-str text)) width))))
+(defn controller-header (settings time status)
+  (str (styled settings text-style/secondary time)
+       "  controller  " status))
+
+(defn quiet-status (alive)
+  (str "no change for " (:quiet-minutes alive) "m"))
+
+(defn alive-sub-lines (alive)
+  (vec (sub-line/running-list (clone (:running alive)))
+       (sub-line/merged-since (:merged alive)
+                              (clone (:started alive)))))
 
 (type start-text
   (fn ((ref log-settings) (ref start-line))
@@ -145,25 +153,6 @@
   (match max-active
     (none (str count " active"))
     ((some cap) (str count "/" cap " active"))))
-
-(defn counts-alive-text (alive)
-  (str (:time alive)
-       "  · "
-       (len (:running alive))
-       " running · "
-       (:merged alive)
-       " merged · "
-       (:accepted alive)
-       " accepted"))
-
-(defn full-alive-text (alive)
-  (str (:time alive)
-       "  · running "
-       (join (collect (map (:running alive) running-description))
-             ", ")
-       " · "
-       (:merged alive)
-       " merged"))
 
 (defn item-prefix-width (item form)
   (let (status-width (max status-column-width
@@ -359,17 +348,6 @@
     (full (full-track settings stages))
     (glyphs (glyph-track settings stages))))
 
-(type running-description
-  (fn ((ref running-item)) string))
-
-(defn running-description (item)
-  (str (:id item)
-       " "
-       (running-status-text (:status item))
-       " "
-       (:minutes item)
-       "m"))
-
 (defn status-style (status)
   (match status
     (building text-style/secondary)
@@ -381,6 +359,7 @@
     (changes text-style/outcome)
     ((fixing _) text-style/secondary)
     (new-head text-style/outcome)
+    (approval-carried text-style/success)
     (abandoned text-style/outcome)
     (waiting text-style/outcome)
     (merging text-style/secondary)
@@ -410,6 +389,7 @@
     (changes (str "changes"))
     ((fixing round) (str "fixing (" round ")"))
     (new-head (str "new head"))
+    (approval-carried (str "approval carried"))
     (abandoned (str "abandoned"))
     (waiting (str "waiting"))
     (merging (str "merging"))
@@ -537,6 +517,9 @@
     ((pr summary) (pr-plain-value summary))
     ((cleanup command) (clone command))
     ((manager session) (str "message sent to " session))
+    ((asked-manager action session outcome)
+     (str action " · " (send-outcome-text session outcome)))
+    ((asked-user command) (clone command))
     ((next step) (clone step))
     ((criterion _ note) (clone note))
     ((criteria text) (clone text))
@@ -544,9 +527,20 @@
     ((reviewer text) (clone text))
     ((session text) (clone text))
     ((moved text) (clone text))
+    ((carried text) (clone text))
     ((decision text) (clone text))
     ((running item) (running-sub-line-value item))
+    ((running-list items) (running-list-value items))
+    ((merged-since count started) (str count " since " started))
     ((rerun command) (clone command))))
+
+(defn send-outcome-text (session outcome)
+  (match outcome
+    (sent (str "message sent to " session))
+    (skipped (str "message to " session " failed: "
+                  "an earlier message in this pass failed, so this one was not sent"))
+    ((failed reason)
+     (str "message to " session " failed: " reason))))
 
 (defn label-cell (settings label)
   (str (styled settings text-style/secondary label)
@@ -622,6 +616,25 @@
           (:branch summary)
           " @ " head))))
 
+(type running-list-value
+  (fn ((ref (vec running-item))) string))
+
+(defn running-list-value (items)
+  (if (empty? items)
+    (str "nothing")
+    (join (collect (map items running-description)) " · ")))
+
+(type running-description
+  (fn ((ref running-item)) string))
+
+(defn running-description (item)
+  (str (:id item)
+       " "
+       (running-status-text (:status item))
+       " "
+       (:minutes item)
+       "m"))
+
 (defn running-sub-line-value (item)
   (str (:id item)
        " "
@@ -650,6 +663,8 @@
     ((pr _) (str "pr"))
     ((cleanup _) (str "cleanup"))
     ((manager _) (str "manager"))
+    ((asked-manager _ _ _) (str "manager"))
+    ((asked-user _) (str "user"))
     ((next _) (str "next"))
     ((criterion index _) (str "criterion " index))
     ((criteria _) (str "criteria"))
@@ -657,8 +672,11 @@
     ((reviewer _) (str "reviewer"))
     ((session _) (str "session"))
     ((moved _) (str "moved"))
+    ((carried _) (str "carried"))
     ((decision _) (str "decision"))
     ((running _) (str "running"))
+    ((running-list _) (str "running"))
+    ((merged-since _ _) (str "merged"))
     ((rerun _) (str "rerun"))))
 
 (defn sub-line-limit-at (width base-width)

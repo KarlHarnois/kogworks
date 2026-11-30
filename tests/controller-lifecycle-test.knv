@@ -1,6 +1,6 @@
-(use controller/events ->item-count advanced-status
-                       closed-status lifecycle-change
-                       review-verdict)
+(use controller/events ->item-count ->review-mark
+                       advanced-status closed-status
+                       lifecycle-change review-verdict)
 
 (use controller/lifecycle ->item-event ->log-progress
                           ->running-entry advance-progress
@@ -9,24 +9,34 @@
                           review-session running-items-at)
 
 (use controller/log ->pr-summary ->running-item log-status
-                    running-status stage-state track)
+                    running-status stage-state sub-line
+                    track)
 
 (use controller/log-lines ->log-item)
-(use controller/merge-target merge-approval)
+
+(use controller/merge-target ->hand-back hand-back-reason
+                             merge-approval)
+
 (use controller/review review-approval review-mode)
+
+(use controller/review-evidence ->review-evidence
+                                review-evidence-read)
+
 (use controller/rules item-kind)
 
 (defn item-event-of (change item)
   (->item-event :change change
                 :at none
                 :item item
-                :read-error none))
+                :read-error none
+                :evidence review-evidence-read/not-read))
 
 (defn claimed-at (seconds)
   (->item-event :change (lifecycle-change/claimed (str "rm-0001"))
                 :at (some seconds)
                 :item (build-item merge-approval/not-approved)
-                :read-error none))
+                :read-error none
+                :evidence review-evidence-read/not-read))
 
 (defn build-item (approval)
   (->log-item :id (str "rm-0001")
@@ -38,6 +48,9 @@
               :pull-request (some (->pr-summary :number 12
                                                 :branch (str "build-rm-0001")
                                                 :head (some (str "abcdef0"))))))
+
+(defn fake-mark ()
+  (->review-mark :head (str "abcdef0") :session-id 2))
 
 (defn progress (fixing-count merged accepted running)
   (->log-progress :event-id 0
@@ -101,13 +114,15 @@
                 (->item-event :change change
                               :item (clone item)
                               :at none
-                              :read-error none))
+                              :read-error none
+                              :evidence review-evidence-read/not-read))
         events (vec (event (lifecycle-change/head-recorded (str "rm-0001")))
                     (event (lifecycle-change/review-started (str "rm-0001")
                                                             (str "review-rm-0001")))
                     (event (lifecycle-change/head-recorded (str "rm-0001")))
                     (event (lifecycle-change/reviewed (str "rm-0001")
-                                                      review-verdict/changes))
+                                                      review-verdict/changes
+                                                      (fake-mark)))
                     (event (lifecycle-change/head-recorded (str "rm-0001"))))
         report (report-events (progress 0 0 0 (vec)) events "14:00:00")
         statuses (collect (map (:lines report)
@@ -169,19 +184,23 @@
         events (vec (->item-event :change (lifecycle-change/claimed (str "rm-0001"))
                                   :item (clone item)
                                   :at none
-                                  :read-error none)
+                                  :read-error none
+                                  :evidence review-evidence-read/not-read)
                     (->item-event :change (lifecycle-change/advanced
                                             (str "rm-0001")
                                             advanced-status/fixing)
                                   :item (clone item)
                                   :at none
-                                  :read-error none)
+                                  :read-error none
+                                  :evidence review-evidence-read/not-read)
                     (->item-event :change (lifecycle-change/reviewed
                                             (str "rm-0001")
-                                            review-verdict/approve)
+                                            review-verdict/approve
+                                            (fake-mark))
                                   :item (clone item)
                                   :at none
-                                  :read-error none))
+                                  :read-error none
+                                  :evidence review-evidence-read/not-read))
         report (report-events (progress 0 0 0 (vec)) events "14:00:00")
         statuses (collect (map (:lines report)
                             (fn (line) (clone (:status line))))))
@@ -215,13 +234,15 @@
                 (->item-event :change change
                               :item (clone item)
                               :at none
-                              :read-error none))
+                              :read-error none
+                              :evidence review-evidence-read/not-read))
         events (vec (event (lifecycle-change/review-started (str "rm-0001")
                                                             (str "review-rm-0001")))
                     (event (lifecycle-change/review-started (str "rm-0001")
                                                             (str "design-rm-0001")))
                     (event (lifecycle-change/reviewed (str "rm-0001")
-                                                      review-verdict/approve))
+                                                      review-verdict/approve
+                                                      (fake-mark)))
                     (event (lifecycle-change/head-recorded (str "rm-0001"))))
         report (report-events (progress 0 0 0 (vec)) events "14:00:00")
         statuses (collect (map (:lines report)
@@ -237,6 +258,40 @@
                           (assoc (build-item merge-approval/approved)
                                  :pull-request none))
              (log-status/merged none))))
+
+(deftest a-fixing-line-keeps-its-hand-back-before-the-reasons
+  (let (item (assoc (build-item merge-approval/approved)
+                    :hand-back (some (->hand-back :reason (hand-back-reason/conflict
+                                                            (str "main"))
+                                                  :session (str "build-rm-0001")
+                                                  :after 0)))
+        events (vec (->item-event
+                      :change (lifecycle-change/advanced (str "rm-0001")
+                                                         advanced-status/fixing)
+                      :at none
+                      :item item
+                      :read-error none
+                      :evidence (review-evidence-read/read (->review-evidence
+                                                             :head (some (str "abcdef0"))
+                                                             :criteria-count 1
+                                                             :verdicts (vec)
+                                                             :reviews (vec)))))
+        report (report-events (progress 0 0 0 (vec)) events "14:00:00"))
+    (assert (= (:sub-lines (at (:lines report) 0))
+               (vec (sub-line/error (str "conflicts with main"))
+                    (sub-line/worker (str "message sent to build-rm-0001"))
+                    (sub-line/moved (str "in_review to fixing with no review verdict")))))))
+
+(deftest a-fixing-line-without-read-evidence-prints-no-reasons
+  (let (events (vec (->item-event :change (lifecycle-change/advanced
+                                            (str "rm-0001")
+                                            advanced-status/fixing)
+                                  :at none
+                                  :item (build-item merge-approval/not-approved)
+                                  :read-error none
+                                  :evidence review-evidence-read/not-read))
+        report (report-events (progress 0 0 0 (vec)) events "14:00:00"))
+    (assert (empty? (:sub-lines (at (:lines report) 0))))))
 
 (deftest a-running-item-shows-the-whole-minutes-since-its-status-began
   (let (claimed (advance-progress (progress 0 0 0 (vec))
