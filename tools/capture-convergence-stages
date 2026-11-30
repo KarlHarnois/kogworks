@@ -1,0 +1,127 @@
+#!/bin/bash
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+out=$repo/tests/fixtures/convergence
+scratch=$repo/target/scratch/convergence
+head_sha=abcdef0123456789abcdef0123456789abcdef01
+db=
+item=
+roadmap_id=
+
+ledger_rmap() {
+  rmap --db "$db" "$@"
+}
+
+normalized() {
+  if [ -n "$item" ]; then
+    sed -e "s/$item/rm-0001/g" -e "s/$roadmap_id/rm-0000/g"
+  else
+    sed -e "s/$roadmap_id/rm-0000/g"
+  fi
+}
+
+capture_stage() {
+  local dir=$out/stages/$1
+  mkdir -p "$dir"
+  ledger_rmap --json next --roadmap fake-roadmap | normalized > "$dir/next.json"
+  ledger_rmap --json ready --roadmap fake-roadmap | normalized > "$dir/ready.json"
+  ledger_rmap --json item list --roadmap fake-roadmap | normalized > "$dir/items.json"
+  ledger_rmap --json export | normalized > "$dir/export.json"
+  ledger_rmap --json log | normalized > "$dir/log.json"
+  if [ -n "$item" ]; then
+    ledger_rmap --json item show "$item" | normalized > "$dir/item.json"
+    ledger_rmap --json log --item "$item" | normalized > "$dir/item-log.json"
+  fi
+}
+
+capture_refusal() {
+  local name=$1
+  shift
+  ledger_rmap --actor controller "$@" 2>&1 | normalized > "$out/$name-refused.txt" || true
+}
+
+new_ledger() {
+  db=$scratch/$1.db
+  item=
+  rm -f "$db"
+  rmap init --db "$db" > /dev/null
+  ledger_rmap --actor user new fake-roadmap --manager fake-manager > /dev/null
+  roadmap_id=$(ledger_rmap --json list | jq -r '.roadmaps[0].id')
+}
+
+set_cap() {
+  ledger_rmap --actor controller roadmap set fake-roadmap --max-active 2 > /dev/null
+}
+
+add_item() {
+  item=$(ledger_rmap --actor user item add --roadmap fake-roadmap --title "Fake $1 item" \
+    --description "Fake item for the convergence test." \
+    --criterion "The fake criterion holds." --kind "$1" | awk '{print $2}')
+}
+
+claim_item() {
+  ledger_rmap --actor controller item claim "$item" --session "$1-$item" --branch "$1-$item" > /dev/null
+}
+
+capture_start() {
+  new_ledger empty
+  ledger_rmap --json list | normalized > "$out/roadmaps-uncapped.json"
+  set_cap
+  ledger_rmap --json list | normalized > "$out/roadmaps-capped.json"
+  ledger_rmap --json log --since 9999 > "$out/log-since-latest.json"
+  capture_stage empty
+}
+
+capture_dispatch() {
+  new_ledger "$1"
+  set_cap
+  add_item "$1"
+  capture_stage "open-$1"
+  claim_item "$1"
+  capture_stage "dispatched-$1"
+}
+
+capture_build() {
+  local reviewer designer
+  new_ledger build
+  set_cap
+  add_item build
+  capture_stage open-build
+  claim_item build
+  capture_stage dispatched-build
+  capture_refusal claim item claim "$item" --session "build-$item" --branch "build-$item"
+  echo "Done." | ledger_rmap --actor "build-$item" report "$item" --session "build-$item" \
+    --kind done --pr 7 --head "$head_sha" --file - > /dev/null
+  capture_stage in-review
+  reviewer=review-$item-abcdef0
+  ledger_rmap --actor controller review start "$item" --session "$reviewer" > /dev/null
+  capture_stage review-live
+  capture_refusal review review start "$item" --session "$reviewer"
+  ledger_rmap --actor "$reviewer" item verify "$item" 1 --met --reviewer "$reviewer" --head "$head_sha" > /dev/null
+  ledger_rmap --actor "$reviewer" pr review "$item" --verdict approve --kind behavior \
+    --head "$head_sha" --reviewer "$reviewer" > /dev/null
+  capture_stage behavior-approved
+  designer=design-$item-abcdef0
+  ledger_rmap --actor controller review start "$item" --session "$designer" > /dev/null
+  capture_stage design-live
+  ledger_rmap --actor "$designer" pr review "$item" --verdict approve --kind design \
+    --head "$head_sha" --reviewer "$designer" > /dev/null
+  capture_stage approved
+  ledger_rmap --actor controller item advance "$item" merging > /dev/null
+  capture_stage merging
+  cp "$db" "$scratch/merging.db"
+  ledger_rmap --actor controller item close "$item" > /dev/null
+  capture_stage merged
+  capture_refusal advance item advance "$item" merging
+  capture_refusal close item close "$item"
+  db=$scratch/merging.db
+  ledger_rmap --actor controller item advance "$item" fixing > /dev/null
+  capture_stage fixing
+}
+
+mkdir -p "$scratch"
+capture_start
+capture_dispatch research
+capture_dispatch design
+capture_build
