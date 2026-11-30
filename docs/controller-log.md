@@ -154,6 +154,10 @@ The controller also reads the pull request's mergeable state, before it moves a 
 2. When the update succeeds, the controller reads the pull request up to 5 times, `--merge-retry-delay` apart, until the head moves. It then records the new head with `rmap pr head`, which returns the build to `in_review` for a fresh review, and adds no hand back sub-lines. When the head has not moved after 5 reads, the controller takes step 3.
 3. When the update fails, or the head did not move, the controller sends the worker session a rebase message with `ringleader send`, then moves the item to `fixing`, in that order. The `fixing (n)` line of that move carries the hand back sub-lines. If the controller stops between the two steps, the next start finds the same conflict and sends the message again.
 
+With the mergeable state, the controller reads the checks on the pull request's head from the same `gh pr view` call. When the pull request does not conflict and a check on its head has finished and failed, the controller sends the worker session a message that names each failed check, then moves the item to `fixing`, in that order. This also comes before the merge timeout. The message asks for a fixed report with a new head. If the controller stops between the two steps, the next start finds the same failed check and sends the message again.
+
+A check run fails when it completes with the conclusion `FAILURE`, `TIMED_OUT`, `CANCELLED`, `ACTION_REQUIRED` or `STARTUP_FAILURE`. A status context fails in the state `FAILURE` or `ERROR`. A check that is still running is not a failure: the build waits for the next pass. One failed check sends the build back even while other checks still run. Only the checks on the pull request's current head count.
+
 A hand back does not stop the controller, and the controller takes the next action of another item. An item with no worker session to message fails as `refused`. The mergeable state `UNKNOWN` is not a conflict: the build waits for the next pass.
 
 ### Approval carry
@@ -235,16 +239,22 @@ The controller prints the `waiting` line once, when it raises the decision. Whil
 
 Under `fixing (n)`, only when no review verdict came before it: `moved`, reading `in_review to fixing with no review verdict`.
 
-Under `fixing (n)`, when the controller sent the build back because its pull request conflicts with the base branch:
+Under `fixing (n)`, when the controller sent the build back because its pull request conflicts with the base branch or a check failed on its head:
 
 | Label | Value |
 |---|---|
-| `error` | `conflicts with <base>`, with the pull request's base branch |
+| `error` | `conflicts with <base>`, with the pull request's base branch, or `checks failed: <names>`, with each failed check name once, separated by `, ` |
 | `worker` | `message sent to <session>`, with the worker session |
 
 ```
 05:02:45  rm-c35b  build ▸ review ○ merge ○  fixing (2)   Apply the factory's max active to the roadmap when the cont…
           ├─ error        conflicts with main
+          ╰─ worker       message sent to build-rm-c35b
+```
+
+```
+05:02:45  rm-c35b  build ▸ review ○ merge ○  fixing (2)   Apply the factory's max active to the roadmap when the cont…
+          ├─ error        checks failed: check, factory
           ╰─ worker       message sent to build-rm-c35b
 ```
 
@@ -402,6 +412,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 | `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status, read at start and again at stop |
 | `<max>` in `<n>/<max> active` | `rmap list --json`, field `max_active` of the roadmap |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
+| Minutes of a running item in the alive line and the stop block | the `at` time of the event that set its status, against the wall clock |
 | The decision under `waiting` | `rmap decision propose --roadmap <roadmap> --item <build> --file - --json`, field `decision.id` |
 | Failures | the controller's own errors |
 
