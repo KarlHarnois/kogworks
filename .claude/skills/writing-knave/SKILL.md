@@ -59,8 +59,7 @@ metadata:
 - Put the work that can fail in a function that returns a `result`. In `main`, call that function and `match` on the result. Print `(error->message failure)` with `eprintln`. Then call `(exit 1)`.
 - Return an `option` for a value that can be absent.
 - NEVER call `unwrap`, `expect`, `unwrap-ok`, `unwrap-err` or `expect-ok` outside a `deftest`.
-- Write a `type` signature only when inference needs it. Inference needs it when `knave check` asks for it, or when a function's `try` converts a failure. NEVER write any other type. The compiler infers each type and how each parameter is passed. A written type without `ref` takes ownership of the argument.
-- A needless signature is a `type` signature that inference does not need. You MAY remove a needless signature in any change, inside or outside the scope of your item.
+- NEVER write a type that `knave check` or a rule in this file does not ask for. The compiler infers each type and how each parameter is passed, and a written type without `ref` takes ownership of the argument.
 - If `knave check` reports a use of a moved value, remove the written type that took ownership. If no written type did, read the value before the move. If two places each own the value, write `(clone value)`. NEVER write a `clone` only to silence a moved-value error.
 
 ## Idioms
