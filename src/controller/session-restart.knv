@@ -1,0 +1,260 @@
+(module
+  "Lists the ringleader sessions, restarts each stuck worker or reviewer session, and tells the manager when a restart fails or the controller gives up.")
+
+(use controller/failure ->action-failure controller-error)
+(use controller/json json-error->message parse-json)
+(use controller/log log-status)
+(use controller/log-report print-session read-log-item)
+(use controller/manager list-command)
+(use controller/merge-commands send-command)
+
+(use controller/process ->command command-detail execute
+                        successful?)
+
+(use controller/rules action-kind->text)
+
+(use controller/session-watch ->stuck-session listed-session
+                              max-restarts
+                              parse-session-list
+                              plan-session-steps
+                              restart-standing session-state
+                              session-step session-turn
+                              stuck-session stuck-turn)
+
+(export ->session-route list-sessions restart-stuck
+        session-route)
+
+(defstruct session-route
+  :repo string
+  :manager string
+  :remote (option string))
+
+(defenum restart-outcome
+  restarted
+  (restart-failed string)
+  (send-failed string))
+
+(type list-sessions
+  (fn ((ref str))
+    (result (vec listed-session) controller-error)))
+
+(defn list-sessions (repo)
+  (let (command (list-command)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (parse-listing command (:stdout outcome))
+      (err (list-failed command
+                        (:code outcome)
+                        (command-detail outcome))))))
+
+(type restart-stuck
+  (fn ((ref session-route)
+       (ref (vec stuck-session))
+       (ref (vec session-turn))
+       (ref (vec listed-session)))
+    (vec stuck-session)))
+
+(defn restart-stuck (route previous turns listed)
+  (collect (map (plan-session-steps previous turns listed)
+             (fn (step) (take-step route step)))))
+
+(defn parse-listing (command text)
+  (match (parse-json (as-str text))
+    ((ok document) (parse-listing-document command document))
+    ((err failure)
+     (err (list-failed command 0
+                       (str "invalid JSON: " (json-error->message failure)))))))
+
+(defn parse-listing-document (command document)
+  (map-err (parse-session-list document)
+    (fn (reason)
+      (list-failed command 0 (str "invalid JSON: " reason)))))
+
+(defn list-failed (command code detail)
+  (controller-error/command-failed (->action-failure :action (str "ringleader list")
+                                                     :item (str "-")
+                                                     :command (clone (:label
+                                                                       command))
+                                                     :code code
+                                                     :detail detail)))
+
+(defn take-step (route step)
+  (match step
+    ((restart stuck count) (restart-session route stuck count))
+    ((give-up stuck) (give-up-session route stuck))
+    ((keep record) (clone record))))
+
+(type restart-session
+  (fn ((ref session-route) (ref stuck-turn) int)
+    stuck-session))
+
+(defn restart-session (route stuck count)
+  (let (outcome (restart-and-prompt route stuck))
+    (report-restart route stuck outcome)
+    (->stuck-session :turn (clone (:turn stuck))
+                     :standing (restart-standing/restarted count))))
+
+(type give-up-session
+  (fn ((ref session-route) (ref stuck-turn))
+    stuck-session))
+
+(defn give-up-session (route stuck)
+  (let (turn (:turn stuck))
+    (tell-manager route (give-up-message stuck))
+    (print-turn route turn log-status/stuck
+                (str (:session turn)
+                     " still stuck · message sent to "
+                     (:manager route)))
+    (->stuck-session :turn (clone turn)
+                     :standing restart-standing/given-up)))
+
+(type restart-and-prompt
+  (fn ((ref session-route) (ref stuck-turn))
+    restart-outcome))
+
+(defn restart-and-prompt (route stuck)
+  (let (session (:session (:turn stuck))
+        restart (restart-command session)
+        restart-outcome (execute (as-str (:repo route)) restart))
+    (if (successful? restart-outcome)
+      (prompt-session route stuck)
+      (restart-outcome/restart-failed
+        (str "the restart of session " session " failed: "
+             (failure-text restart restart-outcome))))))
+
+(type prompt-session
+  (fn ((ref session-route) (ref stuck-turn))
+    restart-outcome))
+
+(defn prompt-session (route stuck)
+  (let (command (send-command (:session (:turn stuck))
+                              (restart-prompt stuck))
+        outcome (execute (as-str (:repo route)) command))
+    (if (successful? outcome)
+      restart-outcome/restarted
+      (restart-outcome/send-failed (str "session "
+                                        (:session (:turn stuck))
+                                        " restarted, but its prompt failed: "
+                                        (failure-text command outcome))))))
+
+(type report-restart
+  (fn ((ref session-route) (ref stuck-turn) restart-outcome)
+    unit))
+
+(defn report-restart (route stuck outcome)
+  (match outcome
+    (restarted (print-restarted route stuck))
+    ((send-failed detail)
+     (do
+       (tell-manager route (failure-message stuck detail))
+       (print-restarted route stuck)))
+    ((restart-failed detail)
+     (do
+       (tell-manager route (failure-message stuck detail))
+       (print-restart-failed route stuck)))))
+
+(type print-restarted
+  (fn ((ref session-route) (ref stuck-turn))
+    unit))
+
+(defn print-restarted (route stuck)
+  (let (turn (:turn stuck))
+    (print-turn route turn log-status/restarted
+                (str "restarted "
+                     (:session turn)
+                     " · was "
+                     (state->text (:state stuck))))))
+
+(type print-restart-failed
+  (fn ((ref session-route) (ref stuck-turn))
+    unit))
+
+(defn print-restart-failed (route stuck)
+  (let (turn (:turn stuck))
+    (print-turn route turn log-status/stuck
+                (str (:session turn)
+                     " restart failed · message sent to "
+                     (:manager route)))))
+
+(type print-turn
+  (fn ((ref session-route) (ref session-turn) log-status string)
+    unit))
+
+(defn print-turn (route turn status text)
+  (let (log-item (read-log-item (as-str (:repo route))
+                                (:item turn)))
+    (print-session (:remote route)
+                   log-item
+                   (:role turn)
+                   status text)))
+
+(defn tell-manager (route message)
+  (let (_outcome (execute (as-str (:repo route))
+                          (send-command (:manager route) message)))
+    (do)))
+
+(defn restart-command (session)
+  (->command :program (str "ringleader")
+             :args (vec (str "restart") (clone session))
+             :label (str "ringleader restart " session)))
+
+(defn failure-text (command outcome)
+  (str "`"
+       (:label command)
+       "` exited "
+       (:code outcome)
+       ": "
+       (command-detail outcome)))
+
+(type restart-prompt
+  (fn ((ref stuck-turn)) string))
+
+(defn restart-prompt (stuck)
+  (let (turn (:turn stuck))
+    (str "kogworks restarted this session because it "
+         (state->text (:state stuck))
+         " while rmap named it for the "
+         (action-kind->text (:kind turn))
+         " action on "
+         (:item turn)
+         ". Continue item "
+         (:item turn)
+         " and record your report with rmap.")))
+
+(type give-up-message
+  (fn ((ref stuck-turn)) string))
+
+(defn give-up-message (stuck)
+  (str (turn-prefix (:turn stuck))
+       "session "
+       (:session (:turn stuck))
+       " is still "
+       (state->text (:state stuck))
+       " after " max-restarts
+       " restarts, so the controller leaves it"
+       (read-hint (:turn stuck))))
+
+(type failure-message
+  (fn ((ref stuck-turn) string) string))
+
+(defn failure-message (stuck failure)
+  (str (turn-prefix (:turn stuck))
+       failure
+       (read-hint (:turn stuck))))
+
+(defn turn-prefix (turn)
+  (str (action-kind->text (:kind turn))
+       ": "
+       (:item turn)
+       ": "))
+
+(defn read-hint (turn)
+  (str ". Read `rmap item show " (:item turn) "`."))
+
+(defn state->text (state)
+  (match state
+    (session-state/working (str "working"))
+    (session-state/waiting (str "waiting"))
+    (session-state/exited (str "exited"))
+    (session-state/stopped (str "stopped"))
+    ((session-state/other text) (clone text))))

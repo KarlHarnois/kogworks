@@ -46,6 +46,24 @@ The brief keeps the lines between `<!-- first-review -->` and `<!-- /first-revie
 
 A repeat design reviewer checks that the head fixed each earlier finding or that a ruling dismissed it. A correctness bug blocks wherever the reviewer finds it. A lesser new finding on code an earlier round already saw goes to the manager as a follow-up suggestion. A repeat design reviewer does not reopen an owner decision or a ruling.
 
+## Stuck sessions
+
+The controller restarts a worker or reviewer session that stops on its turn. A worker session is on its turn when `rmap next` names it for a `work` or `fix` action. A reviewer session is on its turn when `rmap next` names it as the live session of a `review` action.
+
+The controller lists the sessions with `ringleader list --json` at start, then once every `--session-check` seconds. The default is 300 seconds, because one listing can take 10 seconds. A pass between two checks does not list the sessions.
+
+At each check, the controller acts on each session on its turn by the state that ringleader lists:
+
+| State | Action |
+| --- | --- |
+| `working` | The controller leaves the session alone. |
+| `waiting` | The controller leaves the session alone. |
+| `exited` or `stopped` | The controller runs `ringleader restart <name>`, then sends the session one prompt to continue its item and record its report. |
+
+The controller restarts a session at most 2 times in one run. The third time the controller finds the session stuck, the controller sends the manager a notice and leaves the session. If the session reports or starts working again, its count starts over. If `ringleader restart` or `ringleader send` fails, the controller sends the manager a notice and keeps running. If `ringleader list` fails, the controller stops.
+
+The controller does not restart or prompt a session that is off its turn.
+
 ## Usage
 
 ```text

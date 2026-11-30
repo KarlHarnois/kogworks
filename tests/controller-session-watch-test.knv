@@ -1,0 +1,132 @@
+(use controller/json parse-json)
+(use controller/rules action-kind parse-next-response)
+
+(use controller/session-watch ->listed-session
+                              ->session-turn ->session-watch
+                              ->stuck-session ->stuck-turn
+                              check-due? parse-session-list
+                              plan-session-steps
+                              restart-standing session-state
+                              session-step session-turns
+                              turn-role)
+
+(defn turns-in (name)
+  (session-turns (ref (unwrap-ok (parse-next-response (fixture-document (str "tests/fixtures/rmap/"
+                                                                             name)))))))
+
+(defn listed-fixture ()
+  (unwrap-ok (parse-session-list (fixture-document
+                                   "tests/fixtures/ringleader/list.json"))))
+
+(defn fixture-document (path)
+  (unwrap-ok (parse-json (as-str (unwrap-ok (slurp path))))))
+
+(defn steps-for-a (previous state)
+  (plan-session-steps (ref previous)
+                      (ref (vec (build-a-work)))
+                      (ref (vec (listed "build-a" state)))))
+
+(defn exited-a ()
+  (->stuck-turn :turn (build-a-work)
+                :state session-state/exited))
+
+(defn record-a (standing)
+  (->stuck-session :turn (build-a-work) :standing standing))
+
+(defn build-a-work ()
+  (turn-of "rm-dae9" action-kind/work turn-role/worker
+           "build-a"))
+
+(defn build-b-fix ()
+  (turn-of "rm-5a92" action-kind/fix turn-role/worker
+           "build-b"))
+
+(defn review-b-review ()
+  (turn-of "rm-5a92" action-kind/review turn-role/reviewer
+           "review-b"))
+
+(defn turn-of (item kind role session)
+  (->session-turn :item (str item)
+                  :kind kind
+                  :role role
+                  :session (str session)))
+
+(defn listed (name state)
+  (->listed-session :name (str name) :state state))
+
+(deftest session-turns-reads-work-and-fix-turns-as-worker-turns
+  (assert (= (turns-in "next-fix.json")
+             (vec (build-a-work) (build-b-fix)))))
+
+(deftest session-turns-reads-a-live-review-as-a-reviewer-turn
+  (assert (= (turns-in "next-review.json")
+             (vec (build-a-work) (review-b-review)))))
+
+(deftest session-turns-skips-a-review-the-controller-must-start
+  (assert (= (turns-in "next-in-review.json")
+             (vec (build-a-work)))))
+
+(deftest parse-session-list-reads-each-name-and-state
+  (assert (= (listed-fixture)
+             (vec (listed "build-a" session-state/exited)
+                  (listed "build-b" session-state/stopped)
+                  (listed "review-b" session-state/working)
+                  (listed "fake-manager" session-state/waiting)
+                  (listed "build-z" session-state/exited)))))
+
+(deftest parse-session-list-refuses-a-document-without-a-result
+  (assert (err? (parse-session-list (unwrap-ok (parse-json "{}"))))))
+
+(deftest plans-a-first-restart-for-an-exited-session-on-its-turn
+  (assert (= (steps-for-a (vec) session-state/exited)
+             (vec (session-step/restart (exited-a) 1)))))
+
+(deftest plans-a-first-restart-for-a-stopped-session-on-its-turn
+  (assert (= (steps-for-a (vec) session-state/stopped)
+             (vec (session-step/restart (->stuck-turn
+                                          :turn (build-a-work)
+                                          :state session-state/stopped)
+                                        1)))))
+
+(deftest plans-nothing-for-a-working-session
+  (assert (empty? (steps-for-a (vec (record-a (restart-standing/restarted 1)))
+                               session-state/working))))
+
+(deftest plans-nothing-for-a-session-off-its-turn
+  (assert (empty? (plan-session-steps
+                    (ref (vec))
+                    (ref (vec (build-a-work)))
+                    (ref (vec (listed "build-z" session-state/exited)))))))
+
+(deftest plans-a-second-restart-after-the-first
+  (assert (= (steps-for-a (vec (record-a (restart-standing/restarted 1)))
+                          session-state/exited)
+             (vec (session-step/restart (exited-a) 2)))))
+
+(deftest gives-up-after-the-second-restart
+  (assert (= (steps-for-a (vec (record-a (restart-standing/restarted 2)))
+                          session-state/exited)
+             (vec (session-step/give-up (exited-a))))))
+
+(deftest keeps-a-given-up-session-without-acting
+  (assert (= (steps-for-a (vec (record-a restart-standing/given-up))
+                          session-state/exited)
+             (vec (session-step/keep (record-a restart-standing/given-up))))))
+
+(deftest keeps-the-count-of-a-waiting-session
+  (assert (= (steps-for-a (vec (record-a (restart-standing/restarted 1)))
+                          session-state/waiting)
+             (vec (session-step/keep (record-a (restart-standing/restarted
+                                                 1)))))))
+
+(deftest a-check-is-due-at-start
+  (assert (check-due? (->session-watch :checked-at none :stuck (vec))
+                      0 300)))
+
+(deftest a-check-is-not-due-before-the-interval
+  (assert (not (check-due? (->session-watch :checked-at (some 10) :stuck (vec))
+                           309 300))))
+
+(deftest a-check-is-due-once-the-interval-has-passed
+  (assert (check-due? (->session-watch :checked-at (some 10) :stuck (vec))
+                      310 300)))

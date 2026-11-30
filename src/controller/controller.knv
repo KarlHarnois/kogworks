@@ -42,6 +42,12 @@
 (use controller/review design-review-gate review-mode
                        start-review)
 
+(use controller/session-restart ->session-route
+                                list-sessions restart-stuck)
+
+(use controller/session-watch ->session-watch check-due?
+                              session-turns session-watch)
+
 (use controller/rules action-kind action-kind->text
                       first-controller-action first-dispatch
                       item-action next-line
@@ -60,7 +66,8 @@
 
 (defstruct pass-progress
   :outcome pass-outcome
-  :notices (vec notice))
+  :notices (vec notice)
+  :sessions session-watch)
 
 (defenum pass-outcome
   dispatched
@@ -71,29 +78,31 @@
 (defstruct controller-settings
   :poll-seconds int
   :stall-seconds int
+  :session-check-seconds int
   :started instant
   :merge-wait merge-settings
   :remote (option string))
 
 (defstruct run-state
   :notices (vec notice)
+  :sessions session-watch
   :merged int)
 
 (defstruct failed-run
   :report failure-report
   :merged int)
 
-(defn controller-and-exit (repo poll stall merge-poll
-                                merge-timeout retry-delay
-                                once rerun)
+(defn controller-and-exit (repo poll stall session-check
+                                merge-poll merge-timeout
+                                retry-delay once rerun)
   (match (canonical-repo repo)
     ((ok absolute)
      (let (remote (read-remote (as-str absolute)))
        (run-controller-and-exit (as-str absolute)
                                 (build-controller-settings
-                                  poll stall merge-poll
-                                  merge-timeout retry-delay
-                                  remote)
+                                  poll stall session-check
+                                  merge-poll merge-timeout
+                                  retry-delay remote)
                                 once rerun)))
     ((err failure)
      (do
@@ -101,7 +110,8 @@
        (print-stop none 0 1 rerun)
        (exit 1)))))
 
-(defn build-controller-settings (poll stall merge-poll
+(defn build-controller-settings (poll stall session-check
+                                      merge-poll
                                       merge-timeout
                                       retry-delay remote)
   (let (pass-seconds (poll-seconds poll)
@@ -113,6 +123,7 @@
                      :report-data (->merge-report :remote none :item (str))))
     (->controller-settings :poll-seconds pass-seconds
                            :stall-seconds (poll-seconds stall)
+                           :session-check-seconds (poll-seconds session-check)
                            :started (now)
                            :merge-wait merge-wait
                            :remote (clone remote))))
@@ -201,7 +212,11 @@
                       (configured-manager config)
                       running)
          (run-controller-loop repo config settings mode
-                              (->run-state :notices (vec) :merged 0))))
+                              (->run-state :notices (vec)
+                                           :sessions (->session-watch
+                                                       :checked-at none
+                                                       :stuck (vec))
+                                           :merged 0))))
       ((err failure)
        (err (->failed-run :report (start-failure config failure)
                           :merged 0))))))
@@ -214,7 +229,7 @@
     (result unit failed-run)))
 
 (defn run-controller-loop (repo config settings mode state)
-  (let (pass (run-pass repo settings (:notices state)))
+  (let (pass (run-pass repo settings state))
     (if (pass-complete? mode pass)
       (pass-result pass state)
       (do
@@ -229,6 +244,7 @@
   (match pass
     ((ok progress)
      (->run-state :notices (clone (:notices progress))
+                  :sessions (clone (:sessions progress))
                   :merged (+ (:merged state)
                              (merged-increment (:outcome progress)))))
     ((err _) state)))
@@ -269,49 +285,103 @@
 (defn poll-seconds (poll)
   (the int (convert poll)))
 
-(defn run-pass (repo settings notices)
+(defn run-pass (repo settings state)
   (match (read-factory repo)
     ((err failure)
      (err (->failure-report :manager (read-manager repo)
                             :error (controller-error/factory-failed failure))))
-    ((ok config) (run-pass-with repo config settings notices))))
+    ((ok config) (run-pass-with repo config settings state))))
 
-(defn run-pass-with (repo config settings notices)
+(defn run-pass-with (repo config settings state)
   (match (poll-next repo config)
     ((err failure)
      (err (->failure-report :manager (configured-manager config)
                             :error failure)))
     ((ok lines)
-     (run-pass-from repo config settings notices lines))))
+     (run-pass-from repo config settings state lines))))
 
 (type run-pass-from
   (fn ((ref str)
        (ref factory-config)
        (ref controller-settings)
-       (ref (vec notice))
+       (ref run-state)
        (ref (vec next-line)))
     (result pass-progress failure-report)))
 
-(defn run-pass-from (repo config settings notices lines)
+(defn run-pass-from (repo config settings state lines)
+  (match (watch-sessions repo config settings
+                         (:sessions state)
+                         lines)
+    ((err failure)
+     (err (->failure-report :manager (configured-manager config)
+                            :error failure)))
+    ((ok watch)
+     (run-actions repo config settings
+                  (:notices state)
+                  lines watch))))
+
+(type watch-sessions
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref session-watch)
+       (ref (vec next-line)))
+    (result session-watch controller-error)))
+
+(defn watch-sessions (repo config settings watch lines)
+  (let (now (elapsed-seconds settings))
+    (if (check-due? watch now (:session-check-seconds settings))
+      (check-sessions repo config settings watch lines now)
+      (ok (clone watch)))))
+
+(type check-sessions
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref session-watch)
+       (ref (vec next-line))
+       int)
+    (result session-watch controller-error)))
+
+(defn check-sessions (repo config settings watch lines now)
+  (let-try (listed (list-sessions repo))
+    (ok (->session-watch :checked-at (some now)
+                         :stuck (restart-stuck
+                                  (session-route-of repo config settings)
+                                  (:stuck watch)
+                                  (session-turns lines)
+                                  listed)))))
+
+(defn session-route-of (repo config settings)
+  (->session-route :repo (str repo)
+                   :manager (clone (:manager config))
+                   :remote (clone (:remote settings))))
+
+(defn run-actions (repo config settings notices lines watch)
   (let (waiting (waiting-actions lines)
         sent (send-notices (notice-route-of repo config settings)
                            notices waiting)
         manager (configured-manager config))
-    (with-notices (continue-from-next repo config manager
-                                      settings
-                                      (first-controller-action lines))
-                  sent)))
+    (with-progress (continue-from-next repo config manager
+                                       settings
+                                       (first-controller-action lines))
+                   sent watch)))
 
 (defn notice-route-of (repo config settings)
   (->notice-route :repo (str repo)
                   :manager (clone (:manager config))
-                  :clock (->notice-clock :now (whole-seconds (elapsed (:started settings)))
+                  :clock (->notice-clock :now (elapsed-seconds settings)
                                          :stall (:stall-seconds settings))))
 
-(defn with-notices (outcome notices)
+(defn elapsed-seconds (settings)
+  (whole-seconds (elapsed (:started settings))))
+
+(defn with-progress (outcome notices watch)
   (match outcome
     ((ok done)
-     (ok (->pass-progress :outcome done :notices notices)))
+     (ok (->pass-progress :outcome done
+                          :notices notices
+                          :sessions watch)))
     ((err report) (err report))))
 
 (defn continue-from-next (repo config manager settings pending)
