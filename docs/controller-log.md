@@ -121,6 +121,7 @@ The status is at most 11 characters. It carries no SHA and no duration.
 | `new head` | build | a new head is recorded during a review | yellow |
 | `abandoned` | build | a review session ends with no verdict | yellow |
 | `waiting` | build | the build reaches the design-review limit and the controller raises a decision for the owner | yellow |
+| `waiting` | any | the controller starts a worker or reviewer session that ringleader does not list | yellow |
 | `merging` | build | the item moves to `merging` | gray |
 | `merged #n` | build | the item closes as `merged`; `#n` is the pull request | `merged` green |
 | `reported` | research, design | the item moves to `reported` | gray |
@@ -185,13 +186,20 @@ Under `waiting`:
 
 | Label | Value |
 |---|---|
-| `decision` | the decision, the count of design reviews that asked for changes, and the design-review limit |
+| `decision` | the decision, the count of design reviews that asked for changes since the latest design approval, and the design-review limit |
 | `reviewer` | the latest design review that asked for changes, with its head |
 
 ```
 15:12:40  rm-2f77  build ✓ review ✓ merge ○  waiting      Stop the design rounds
           ├─ decision     rm-0b5d for the owner: 3 design reviews asked for changes, the limit is 3
           ╰─ reviewer     design-rm-2f77-3333333 at 3333333, the latest design review that asked for changes
+```
+
+When the controller starts a missing session, the `waiting` line carries one `worker` or `reviewer` sub-line:
+
+```
+15:12:40  rm-2f77  build ▸ review ○ merge ○  waiting      Start the worker again
+          ╰─ worker       started build-rm-2f77 · was missing
 ```
 
 The controller prints the `waiting` line once, when it raises the decision. While the decision waits, the notice for the decision prints on later passes.
@@ -232,10 +240,11 @@ Failures:
           ╰─ next         find what holds #35 open, then rerun
 
 14:31:10  rm-77c0  build ✓ review ✓ merge ✗  refused      Print the stop summary when the controller exits
-          ├─ error        `gh api repos/KarlHarnois/kogworks --jq .allow_auto_merge` printed `false`, not `true`
+          ├─ error        `gh api repos/KarlHarnois/kogworks/branches/main/protection --jq
+          │               .required_status_checks.contexts | length` reports no required status check
           ├─ pr           #37  build-rm-77c0 @ a81f0c2
           ├─ manager      message sent to kw-manager
-          ╰─ next         enable "Allow auto-merge" in the repository settings, then rerun
+          ╰─ next         add a required status check to the main branch protection, then rerun
 
 14:35:48  rm-77c0  build ✓ review ✗ merge ○  failed       Print the stop summary when the controller exits
           ├─ error        a session named review-rm-77c0-a81f0c2 already exists
@@ -266,12 +275,14 @@ The line is gray. It names each running item with its status and the whole minut
 
 ## Stop block
 
-When the controller stops, it prints the stop line with the counts of merged, accepted and failed items for this run, then the count of active items in the same `<n>/<max> active` or `<n> active` form as the start line. Under it:
+When the controller stops, it prints the stop line with the counts of merged, accepted and failed items for this run, then the count of active items in the same `<n>/<max> active` or `<n> active` form as the start line. Both lines count the roadmap's active items in rmap: at stop, the controller reads `rmap item list` again and counts the items in an active status, whether or not this run started them. When that read fails, or the controller stops before it knows the roadmap, the line prints `?` for the count, such as `?/6 active`, and the stop goes on. Under it:
 
 | Label | Value |
 |---|---|
 | `running` | one line for each item still running: the ID, its status, the minutes, and `its session keeps running` |
 | `rerun` | the command that started the controller, in bold |
+
+A stop by SIGINT or SIGTERM shows the stop line alone. The stop block has no failure block and counts no failed item for the signal. If standard error is a terminal, the controller first prints a line break. The stop line then starts at the first column, below the `^C` that the terminal echoes. The controller exits with 130 for SIGINT and 143 for SIGTERM.
 
 ## Color
 
@@ -344,7 +355,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 |---|---|
 | Lifecycle changes | `rmap log --since <event id> --json`, event types `item-claimed`, `item-reported`, `review-started`, `item-reviewed`, `item-advanced`, `head-recorded`, `session-ended`, `item-closed` |
 | Title, kind, criteria, verdicts, reviews | `rmap item show <id> --json`, fields `item`, `criterion_verdicts`, `pull_request.reviews` |
-| `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status |
+| `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status, read at start and again at stop |
 | `<max>` in `<n>/<max> active` | `rmap list --json`, field `max_active` of the roadmap |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
 | The decision under `waiting` | `rmap decision propose --roadmap <roadmap> --item <build> --file - --json`, field `decision.id` |

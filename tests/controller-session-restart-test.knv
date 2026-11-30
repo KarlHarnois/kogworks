@@ -1,4 +1,5 @@
 (use fixtures/controller-fixture default-settings exit-code
+                                 prepare-design-repo
                                  prepare-repo read-text
                                  run-controller stderr-text
                                  write-fakes write-text)
@@ -12,6 +13,30 @@
     (unwrap-ok (write-text (as-str (str root "/sessions.json"))
                            (as-str (waiting-a-listing))))
     root))
+
+(defn setup-missing (name settings missing item fixture)
+  (let (root (setup name settings))
+    (write-missing root missing item fixture)))
+
+(defn setup-design-missing (name next missing fixture)
+  (let (root (str "target/knave/controller-tests/session-" name))
+    (unwrap-ok (prepare-design-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root) (settings-for next)))
+    (write-missing root missing "rm-5a92" fixture)))
+
+(defn write-missing (root missing item fixture)
+  (unwrap-ok (write-text (as-str (str root "/sessions.json"))
+                         (as-str (listing-without missing))))
+  (unwrap-ok (write-text (as-str (str root "/item-" item ".json"))
+                         (as-str (rmap-fixture fixture))))
+  root)
+
+(defn listing-without (name)
+  (replace-text (listing-fixture)
+                (as-str (str "\"name\":\"" name "\""))
+                "\"name\":\"gone\""))
+
+(defn prompt-text (root) (text-of root "prompt"))
 
 (defn setup (name settings)
   (let (root (str "target/knave/controller-tests/session-" name))
@@ -325,3 +350,114 @@
                          "ringleader send fake-manager work: rm-dae9: the nudge to session build-a failed: `ringleader send build-a` exited 3"))
       (assert (contains? (stderr-text output)
                          "nudged build-a · idle 0m, prompt failed · message sent to fake-manager")))))
+
+(deftest starts-a-missing-worker-session-with-its-brief
+  (let (root (setup-missing "missing-worker"
+                            (settings-for "next-work.json")
+                            "build-a" "rm-dae9"
+                            "claimed-item.json")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root)
+                       "ringleader new --name build-a --repo "))
+    (assert (contains? (sequence-text root)
+                       "--agent fake-agent --prompt <filled>"))
+    (assert (contains? (prompt-text root)
+                       "item=rm-dae9 roadmap=fake-roadmap session=build-a branch=build-a base=main skill=fake-skill"))
+    (assert (not (contains? (sequence-text root) "rmap item claim")))
+    (assert (not (contains? (sequence-text root)
+                            "ringleader restart build-a")))
+    (assert (contains? (stderr-text output)
+                       "worker       started build-a · was missing"))))
+
+(deftest starts-a-missing-behavior-reviewer-with-its-brief
+  (let (root (setup-missing "missing-reviewer"
+                            (settings-for "next-review.json")
+                            "review-b" "rm-5a92"
+                            "live-review-item.json")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root)
+                       "ringleader new --name review-b --repo "))
+    (assert (contains? (sequence-text root)
+                       "--agent fake-reviewer-agent --base-branch build-rm-5a92 --prompt <filled>"))
+    (assert (contains? (prompt-text root)
+                       "item=rm-5a92 roadmap=fake-roadmap session=review-b pr=7 head=abcdef1234567890abcdef1234567890abcdef12"))
+    (assert (not (contains? (sequence-text root) "rmap review start")))
+    (assert (contains? (stderr-text output)
+                       "reviewer     started review-b · was missing"))))
+
+(deftest starts-a-missing-reviewer-with-the-brief-of-its-review-kind
+  (let (root (setup-design-missing
+               "missing-design-reviewer" "next-review.json"
+               "review-b" "live-design-review-item.json")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root)
+                       "ringleader new --name review-b --repo "))
+    (assert (contains? (sequence-text root) "--agent fake-design-agent"))
+    (assert (starts-with? (as-str (prompt-text root))
+                          "design item=rm-5a92"))))
+
+(deftest starts-a-missing-reviewer-without-a-kind-by-its-name
+  (let (root (setup-design-missing "missing-unkinded-reviewer"
+                                   "next-design-review.json"
+                                   "design-b"
+                                   "unkinded-review-item.json")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root)
+                       "ringleader new --name design-b --repo "))
+    (assert (contains? (sequence-text root) "--agent fake-design-agent"))))
+
+(deftest gives-up-after-two-starts-and-tells-the-manager
+  (let (root (setup-missing
+               "start-limit"
+               (assoc (settings-for "next-work.json") :stop-after 5)
+               "build-a" "rm-dae9" "claimed-item.json")
+        output (unwrap-ok (run-passes root 0)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (= (count-of (sequence-text root)
+                         "ringleader new --name build-a ")
+               2))
+    (assert (= (count-of (sequence-text root)
+                         "ringleader send fake-manager work: rm-dae9: session build-a is still missing after 2 starts, so the controller leaves it")
+               1))
+    (assert (contains?
+              (stderr-text output)
+              "build-a still missing · message sent to fake-manager"))))
+
+(deftest tells-the-manager-when-a-start-fails-and-keeps-running
+  (let (root (setup-missing "start-fails"
+                            (assoc (settings-for "next-work.json") :new-exit 4)
+                            "build-a" "rm-dae9"
+                            "claimed-item.json")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root)
+                       "ringleader send fake-manager work: rm-dae9: the start of missing session build-a failed: `ringleader new --name build-a"))
+    (assert (not (contains? (sequence-text root) "rmap session end")))
+    (assert (contains? (stderr-text output)
+                       "build-a start failed · message sent to fake-manager"))))
+
+(deftest tells-the-manager-nothing-when-a-signal-stops-a-restart
+  (let (root (setup "restart-signal" (settings-for "next-work.json")))
+    (unwrap-ok (write-text (as-str (str root "/restart-signal")) "INT"))
+    (let (output (unwrap-ok (run-once root)))
+      (assert (= (exit-code output) 130))
+      (assert (contains? (stderr-text output) "controller stopped"))
+      (assert (= (count-of (sequence-text root) "ringleader restart") 1))
+      (assert (not (contains? (sequence-text root) "ringleader send")))
+      (assert (not (contains? (stderr-text output) "restart failed"))))))
+
+(deftest tells-the-manager-nothing-when-a-signal-stops-a-missing-start
+  (let (root (setup-missing "start-signal"
+                            (settings-for "next-work.json")
+                            "build-a" "rm-dae9"
+                            "claimed-item.json"))
+    (unwrap-ok (write-text (as-str (str root "/new-signal")) "INT"))
+    (let (output (unwrap-ok (run-once root)))
+      (assert (= (exit-code output) 130))
+      (assert (contains? (stderr-text output) "controller stopped"))
+      (assert (not (contains? (sequence-text root) "ringleader send")))
+      (assert (not (contains? (stderr-text output) "start failed"))))))
