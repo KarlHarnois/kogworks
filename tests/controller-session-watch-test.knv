@@ -1,0 +1,218 @@
+(use controller/json parse-json)
+(use controller/rules parse-next-response)
+(use controller/runner ->runner-session session-state)
+
+(use controller/session-watch ->session-turn ->session-view
+                              ->session-watch
+                              ->stuck-session ->stuck-turn
+                              check-due? plan-session-steps
+                              repo-name-of restart-standing
+                              session-step session-turns
+                              turn-kind turn-role
+                              turn-role-of with-turn-start)
+
+(use controller/runner-adapter repos-from-output
+                               runner-sessions-from-output)
+
+(defn turns-in (name)
+  (session-turns (ref (unwrap-ok (parse-next-response (fixture-document (str "tests/fixtures/rmap/"
+                                                                             name)))))))
+
+(defn fixture-document (path)
+  (unwrap-ok (parse-json (as-str (unwrap-ok (slurp path))))))
+
+(defn started-from (log-name turn)
+  (:started (with-turn-start turn
+                             (ref (fixture-document (str "tests/fixtures/rmap/"
+                                                         log-name))))))
+
+(defn steps-for-a (previous state)
+  (plan-session-steps (ref previous)
+                      (ref (vec (build-a-work)))
+                      (ref (view-of (vec
+                                      (listed "build-a" "kogworks" state))))))
+
+(defn view-of (sessions)
+  (->session-view :repo (str "kogworks") :listed sessions))
+
+(defn exited-a ()
+  (->stuck-turn :turn (build-a-work)
+                :state session-state/exited
+                :unsent (vec)))
+
+(defn record-a (standing)
+  (->stuck-session :turn (build-a-work)
+                   :standing standing
+                   :unsent (vec)))
+
+(defn build-a-work ()
+  (turn-of "rm-dae9" turn-kind/work "build-a"))
+
+(defn build-b-fix ()
+  (turn-of "rm-5a92" turn-kind/fix "build-b"))
+
+(defn review-b-review ()
+  (turn-of "rm-5a92" turn-kind/review "review-b"))
+
+(defn turn-of (item kind session)
+  (->session-turn :item (str item)
+                  :kind kind
+                  :session (str session)
+                  :started none))
+
+(defn listed (name repo state)
+  (->runner-session :name (str name)
+                    :repo (str repo)
+                    :state state))
+
+(deftest session-turns-reads-work-and-fix-turns-as-worker-turns
+  (assert (= (turns-in "next-fix.json")
+             (vec (build-a-work) (build-b-fix)))))
+
+(deftest session-turns-reads-a-live-review-as-a-reviewer-turn
+  (assert (= (turns-in "next-review.json")
+             (vec (build-a-work) (review-b-review)))))
+
+(deftest session-turns-skips-a-review-the-controller-must-start
+  (assert (= (turns-in "next-in-review.json")
+             (vec (build-a-work)))))
+
+(deftest two-fix-rounds-give-rmap-next-the-same-turn
+  (assert (= (turns-in "next-fix-2.json") (turns-in "next-fix.json"))))
+
+(deftest a-work-turn-starts-at-the-claim
+  (assert (= (started-from "log-work.json" (build-a-work))
+             (some 4))))
+
+(deftest a-fix-turn-starts-at-the-latest-advance-to-fixing
+  (assert (= (started-from "log-fix-1.json" (build-b-fix))
+             (some 9)))
+  (assert (= (started-from "log-fix-2.json" (build-b-fix))
+             (some 13))))
+
+(deftest a-live-review-starts-at-its-own-review-start
+  (assert (= (started-from "log-fix-2.json" (review-b-review))
+             (some 7))))
+
+(deftest a-turn-without-its-start-event-has-no-start
+  (assert (= (started-from "log-work.json" (build-b-fix)) none)))
+
+(deftest repo-name-of-finds-the-repo-at-a-path
+  (let (repos (unwrap-ok (repos-from-output (as-str (unwrap-ok (slurp "tests/fixtures/ringleader/repo-list.json"))))))
+    (assert (= (repo-name-of (ref repos)
+                             "/home/user/Documents/hobby/kogworks")
+               (some (str "kogworks"))))
+    (assert (= (repo-name-of (ref repos) "/home/user/elsewhere") none))))
+
+(deftest plans-a-first-restart-for-an-exited-session-on-its-turn
+  (assert (= (steps-for-a (vec) session-state/exited)
+             (vec (session-step/restart (exited-a) 1)))))
+
+(deftest plans-a-first-restart-for-a-stopped-session-on-its-turn
+  (assert (= (steps-for-a (vec) session-state/stopped)
+             (vec (session-step/restart (assoc (exited-a)
+                                               :state session-state/stopped)
+                                        1)))))
+
+(deftest plans-nothing-for-a-working-session-without-a-record
+  (assert (empty? (steps-for-a (vec) session-state/working))))
+
+(deftest keeps-the-count-of-a-working-session-on-the-same-turn
+  (assert (= (steps-for-a (vec (record-a (restart-standing/restarted 1)))
+                          session-state/working)
+             (vec (session-step/keep (record-a (restart-standing/restarted
+                                                 1)))))))
+
+(deftest drops-the-count-once-rmap-no-longer-names-the-turn
+  (assert (empty? (plan-session-steps (ref (vec (record-a (restart-standing/restarted
+                                                            1))))
+                                      (ref (vec))
+                                      (ref (view-of (vec (listed "build-a"
+                                                                 "kogworks"
+                                                                 session-state/exited))))))))
+
+(deftest starts-a-fresh-count-on-a-new-turn-of-the-same-session
+  (let (later (assoc (build-a-work) :started (some 13)))
+    (assert (= (plan-session-steps (ref (vec (record-a
+                                               restart-standing/given-up)))
+                                   (ref (vec (clone later)))
+                                   (ref (view-of (vec (listed "build-a"
+                                                              "kogworks"
+                                                              session-state/exited)))))
+               (vec (session-step/restart (assoc (exited-a) :turn later) 1))))))
+
+(deftest plans-nothing-for-a-session-off-its-turn
+  (assert (empty? (plan-session-steps (ref (vec))
+                                      (ref (vec (build-a-work)))
+                                      (ref (view-of (vec (listed "build-z"
+                                                                 "kogworks"
+                                                                 session-state/exited))))))))
+
+(deftest plans-nothing-for-a-same-named-session-in-another-repo
+  (assert (empty? (plan-session-steps (ref (vec))
+                                      (ref (vec (build-a-work)))
+                                      (ref (view-of (vec (listed "build-a"
+                                                                 "other-repo"
+                                                                 session-state/exited))))))))
+
+(deftest plans-a-second-restart-after-the-first
+  (assert (= (steps-for-a (vec (record-a (restart-standing/restarted 1)))
+                          session-state/exited)
+             (vec (session-step/restart (exited-a) 2)))))
+
+(deftest carries-unsent-notices-into-the-next-restart
+  (let (record (assoc (record-a (restart-standing/restarted 1))
+                      :unsent (vec (str "notice"))))
+    (assert (= (steps-for-a (vec record) session-state/exited)
+               (vec (session-step/restart (assoc (exited-a)
+                                                 :unsent (vec (str "notice")))
+                                          2))))))
+
+(deftest gives-up-after-the-second-restart
+  (assert (= (steps-for-a (vec (record-a (restart-standing/restarted 2)))
+                          session-state/exited)
+             (vec (session-step/give-up (exited-a))))))
+
+(deftest keeps-a-given-up-session-without-acting
+  (assert (= (steps-for-a (vec (record-a restart-standing/given-up))
+                          session-state/exited)
+             (vec (session-step/keep (record-a restart-standing/given-up))))))
+
+(deftest keeps-the-count-of-a-waiting-session
+  (assert (= (steps-for-a (vec (record-a (restart-standing/restarted 1)))
+                          session-state/waiting)
+             (vec (session-step/keep (record-a (restart-standing/restarted
+                                                 1)))))))
+
+(deftest a-check-is-due-at-start
+  (assert (check-due? (->session-watch :checked-at none :stuck (vec))
+                      0 300)))
+
+(deftest a-check-is-not-due-before-the-interval
+  (assert (not (check-due? (->session-watch :checked-at (some 10) :stuck (vec))
+                           309 300))))
+
+(deftest a-check-is-due-once-the-interval-has-passed
+  (assert (check-due? (->session-watch :checked-at (some 10) :stuck (vec))
+                      310 300)))
+
+(deftest runner-sessions-from-output-reads-name-repo-and-state
+  (let (sessions (unwrap-ok (runner-sessions-from-output (as-str (unwrap-ok (slurp
+                                                                              "tests/fixtures/ringleader/list.json"))))))
+    (assert (= (at sessions 0)
+               (listed "build-a" "kogworks" session-state/exited)))
+    (assert (= (len sessions) 5))))
+
+(deftest runner-sessions-from-output-refuses-a-document-without-sessions
+  (assert (err? (runner-sessions-from-output "{}"))))
+
+(deftest runner-sessions-from-output-skips-an-entry-without-a-repo
+  (assert (= (runner-sessions-from-output "{\"result\":{\"sessions\":[{\"name\":\"build-a\",\"state\":\"exited\"}]}}")
+             (ok (vec)))))
+
+(deftest work-and-fix-turns-belong-to-the-worker
+  (assert (= (turn-role-of turn-kind/work) turn-role/worker))
+  (assert (= (turn-role-of turn-kind/fix) turn-role/worker)))
+
+(deftest a-review-turn-belongs-to-the-reviewer
+  (assert (= (turn-role-of turn-kind/review) turn-role/reviewer)))

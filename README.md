@@ -68,6 +68,44 @@ The factory's design-review limit caps the design reviews of a build that ask fo
 
 Until the owner accepts option 1 or 2, the controller holds the build and never merges it.
 
+## Stuck sessions
+
+The controller restarts a worker or reviewer session that stops on its turn. A worker session is on its turn when `rmap next` names it for a `work` or `fix` action. A reviewer session is on its turn when `rmap next` names it as the live session of a `review` action.
+
+The controller checks the sessions at start, then once every `--session-check` seconds. The default is 300 seconds, because one listing can take 10 seconds. A pass between two checks does not list the sessions. Each check runs these commands:
+
+| Command | What the controller reads |
+| --- | --- |
+| `ringleader repo list --json` | The name of the repo whose path is the `--repo` path |
+| `ringleader list --json` | The state of each session in that repo |
+| `rmap log --item <id> --json` | The event that started each turn |
+
+The controller matches a session on its name and its repo. A session with the same name in another repo stays alone.
+
+At each check, the controller acts on each session on its turn by the state that ringleader lists:
+
+| State | Action |
+| --- | --- |
+| `working` | The controller leaves the session alone. |
+| `waiting` | The controller leaves the session alone. |
+| `exited` or `stopped` | The controller runs `ringleader restart <name>`, then sends the session one prompt to continue its item and record its report. |
+
+The controller restarts a session at most 2 times in one turn. The third time the controller finds the session stuck, the controller sends the manager a notice and leaves the session.
+
+A turn starts at one rmap event:
+
+| Turn | Event |
+| --- | --- |
+| `work` | The claim of the item |
+| `fix` | The latest advance of the item to `fixing` |
+| `review` | The start of the live review session |
+
+While `rmap next` names the same turn, the count holds, even when the session works between two checks. The count starts over at the next turn, such as a second fix round.
+
+If `ringleader restart` or `ringleader send` fails, the controller sends the manager a notice and keeps running. If a notice to the manager fails, the controller logs the failure. The controller sends the notice again at the next check. If one of the commands of a check fails, the controller stops. If no repo has the `--repo` path, the controller stops.
+
+The controller does not restart or prompt a session that is off its turn.
+
 ## Usage
 
 ```text
