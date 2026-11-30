@@ -32,7 +32,9 @@
 
                              read-merge-target)
 
-(use controller/merge-time merge-timed-out?)
+(use controller/merge-time merge-start-seconds
+                           merge-timed-out? read-clock)
+
 (use controller/process successful?)
 
 (export check-merges merge-pass)
@@ -51,24 +53,35 @@
   :merged int)
 
 (defn check-merges (repo config settings roadmap)
+  (match (read-clock)
+    ((err failure) (err failure))
+    ((ok now)
+     (check-merges-at repo config settings roadmap now))))
+
+(defn check-merges-at (repo config settings roadmap now)
   (match (read-item-list repo roadmap)
     ((err failure)
      (fail-watched-list repo settings roadmap failure))
-    ((ok items) (check-listed-items repo config settings items))))
+    ((ok items)
+     (check-listed-items repo config settings items now))))
 
-(defn check-listed-items (repo config settings items)
-  (match (check-watched-ids repo config settings (watched-ids items))
+(defn check-listed-items (repo config settings items now)
+  (match (check-watched-ids repo config settings
+                            (watched-ids items)
+                            now)
     ((err failure) (err failure))
     ((ok count)
      (ok (->merge-pass :skip-ids (skip-ids items) :merged count)))))
 
-(defn check-watched-ids (repo config settings ids)
+(defn check-watched-ids (repo config settings ids now)
   (loop (index 0
          merged 0
          failure none)
     (if (>= index (len ids))
       (checked-count merged failure)
-      (let (outcome (check-merging-item repo config settings (at ids index)))
+      (let (outcome (check-merging-item repo config settings
+                                        (at ids index)
+                                        now))
         (recur (inc index)
                (+ merged (merged-count outcome))
                (first-failure failure outcome))))))
@@ -93,12 +106,12 @@
     ((err found) (some found))
     ((ok _) none)))
 
-(defn check-merging-item (repo config settings item)
+(defn check-merging-item (repo config settings item now)
   (match (read-merge-target repo item)
     ((err failure)
      (disarm-unreadable-item repo settings item failure))
     ((ok target)
-     (check-target-status repo config settings item target))))
+     (check-target-status repo config settings item target now))))
 
 (defn disarm-unreadable-item (repo settings item failure)
   (match (read-item-pull-request repo settings item)
@@ -131,11 +144,11 @@
             number (required-number pull "number" "pull_request.number"))
     (ok number)))
 
-(defn check-target-status (repo config settings item target)
+(defn check-target-status (repo config settings item target now)
   (match (:item-status target)
     (fixing (check-fixing-merge repo settings item target))
     (in-review (check-in-review-merge repo settings item target))
-    (_ (check-target-approval repo config settings item target))))
+    (_ (check-target-approval repo config settings item target now))))
 
 (defn check-fixing-merge (repo settings item target)
   (match (read-resume-state repo settings item target)
@@ -196,23 +209,24 @@
     ((err failure) (err failure))
     ((ok _) (ok merge-outcome/waiting))))
 
-(defn check-target-approval (repo config settings item target)
+(defn check-target-approval (repo config settings item target now)
   (match (:approval target)
     (not-approved (disarm-and-stop repo settings item
                                    (:pull-request target)
                                    (not-approved-error item target)))
-    (approved (check-target-state repo config settings item target))))
+    (approved (check-target-state repo config settings item target now))))
 
-(defn check-target-state (repo config settings item target)
+(defn check-target-state (repo config settings item target now)
   (match (read-resume-state repo settings item target)
     ((err failure)
      (disarm-and-stop repo settings item
                       (:pull-request target)
                       failure))
     ((ok state)
-     (check-state-verdict repo config settings item target state))))
+     (check-state-verdict repo config settings item target
+                          state now))))
 
-(defn check-state-verdict (repo config settings item target state)
+(defn check-state-verdict (repo config settings item target state now)
   (match (state-verdict-of target state)
     (merged (close-item repo settings item target))
     (moved (disarm-and-stop repo settings item
@@ -220,21 +234,21 @@
                             (head-change-error item target state)))
     ((open verdict)
      (check-state-timeout repo config settings item target
-                          verdict))))
+                          verdict now))))
 
-(defn check-state-timeout (repo config settings item target verdict)
-  (match (merge-timed-out? repo settings item target)
+(defn check-state-timeout (repo config settings item target verdict now)
+  (match (merge-start-seconds repo item target)
     ((err failure)
      (disarm-and-stop repo settings item
                       (:pull-request target)
                       failure))
-    ((ok true)
-     (disarm-and-stop repo settings item
-                      (:pull-request target)
-                      (timed-out-error item target settings)))
-    ((ok false)
-     (apply-state-verdict repo config settings item target
-                          verdict))))
+    ((ok start)
+     (if (merge-timed-out? start now (:timeout-seconds settings))
+       (disarm-and-stop repo settings item
+                        (:pull-request target)
+                        (timed-out-error item target settings))
+       (apply-state-verdict repo config settings item target
+                            verdict)))))
 
 (defn apply-state-verdict (repo config settings item target verdict)
   (match verdict
