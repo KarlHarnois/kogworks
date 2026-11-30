@@ -13,7 +13,7 @@
                                record-head-command
                                repo-view-command
                                required-checks-command
-                               send-command show-command
+                               show-command
                                update-branch-command)
 
 (use controller/merge-poll auto-merge-state close-item
@@ -24,6 +24,8 @@
                            stop-on-signal)
 
 (use controller/merge-retry execute-github)
+(use controller/runner ->send-request)
+(use controller/runner-adapter send-command-for)
 
 (use controller/merge-target ->merge-settings
                              invalid-item-output
@@ -271,7 +273,7 @@
                                 (:retry-delay-seconds settings)))
     (if (successful? outcome)
       (resume-after-update repo config settings item target)
-      (rebase-fallback repo item target outcome))))
+      (rebase-fallback repo (:runner config) item target outcome))))
 
 (defn resume-after-update (repo config settings item target)
   (match (read-poll-state repo settings item target)
@@ -300,10 +302,10 @@
                   (merge-command (:merge config) merge-mode/auto target)
                   arming-failure/report))
 
-(defn rebase-fallback (repo item target outcome)
+(defn rebase-fallback (repo runner item target outcome)
   (match (advance-to-fixing repo item)
     ((err failure) (err failure))
-    ((ok _) (send-rebase-fix repo item target outcome))))
+    ((ok _) (send-rebase-fix repo runner item target outcome))))
 
 (defn advance-to-fixing (repo item)
   (let (command (fixing-command item)
@@ -312,9 +314,10 @@
       (ok (do))
       (err (merge-command-failure item command outcome)))))
 
-(defn send-rebase-fix (repo item target outcome)
+(defn send-rebase-fix (repo runner item target outcome)
   (let-try (worker (read-worker repo item))
-    (send-rebase-with-worker repo item target worker outcome)))
+    (send-rebase-with-worker repo runner item target worker
+                             outcome)))
 
 (defn read-worker (repo item)
   (let (command (show-command item)
@@ -345,15 +348,19 @@
     (none none)
     ((some name) (json-text name))))
 
-(defn send-rebase-with-worker (repo item target worker outcome)
+(defn send-rebase-with-worker (repo runner item target worker outcome)
   (match worker
     (none (err (settings-refused-error (clone item)
                                        (str "the item has no worker session to rebase"))))
     ((some name)
-     (send-rebase-message repo item target name outcome))))
+     (send-rebase-message repo runner item target name outcome))))
 
-(defn send-rebase-message (repo item target worker outcome)
-  (let (command (send-command worker (rebase-message item target outcome))
+(defn send-rebase-message (repo runner item target worker outcome)
+  (let (command (send-command-for
+                  runner
+                  (->send-request
+                    :session (clone worker)
+                    :message (rebase-message item target outcome)))
         outcome (execute repo command))
     (if (successful? outcome)
       (ok merge-outcome/handed-back)

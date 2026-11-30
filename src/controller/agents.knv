@@ -1,0 +1,94 @@
+(module
+  "Checks that each factory role names an agent the session runner knows.")
+
+(use controller/failure ->action-failure
+                        ->unknown-agent-failure
+                        controller-error runner-failure)
+
+(use controller/factory role)
+(use factory/types role-name)
+(use controller/process command-detail execute successful?)
+
+(use controller/runner-adapter agents-from-output
+                               command-for)
+
+(use controller/runner runner-request)
+
+(export check-agents)
+
+(defstruct configured-role
+  :name role-name
+  :role role)
+
+(defn check-agents (repo config)
+  (let-try (command (agents-command config))
+    (run-agent-check repo config command)))
+
+(defn agents-command (config)
+  (map-err (command-for (:runner config) runner-request/list-agents)
+           runner-failure))
+
+(defn run-agent-check (repo config command)
+  (let (outcome (execute repo command))
+    (if (successful? outcome)
+      (check-agent-output config (:stdout outcome))
+      (err (agent-command-failure command outcome)))))
+
+(defn agent-command-failure (command outcome)
+  (controller-error/command-failed (->action-failure
+                                     :action (str "agents")
+                                     :item none
+                                     :command (clone (:label command))
+                                     :code (:code outcome)
+                                     :detail (command-detail outcome))))
+
+(defn check-agent-output (config text)
+  (let-try (agents (map-err (agents-from-output (as-str text)) runner-failure))
+    (check-roles config agents)))
+
+(defn check-roles (config agents)
+  (let (roles (configured-roles config))
+    (match (-> roles
+               (find (fn (entry)
+                       (unknown-agent? (deref entry) agents))))
+      (none (ok (do)))
+      ((some entry)
+       (err (controller-error/unknown-agent (unknown-agent-failure entry
+                                                                   agents)))))))
+
+(defn configured-roles (config)
+  (let (roles (vec))
+    (push-present-role! roles role-name/manager
+                        (:manager-role config))
+    (push! roles
+           (->configured-role :name role-name/worker
+                              :role (clone (:worker config))))
+    (push! roles
+           (->configured-role :name role-name/reviewer
+                              :role (clone (:reviewer config))))
+    (push-present-role! roles role-name/design-reviewer
+                        (:design-reviewer config))
+    roles))
+
+(defn push-present-role! (roles name role)
+  (match role
+    (none (do))
+    ((some present)
+     (push! roles
+            (->configured-role :name name :role (clone present))))))
+
+(defn unknown-agent? (entry agents)
+  (not (agent-known? (as-str (:agent (:role entry)))
+                     agents)))
+
+(defn unknown-agent-failure (entry agents)
+  (->unknown-agent-failure :role (clone (:name entry))
+                           :agent (clone (:agent (:role entry)))
+                           :known (clone agents)))
+
+(type agent-known?
+  (fn ((ref str) (ref (vec string))) bool))
+
+(defn agent-known? (agent agents)
+  (any? agents
+    (fn (known) (= (str known) (str agent)))))

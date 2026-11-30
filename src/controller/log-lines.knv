@@ -3,7 +3,8 @@
 
 (use controller/failure brief-role controller-error
                         disarm-status factory-error->message
-                        merge-error signal-stop->log-text)
+                        merge-error signal-stop->log-text
+                        unknown-agent->text)
 
 (use controller/log ->controller-failure ->item-line
                     ->pr-summary ->start-line ->stop-line
@@ -11,6 +12,7 @@
                     stage-state sub-line track)
 
 (use controller/merge-target merge-approval)
+(use controller/runner-adapter runner-error->message)
 (use controller/rules item-kind)
 
 (export ->log-item controller-failure-of failure-item-id
@@ -74,6 +76,7 @@
 (defn failure-item-id (failure)
   (match failure
     ((command-failed report) (clone (:item report)))
+    ((start-failed start) (clone (:item (:failure start))))
     ((out-of-scope report) (clone (:item report)))
     ((disarmed-command-failed report)
      (clone (:item (:failure report))))
@@ -101,6 +104,8 @@
     ((signal-stop _) (build-failed-track failed-stage/merge))
     ((command-failed report)
      (failure-action-track kind (:action report)))
+    ((start-failed start)
+     (failure-action-track kind (:action (:failure start))))
     ((out-of-scope report)
      (failure-action-track kind (:action report)))
     ((disarmed-command-failed report)
@@ -187,6 +192,10 @@
      (push-line! lines
                  (sub-line/exit (:code report)
                                 (clone (:command report)))))
+    ((start-failed start)
+     (push-line! lines
+                 (sub-line/exit (:code (:failure start))
+                                (clone (:command (:failure start))))))
     ((disarmed-command-failed report)
      (push-line! lines
                  (sub-line/exit (:code (:failure report))
@@ -226,6 +235,7 @@
     ((merge-failed cause) (merge-error-pr log-item cause))
     ((signal-stop report) (signal-stop-pr log-item report))
     ((command-failed _) (clone (:pull-request log-item)))
+    ((start-failed _) (clone (:pull-request log-item)))
     ((out-of-scope _) (clone (:pull-request log-item)))
     ((disarmed-command-failed _)
      (clone (:pull-request log-item)))
@@ -314,31 +324,13 @@
 
 (defn cleanup-session (failure)
   (match failure
-    ((command-failed report)
-     (start-command-session (:command report)))
+    ((start-failed start) (some (clone (:session start))))
     (_ none)))
-
-(defn start-command-session (command)
-  (if (starts-with? (as-str command) "ringleader new")
-    (named-session (as-str command))
-    none))
-
-(defn named-session (command)
-  (let (parts (collect (map (split command " --name ")
-                         (fn (part) (str part)))))
-    (if (< (len parts) 2)
-      none
-      (some (first-part (as-str (at parts 1)) " --repo ")))))
-
-(defn first-part (text separator)
-  (let (parts (collect (split text separator)))
-    (match (first parts)
-      ((some part) (str part))
-      (none (str text)))))
 
 (defn failure-error-text (failure)
   (match failure
     ((command-failed report) (command-error-text report))
+    ((start-failed start) (command-error-text (:failure start)))
     ((out-of-scope report) (out-of-scope-text report))
     ((disarmed-command-failed report)
      (command-error-text (:failure report)))
@@ -347,10 +339,15 @@
     ((signal-stop report) (signal-stop->log-text report))
     ((unreadable-brief path reason)
      (str "cannot read the brief " path ": " reason))
+    ((unreadable-findings path reason)
+     (str "cannot read the design findings file " path ": "
+          reason))
     ((unreadable-repo path reason)
      (str "cannot resolve the repository " path ": " reason))
     ((placeholder-left _ token _)
-     (str "the brief still holds `" token "` after filling"))))
+     (str "the brief still holds `" token "` after filling"))
+    ((runner-failed cause) (runner-error->message cause))
+    ((unknown-agent failure) (unknown-agent->text failure))))
 
 (defn command-error-text (report)
   (if (empty? (:detail report))
@@ -418,9 +415,14 @@
   (match failure
     ((command-failed report)
      (str (controller-command-text (:action report)) " failed"))
+    ((start-failed start)
+     (str (controller-command-text (:action (:failure start)))
+          " failed"))
     ((factory-failed _) (str "factory failed"))
     ((unreadable-repo _ _) (str "repository failed"))
     ((unreadable-brief _ _) (str "brief failed"))
+    ((unknown-agent _) (str "agent check failed"))
+    ((unreadable-findings _ _) (str "findings failed"))
     (_ (str "controller failed"))))
 
 (defn controller-command-text (action)
@@ -447,12 +449,18 @@
 (defn controller-failure-next (failure)
   (match failure
     ((command-failed report) (command-controller-next report))
+    ((start-failed start)
+     (command-controller-next (:failure start)))
     ((factory-failed _)
      (str "check .kogworks/factory.json, then rerun"))
     ((unreadable-repo _ _)
      (str "check the --repo path, then rerun"))
     ((unreadable-brief _ _)
      (str "fix the brief path in .kogworks/factory.json, then rerun"))
+    ((unknown-agent _)
+     (str "check the role agents in .kogworks/factory.json, then rerun"))
+    ((unreadable-findings _ _)
+     (str "make the design findings file readable, then rerun"))
     (_ (str "fix the error above, then rerun"))))
 
 (defn command-controller-next (report)
