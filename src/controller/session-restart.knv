@@ -1,5 +1,5 @@
 (module
-  "Reads the runner's sessions in this repository and the rmap event that started each turn, restarts each stuck worker or reviewer session, and tells the manager when a restart fails or the controller gives up.")
+  "Reads the runner's sessions in this repository and the rmap event that started each turn, restarts each exited or stopped worker or reviewer session, nudges each one that waits too long, and tells the manager when a restart or a nudge fails or the controller gives up.")
 
 (use controller/failure ->action-failure controller-error)
 (use controller/json json-error->message parse-json)
@@ -19,14 +19,14 @@
                                runner-sessions-from-output
                                send-command-for)
 
-(use controller/session-watch ->session-view ->stuck-session
-                              max-restarts
+(use controller/session-watch ->session-view idle-clock
+                              max-nudges max-restarts
                               plan-session-steps
-                              repo-name-of restart-standing
-                              session-step session-turn
-                              session-view stuck-session
-                              stuck-turn turn-kind->text
-                              turn-role-of with-turn-start)
+                              repo-name-of session-step
+                              session-turn session-view
+                              stuck-session stuck-turn
+                              turn-kind->text turn-role-of
+                              with-turn-start)
 
 (export ->session-route read-session-view read-turn-starts
         restart-stuck session-route)
@@ -39,12 +39,14 @@
   :runner runner
   :remote (option string))
 
-(defenum restart-outcome
+(defenum session-outcome
   restarted
   (restart-failed string)
-  (send-failed string))
+  (restart-prompt-failed string)
+  (nudged int)
+  (nudge-failed int string))
 
-(defstruct restart-failure
+(defstruct session-failure
   :reason string
   :status log-status
   :lead string)
@@ -86,11 +88,12 @@
   (fn ((ref session-route)
        (ref (vec stuck-session))
        (ref (vec session-turn))
-       (ref session-view))
+       (ref session-view)
+       (ref idle-clock))
     (vec stuck-session)))
 
-(defn restart-stuck (route previous turns view)
-  (collect (map (plan-session-steps previous turns view)
+(defn restart-stuck (route previous turns view clock)
+  (collect (map (plan-session-steps previous turns view clock)
              (fn (step) (take-step route step)))))
 
 (defn runner-output (route request parsed)
@@ -153,38 +156,47 @@
 
 (defn take-step (route step)
   (match step
-    ((restart stuck count) (restart-session route stuck count))
+    ((restart stuck) (restart-session route stuck))
+    ((nudge stuck idle) (nudge-session route stuck idle))
     ((give-up stuck) (give-up-session route stuck))
     ((keep record) (kept-session route (clone record)))))
 
 (type restart-session
+  (fn ((ref session-route) (ref stuck-turn))
+    stuck-session))
+
+(defn restart-session (route stuck)
+  (let (unsent (retry-unsent route (turn-of stuck) (unsent-of stuck))
+        outcome (restart-and-prompt route stuck))
+    (assoc (clone (:record stuck))
+           :unsent (report-outcome route stuck outcome unsent))))
+
+(type nudge-session
   (fn ((ref session-route) (ref stuck-turn) int)
     stuck-session))
 
-(defn restart-session (route stuck count)
-  (let (unsent (retry-unsent route (:turn stuck) (:unsent stuck))
-        outcome (restart-and-prompt route stuck))
-    (->stuck-session :turn (clone (:turn stuck))
-                     :standing (restart-standing/restarted count)
-                     :unsent (report-restart route stuck outcome unsent))))
+(defn nudge-session (route stuck idle)
+  (let (unsent (retry-unsent route (turn-of stuck) (unsent-of stuck))
+        outcome (nudge-prompt route stuck idle))
+    (assoc (clone (:record stuck))
+           :unsent (report-outcome route stuck outcome unsent))))
 
 (type give-up-session
   (fn ((ref session-route) (ref stuck-turn))
     stuck-session))
 
 (defn give-up-session (route stuck)
-  (let (unsent (retry-unsent route (:turn stuck) (:unsent stuck))
+  (let (unsent (retry-unsent route (turn-of stuck) (unsent-of stuck))
         message (give-up-message stuck)
         delivery (tell-manager route message))
     (print-turn route
-                (:turn stuck)
-                log-status/stuck
-                (str (:session (:turn stuck))
+                (turn-of stuck)
+                (state-status (:state stuck))
+                (str (:session (turn-of stuck))
                      " still stuck · "
                      (manager-note route delivery)))
-    (->stuck-session :turn (clone (:turn stuck))
-                     :standing restart-standing/given-up
-                     :unsent (with-undelivered unsent message delivery))))
+    (assoc (clone (:record stuck))
+           :unsent (with-undelivered unsent message delivery))))
 
 (type kept-session
   (fn ((ref session-route) stuck-session) stuck-session))
@@ -192,6 +204,25 @@
 (defn kept-session (route record)
   (let (unsent (retry-unsent route (:turn record) (:unsent record)))
     (assoc record :unsent unsent)))
+
+(type turn-of
+  (fn ((ref stuck-turn))
+    (ref session-turn)))
+
+(defn turn-of (stuck)
+  (:turn (:record stuck)))
+
+(type unsent-of
+  (fn ((ref stuck-turn))
+    (ref (vec string))))
+
+(defn unsent-of (stuck)
+  (:unsent (:record stuck)))
+
+(defn state-status (state)
+  (match state
+    (session-state/waiting log-status/waiting)
+    (_ log-status/stuck)))
 
 (type retry-unsent
   (fn ((ref session-route)
@@ -240,14 +271,14 @@
 
 (type restart-and-prompt
   (fn ((ref session-route) (ref stuck-turn))
-    restart-outcome))
+    session-outcome))
 
 (defn restart-and-prompt (route stuck)
-  (let (session (:session (:turn stuck)))
+  (let (session (:session (turn-of stuck)))
     (match (run-runner route (runner-request/restart (clone session)))
-      ((ok _) (prompt-session route stuck))
+      ((ok _) (restart-prompt-outcome route stuck))
       ((err failure)
-       (restart-outcome/restart-failed
+       (session-outcome/restart-failed
          (str "the restart of session " session " failed: "
               (failure-text failure)))))))
 
@@ -260,62 +291,107 @@
                       (fn (failure) (runner-failed route request failure))))
     (run-command route command)))
 
-(type prompt-session
+(type restart-prompt-outcome
   (fn ((ref session-route) (ref stuck-turn))
-    restart-outcome))
+    session-outcome))
 
-(defn prompt-session (route stuck)
-  (let (session (:session (:turn stuck))
-        command (send-command-for (:runner route)
-                                  (->send-request :session (clone session)
-                                                  :message (restart-prompt
-                                                             stuck))))
-    (match (run-command route command)
-      ((ok _) restart-outcome/restarted)
+(defn restart-prompt-outcome (route stuck)
+  (let (session (:session (turn-of stuck)))
+    (match (send-session route stuck (restart-prompt stuck))
+      ((ok _) session-outcome/restarted)
       ((err failure)
-       (restart-outcome/send-failed (str "session " session
-                                         " restarted, but its prompt failed: "
-                                         (failure-text failure)))))))
+       (session-outcome/restart-prompt-failed (str "session "
+                                                   session
+                                                   " restarted, but its prompt failed: "
+                                                   (failure-text failure)))))))
 
-(type report-restart
+(type nudge-prompt
+  (fn ((ref session-route) (ref stuck-turn) int)
+    session-outcome))
+
+(defn nudge-prompt (route stuck idle)
+  (let (session (:session (turn-of stuck))
+        minutes (idle-minutes idle))
+    (match (send-session route stuck (nudge-text stuck minutes))
+      ((ok _) (session-outcome/nudged minutes))
+      ((err failure)
+       (session-outcome/nudge-failed
+         minutes
+         (str "the nudge to session " session " failed: "
+              (failure-text failure)))))))
+
+(defn idle-minutes (idle) (/ idle 60))
+
+(type send-session
+  (fn ((ref session-route) (ref stuck-turn) string)
+    (result string controller-error)))
+
+(defn send-session (route stuck message)
+  (run-command route
+               (send-command-for (:runner route)
+                                 (->send-request :session (clone (:session (turn-of
+                                                                             stuck)))
+                                                 :message message))))
+
+(type report-outcome
   (fn ((ref session-route)
        (ref stuck-turn)
-       restart-outcome
+       session-outcome
        (vec string))
     (vec string)))
 
-(defn report-restart (route stuck outcome unsent)
-  (match (restart-failure-of stuck outcome)
+(defn report-outcome (route stuck outcome unsent)
+  (match (session-failure-of stuck outcome)
+    ((some failure) (report-failure route stuck failure unsent))
     (none (do
             (print-turn route
-                        (:turn stuck)
-                        log-status/restarted
-                        (restarted-text stuck))
-            unsent))
-    ((some failure) (report-failure route stuck failure unsent))))
+                        (turn-of stuck)
+                        (outcome-status outcome)
+                        (done-text stuck outcome))
+            unsent))))
 
-(type restart-failure-of
-  (fn ((ref stuck-turn) restart-outcome)
-    (option restart-failure)))
+(defn outcome-status (outcome)
+  (match outcome
+    ((nudged _) log-status/waiting)
+    (_ log-status/restarted)))
 
-(defn restart-failure-of (stuck outcome)
+(type done-text
+  (fn ((ref stuck-turn) (ref session-outcome))
+    string))
+
+(defn done-text (stuck outcome)
+  (match outcome
+    ((nudged minutes) (nudged-text stuck (clone minutes)))
+    (_ (restarted-text stuck))))
+
+(type session-failure-of
+  (fn ((ref stuck-turn) (ref session-outcome))
+    (option session-failure)))
+
+(defn session-failure-of (stuck outcome)
   (match outcome
     (restarted none)
-    ((send-failed reason)
-     (some (->restart-failure :reason reason
+    ((nudged _) none)
+    ((restart-prompt-failed reason)
+     (some (->session-failure :reason (clone reason)
                               :status log-status/restarted
                               :lead (str (restarted-text stuck)
                                          ", prompt failed · "))))
     ((restart-failed reason)
-     (some (->restart-failure :reason reason
+     (some (->session-failure :reason (clone reason)
                               :status log-status/stuck
-                              :lead (str (:session (:turn stuck))
-                                         " restart failed · "))))))
+                              :lead (str (:session (turn-of stuck))
+                                         " restart failed · "))))
+    ((nudge-failed minutes reason)
+     (some (->session-failure :reason (clone reason)
+                              :status log-status/waiting
+                              :lead (str (nudged-text stuck (clone minutes))
+                                         ", prompt failed · "))))))
 
 (type report-failure
   (fn ((ref session-route)
        (ref stuck-turn)
-       restart-failure
+       session-failure
        (vec string))
     (vec string)))
 
@@ -323,7 +399,7 @@
   (let (message (failure-message stuck (clone (:reason failure)))
         delivery (tell-manager route message))
     (print-turn route
-                (:turn stuck)
+                (turn-of stuck)
                 (:status failure)
                 (str (:lead failure) (manager-note route delivery)))
     (with-undelivered unsent message delivery)))
@@ -333,9 +409,17 @@
 
 (defn restarted-text (stuck)
   (str "restarted "
-       (:session (:turn stuck))
+       (:session (turn-of stuck))
        " · was "
        (state->text (:state stuck))))
+
+(type nudged-text
+  (fn ((ref stuck-turn) int) string))
+
+(defn nudged-text (stuck minutes)
+  (str "nudged "
+       (:session (turn-of stuck))
+       " · idle " minutes "m"))
 
 (type manager-note
   (fn ((ref session-route) notice-delivery) string))
@@ -385,7 +469,7 @@
   (fn ((ref stuck-turn)) string))
 
 (defn restart-prompt (stuck)
-  (let (turn (:turn stuck))
+  (let (turn (turn-of stuck))
     (str "kogworks restarted this session because it "
          (state->text (:state stuck))
          " while rmap named it for the "
@@ -396,26 +480,46 @@
          (:item turn)
          " and record your report with rmap.")))
 
+(type nudge-text
+  (fn ((ref stuck-turn) int) string))
+
+(defn nudge-text (stuck minutes)
+  (let (turn (turn-of stuck))
+    (str
+      "kogworks sent this prompt because this session waited at its prompt for "
+      minutes " minutes while rmap named it for the "
+      (turn-kind->text (:kind turn))
+      " action on "
+      (:item turn)
+      ". It is your turn: continue item "
+      (:item turn)
+      " or record your report with rmap.")))
+
 (type give-up-message
   (fn ((ref stuck-turn)) string))
 
 (defn give-up-message (stuck)
-  (str (turn-prefix (:turn stuck))
+  (str (turn-prefix (turn-of stuck))
        "session "
-       (:session (:turn stuck))
+       (:session (turn-of stuck))
        " is still "
        (state->text (:state stuck))
-       " after " max-restarts
-       " restarts, so the controller leaves it"
-       (read-hint (:turn stuck))))
+       (give-up-reason (:state stuck))
+       ", so the controller leaves it"
+       (read-hint (turn-of stuck))))
+
+(defn give-up-reason (state)
+  (match state
+    (session-state/waiting (str " after " max-nudges " nudge"))
+    (_ (str " after " max-restarts " restarts"))))
 
 (type failure-message
   (fn ((ref stuck-turn) string) string))
 
 (defn failure-message (stuck failure)
-  (str (turn-prefix (:turn stuck))
+  (str (turn-prefix (turn-of stuck))
        failure
-       (read-hint (:turn stuck))))
+       (read-hint (turn-of stuck))))
 
 (defn turn-prefix (turn)
   (str (turn-kind->text (:kind turn))
