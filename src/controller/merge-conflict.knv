@@ -14,9 +14,10 @@
                              ledger-change-failure
                              merge-command-failure
                              merge-event merge-settings
-                             merge-target report-event)
+                             merge-target report-event
+                             run-merge-step)
 
-(use controller/process command-detail execute successful?)
+(use controller/process command-detail successful?)
 (use controller/runner ->send-request)
 (use controller/runner-adapter runner send-command-for)
 
@@ -30,7 +31,7 @@
 
 (defenum update-failure
   (refused int string)
-  (stalled int))
+  stalled)
 
 (type resolve-conflict
   (fn ((ref str)
@@ -47,21 +48,24 @@
                                 (:retry-delay-seconds settings)))
     (if (successful? outcome)
       (record-updated-head repo runner settings item target state)
-      (hand-back repo runner settings item target
-                 (->branch-conflict :base (clone (:base state))
-                                    :failure (update-failure/refused
-                                               (:code outcome)
-                                               (command-detail outcome)))))))
+      (send-build-back repo runner settings item target
+                       (->branch-conflict :base (clone (:base state))
+                                          :failure (update-failure/refused (:code
+                                                                             outcome)
+                                                                           (command-detail
+                                                                             outcome)))))))
 
 (defn record-updated-head (repo runner settings item target state)
   (let-try (moved (read-moved-head repo settings item target 1))
     (match moved
       ((some head)
-       (change-ledger repo item (record-head-command item head)))
-      (none (hand-back repo runner settings item target
-                       (->branch-conflict :base (clone (:base state))
-                                          :failure (update-failure/stalled
-                                                     head-reads)))))))
+       (run-merge-step repo item
+                       (record-head-command item head)
+                       ledger-change-failure))
+      (none (send-build-back
+              repo runner settings item target
+              (->branch-conflict :base (clone (:base state))
+                                 :failure update-failure/stalled))))))
 
 (defn read-moved-head (repo settings item target read)
   (let-try (state (read-merge-state repo settings item target))
@@ -76,7 +80,7 @@
       (sleep (seconds (:retry-delay-seconds settings)))
       (read-moved-head repo settings item target (inc read)))))
 
-(type hand-back
+(type send-build-back
   (fn ((ref str)
        runner
        (ref merge-settings)
@@ -85,39 +89,30 @@
        branch-conflict)
     (result unit controller-error)))
 
-(defn hand-back (repo runner settings item target conflict)
+(defn send-build-back (repo runner settings item target conflict)
   (match (clone (:session target))
     (none (err (no-worker-error item)))
     ((some worker)
      (send-back repo runner settings item target conflict worker))))
 
 (defn send-back (repo runner settings item target conflict worker)
-  (let-try (_ (send-message
-                repo item
-                (send-command-for
-                  runner
-                  (->send-request
-                    :session (clone worker)
-                    :message (rebase-message item target conflict))))
-            _ (change-ledger repo item (fixing-command item)))
+  (let-try (_ (run-merge-step repo item
+                              (send-command-for runner
+                                                (->send-request :session (clone worker)
+                                                                :message (rebase-message
+                                                                           item
+                                                                           target
+                                                                           conflict)))
+                              merge-command-failure)
+            _ (run-merge-step repo item
+                              (fixing-command item)
+                              ledger-change-failure))
     (do
       (report-event settings
                     (merge-event/sent-back (->hand-back :base (clone (:base conflict))
                                                         :session worker))
                     target)
       (ok (do)))))
-
-(defn send-message (repo item command)
-  (let (outcome (execute repo command))
-    (if (successful? outcome)
-      (ok (do))
-      (err (merge-command-failure item command outcome)))))
-
-(defn change-ledger (repo item command)
-  (let (outcome (execute repo command))
-    (if (successful? outcome)
-      (ok (do))
-      (err (ledger-change-failure item command outcome)))))
 
 (defn rebase-message (item target conflict)
   (str "rebase: " item ": PR "
@@ -137,10 +132,9 @@
      (str "`gh pr update-branch " pull-request "` exited "
           code
           (detail-suffix detail)))
-    ((stalled reads)
-     (str "its head did not move in " reads
-          " reads after `gh pr update-branch " pull-request
-          "`"))))
+    (stalled (str "its head did not move in " head-reads
+                  " reads after `gh pr update-branch "
+                  pull-request "`"))))
 
 (defn detail-suffix (detail)
   (if (empty? detail)
