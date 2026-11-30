@@ -91,6 +91,9 @@
 
 (def stop-check-millis 250)
 
+(def unread-load
+  (->roadmap-load :active none :max-active none))
+
 (defenum run-mode
   one-pass
   polling)
@@ -129,6 +132,7 @@
 (defstruct failed-run
   :report failure-report
   :progress log-progress
+  :roadmap (option string)
   :max-active (option int))
 
 (defn controller-and-exit (repo poll stall session-check
@@ -146,7 +150,7 @@
     ((err failure)
      (do
        (print-failure repo none none failure)
-       (print-stop none (empty-progress) 1 rerun none)
+       (print-stop none (empty-progress) 1 rerun unread-load)
        (exit 1)))))
 
 (defn build-controller-settings (poll stall session-check
@@ -181,18 +185,22 @@
 (defn run-controller (repo settings mode)
   (match (read-factory repo)
     ((err failure)
-     (err (failed-before-start (->failure-report :manager (read-manager-contact
+     (err (failed-before-start none
+                               (->failure-report :manager (read-manager-contact
                                                             repo)
                                                  :error (controller-error/factory-failed
                                                           failure)))))
     ((ok config)
      (match (prepare-start repo config)
-       ((err report) (err (failed-before-start report)))
+       ((err report)
+        (err (failed-before-start (some (clone (:roadmap config)))
+                                  report)))
        ((ok _) (run-controller-from repo config settings mode))))))
 
-(defn failed-before-start (report)
+(defn failed-before-start (roadmap report)
   (->failed-run :report report
                 :progress (empty-progress)
+                :roadmap roadmap
                 :max-active none))
 
 (defn prepare-start (repo config)
@@ -247,18 +255,21 @@
                       load)
          (start-controller-with repo config settings mode
                                 (:max-active load))))
-      ((err failure) (err (failed-before-start failure))))))
+      ((err failure)
+       (err (failed-before-start (some (clone (:roadmap config)))
+                                 failure))))))
 
 (type poll-roadmap-load
   (fn ((ref str) (ref factory-config))
     (result roadmap-load failure-report)))
 
 (defn poll-roadmap-load (repo config)
-  (let-try (active (map-err (poll-active-count repo config)
+  (let-try (active (map-err (poll-active-count repo (:roadmap config))
                      (fn (failure) (item-list-start-failure config failure)))
             max-active (map-err (poll-max-active repo config)
                          (fn (failure) (start-failure config failure))))
-    (ok (->roadmap-load :active active :max-active max-active))))
+    (ok (->roadmap-load :active (some active)
+                        :max-active max-active))))
 
 (defn item-list-start-failure (config failure)
   (start-failure config
@@ -275,7 +286,8 @@
 (defn start-controller-with (repo config settings mode max-active)
   (match (start-progress repo (:roadmap config))
     ((err failure)
-     (err (failed-before-start (->failure-report :manager (configured-manager
+     (err (failed-before-start (some (clone (:roadmap config)))
+                               (->failure-report :manager (configured-manager
                                                             config)
                                                  :error failure))))
     ((ok progress)
@@ -311,6 +323,7 @@
       ((err report)
        (err (->failed-run :report report
                           :progress (print-pending-events repo settings state)
+                          :roadmap (some (clone (:roadmap config)))
                           :max-active (:max-active state)))))))
 
 (defn print-pending-events (repo settings state)
@@ -368,6 +381,7 @@
                                                              config)
                                                   :error failure)
                         :progress (clone (:progress state))
+                        :roadmap (some (clone (:roadmap config)))
                         :max-active (:max-active state))))
     ((ok next-progress)
      (ok (->run-state :notices (clone (:notices progress))
@@ -866,8 +880,8 @@
              :args (vec (str "list") (str "--json"))
              :label (str "rmap list --json")))
 
-(defn poll-active-count (repo config)
-  (map-ok (read-item-list repo (:roadmap config))
+(defn poll-active-count (repo roadmap)
+  (map-ok (read-item-list repo roadmap)
     (fn (items) (active-count items))))
 
 (defn parse-document (action command text)
@@ -929,8 +943,22 @@
     (print-stop (:remote settings)
                 (:progress failed)
                 1 rerun
-                (:max-active failed))
+                (stop-load repo failed))
     (exit 1)))
+
+(defn stop-load (repo failed)
+  (->roadmap-load :active (stop-active-count repo (:roadmap failed))
+                  :max-active (:max-active failed)))
+
+(defn stop-active-count (repo roadmap)
+  (match roadmap
+    (none none)
+    ((some name) (counted-active (poll-active-count repo name)))))
+
+(defn counted-active (count)
+  (match count
+    ((ok active) (some active))
+    ((err _) none)))
 
 (defn start-failure (config failure)
   (->failure-report :manager (configured-manager config)
