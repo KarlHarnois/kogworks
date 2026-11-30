@@ -231,6 +231,16 @@ Under a failure, in this order:
 
 `next` gives a specific step for an error that the controller recognizes. For any other error it reads `fix the error above, then rerun`.
 
+When an rmap command fails with an error code, `next` follows the code:
+
+| rmap error code | `next` |
+|---|---|
+| `busy` | `another rmap command holds the ledger, so rerun when it ends` |
+| `roadmap-not-found` | `check the roadmap name in .kogworks/factory.knv, then rerun` |
+| any other code | `read the rmap error message above and fix its cause, then rerun` |
+
+An rmap failure that holds no error code, such as output that is not JSON, reads `fix the error above, then rerun`.
+
 Under `changes`:
 
 | Label | Value |

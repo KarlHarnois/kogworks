@@ -1,0 +1,78 @@
+(use fixtures/controller-fixture default-settings exit-code
+                                 prepare-repo read-text
+                                 run-controller stderr-text
+                                 write-fakes write-text)
+
+(def wait-next
+  (str "{\"next\":[{\"item\":\"rm-0001\",\"kind\":\"build\",\"status\":\"open\",\"title\":\"Fake item\",\"actions\":["
+       "{\"action\":\"wait\",\"actor\":\"controller\"}]}]}"))
+
+(def empty-ready (str "{\"ready\":[]}"))
+
+(def missing-roadmap-error
+  "tests/fixtures/rmap/roadmap-not-found-error.json")
+
+(def item-not-found-error
+  "tests/fixtures/rmap/item-not-found-error.json")
+
+(def next-call "rmap next --roadmap fake-roadmap --json\n")
+
+(def roadmap-hint
+  "check the roadmap name in .kogworks/factory.knv, then rerun")
+
+(def refusal-hint
+  "read the rmap error message above and fix its cause, then rerun")
+
+(defn setup (name stop-after)
+  (let (root (str "target/knave/controller-tests/" name))
+    (let-try (_ (prepare-repo (as-str root))
+              _ (write-fakes (as-str root)
+                             (assoc (default-settings (clone wait-next)
+                                                      (clone empty-ready))
+                                    :stop-after stop-after)))
+      (ok root))))
+
+(defn fail-next! (root call fixture code)
+  (let-try (text (read-text fixture)
+            _ (write-text (as-str (str root "/next-fail-" call ".json"))
+                          (as-str text)))
+    (write-text (as-str (str root "/next-fail-" call ".exit"))
+                (as-str (str code)))))
+
+(defn run (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll") (str "0"))))
+
+(defn sequence-text (root)
+  (unwrap-ok (read-text (as-str (str root "/sequence")))))
+
+(type count-of
+  (fn ((ref str) (ref str)) int))
+
+(defn count-of (text part)
+  (dec (len (collect (split text part)))))
+
+(deftest stops-at-once-for-a-missing-roadmap
+  (let (root (unwrap-ok (setup "missing-roadmap" 0)))
+    (unwrap-ok (fail-next! root 1 missing-roadmap-error 1))
+    (let (output (unwrap-ok (run root))
+          text (stderr-text output))
+      (assert (= (exit-code output) 1))
+      (assert (not (contains? text "retrying")))
+      (assert (contains? text roadmap-hint))
+      (assert (= (count-of (as-str (sequence-text root)) next-call)
+                 1))
+      (assert (contains? (sequence-text root) "roadmap-not-found")))))
+
+(deftest stops-at-once-for-another-rmap-error
+  (let (root (unwrap-ok (setup "other-rmap-error" 0)))
+    (unwrap-ok (fail-next! root 1 item-not-found-error 1))
+    (let (output (unwrap-ok (run root))
+          text (stderr-text output))
+      (assert (= (exit-code output) 1))
+      (assert (not (contains? text "retrying")))
+      (assert (contains? text refusal-hint))
+      (assert (not (contains? text roadmap-hint)))
+      (assert (= (count-of (as-str (sequence-text root)) "ringleader send")
+                 1)))))
