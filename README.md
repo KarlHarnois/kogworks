@@ -90,6 +90,20 @@ The factory's design-review limit caps the design reviews of a build that ask fo
 
 Until the owner accepts option 1 or 2, the controller holds the build and never merges it.
 
+## Decision deliveries
+
+The controller tells the manager session about each settled decision and each superseding ruling that the manager has not read. `rmap next` lists each one as a `deliver-decision` or `deliver-ruling` action with the manager session. The controller sends that session one notice:
+
+```text
+Decision <id> was settled. Run `rmap decision read <id> --session <manager>` and apply it to work in flight.
+```
+
+A ruling notice names `rmap ruling read` instead. After each sent notice, the controller records it with `rmap decision notify` or `rmap ruling notify`. Each notice prints a `waiting` item line for the manager.
+
+The controller sends the notice again once `--stall` seconds have passed since the last notice time that `rmap next` shows. The controller stops once `rmap next` no longer lists the delivery, which happens after the manager reads it. rmap holds every notice time, so a restart neither sends a notice early nor skips one.
+
+If a notice fails to send, the controller sends no further notice in that pass and sends it again in the next pass. If `notify` refuses because rmap no longer lists the delivery, the manager read it in the meantime, and the controller counts it as delivered. If `notify` fails for another reason, the controller prints the failure and sends the notice again in the next pass. A failed notice does not stop the controller.
+
 ## Stuck sessions
 
 The controller restarts a worker or reviewer session that stops on its turn, and nudges one that waits at its prompt on its turn. The controller starts a worker or reviewer session that ringleader does not list on its turn. A worker session is on its turn when `rmap next` names it for a `work` or `fix` action. A reviewer session is on its turn when `rmap next` names it as the live session of a `review` action.
