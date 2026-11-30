@@ -15,6 +15,13 @@
 
 **Read a report before you accept the report.** Run `rmap report show <report id>`, then compare the report with each acceptance criterion of its item. If a criterion is unmet, or the report was filed with concerns, propose a decision that states the gap. Otherwise, accept the report.
 
+## Type signatures
+
+**Lean toward fewer type signatures.** A needless signature is a `type` signature that inference does not need.
+
+- NEVER ask a worker to add or restore a needless signature.
+- Treat a needless signature as a nitpick to drop, not a change to keep.
+
 ## Status
 
 **State the status of an item or a decision only from an `rmap` read made in the same turn.** For an item, run `rmap item show <item id>`. For a decision, run `rmap decision show <decision id>`. NEVER state a status from memory or from an earlier turn. If the read fails, state that the status is unknown.
