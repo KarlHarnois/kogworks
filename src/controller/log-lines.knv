@@ -14,12 +14,13 @@
 
 (use controller/merge-target merge-approval)
 (use controller/runner-adapter runner-error->message)
-(use controller/rules item-kind)
+(use controller/rules ->roadmap-load item-kind)
 (use controller/session-watch turn-role)
 
-(export ->log-item controller-failure-of failure-item-id
-        failure-line log-item main-failure session-line
-        short-head start-of stop-of)
+(export ->log-item ->stop-waiting controller-failure-of
+        failure-item-id failure-line log-item main-failure
+        session-line short-head start-of stop-of
+        stop-waiting waiting-line)
 
 (defstruct log-item
   :id string
@@ -29,25 +30,50 @@
   :approval merge-approval
   :pull-request (option pr-summary))
 
+(defstruct stop-waiting
+  :decision string
+  :rounds int
+  :limit int
+  :reviewer string
+  :head string)
+
 (defenum failed-stage
   dispatch
   review
   verify
   merge)
 
-(defn start-of (time roadmap manager running)
+(defn start-of (time roadmap manager load)
   (->start-line :time (str time)
                 :roadmap (str roadmap)
                 :manager manager
-                :running running))
+                :load load))
 
-(defn stop-of (time merged accepted failed running rerun)
+(defn stop-of (time merged accepted failed running rerun max-active)
   (->stop-line :time (str time)
                :merged merged
                :accepted accepted
                :failed failed
                :running (clone running)
+               :load (->roadmap-load :active (len running)
+                                     :max-active max-active)
                :rerun (str rerun)))
+
+(type waiting-line
+  (fn (string (ref log-item) (ref stop-waiting))
+    item-line))
+
+(defn waiting-line (time log-item waiting)
+  (->item-line :time (str time)
+               :id (clone (:id log-item))
+               :track (track/build-track stage-state/done
+                                         stage-state/done
+                                         stage-state/waiting)
+               :status log-status/waiting
+               :title (clone (:title log-item))
+               :sub-lines (vec (sub-line/decision (decision-text waiting))
+                               (sub-line/reviewer (latest-changes-text
+                                                    waiting)))))
 
 (type session-line
   (fn (string (ref log-item) turn-role log-status string)
@@ -102,6 +128,19 @@
     ((item-list-failed list-failure)
      (controller-error/command-failed (clone list-failure)))
     (_ (clone failure))))
+
+(defn decision-text (waiting)
+  (str (:decision waiting)
+       " for the owner: "
+       (:rounds waiting)
+       " design reviews asked for changes, the limit is "
+       (:limit waiting)))
+
+(defn latest-changes-text (waiting)
+  (str (:reviewer waiting)
+       " at "
+       (short-head (:head waiting))
+       ", the latest design review that asked for changes"))
 
 (defn failure-status (failure)
   (match failure

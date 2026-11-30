@@ -1,9 +1,23 @@
+(use controller/fields field-error)
 (use controller/json parse-json)
 
 (use controller/rules action-kind action-kind->text actor
-                      first-controller-action first-dispatch
+                      controller-actions first-dispatch
                       parse-next-response
-                      parse-ready-response subject)
+                      parse-ready-response
+                      roadmap-max-active subject)
+
+(def capped-roadmaps
+  (str "{\"roadmaps\":[{\"created_at\":\"2026-11-30T08:34:50.491Z\",\"id\":\"rm-9bd5\",\"manager\":\"m\",\"max_active\":3,\"name\":\"capped\",\"status\":\"active\"},{\"created_at\":\"2026-11-30T08:34:50.502Z\",\"id\":\"rm-dd86\",\"manager\":\"m\",\"max_active\":null,\"name\":\"open\",\"status\":\"active\"}],\"schema_version\":4}"))
+
+(def uncapped-roadmaps
+  (str "{\"roadmaps\":[{\"created_at\":\"2026-11-30T08:34:50.491Z\",\"id\":\"rm-9bd5\",\"manager\":\"m\",\"max_active\":null,\"name\":\"capped\",\"status\":\"active\"},{\"created_at\":\"2026-11-30T08:34:50.502Z\",\"id\":\"rm-dd86\",\"manager\":\"m\",\"max_active\":null,\"name\":\"open\",\"status\":\"active\"}],\"schema_version\":4}"))
+
+(def fractional-cap-roadmaps
+  (str "{\"roadmaps\":[{\"created_at\":\"2026-11-30T08:34:50.491Z\",\"id\":\"rm-9bd5\",\"manager\":\"m\",\"max_active\":2.5,\"name\":\"capped\",\"status\":\"active\"},{\"created_at\":\"2026-11-30T08:34:50.502Z\",\"id\":\"rm-dd86\",\"manager\":\"m\",\"max_active\":null,\"name\":\"open\",\"status\":\"active\"}],\"schema_version\":4}"))
+
+(def text-cap-roadmaps
+  (str "{\"roadmaps\":[{\"created_at\":\"2026-11-30T08:34:50.491Z\",\"id\":\"rm-9bd5\",\"manager\":\"m\",\"max_active\":\"3\",\"name\":\"capped\",\"status\":\"active\"},{\"created_at\":\"2026-11-30T08:34:50.502Z\",\"id\":\"rm-dd86\",\"manager\":\"m\",\"max_active\":null,\"name\":\"open\",\"status\":\"active\"}],\"schema_version\":4}"))
 
 (defn controller-next (action item)
   (str "{\"next\":[{\"item\":\"" item "\",\"actions\":["
@@ -36,14 +50,12 @@
 (defn assert-controller-action (next-text action item)
   (match (next-lines-from next-text)
     ((ok lines)
-     (assert-found-action (first-controller-action lines)
-                          action item))
+     (assert-first-action (controller-actions lines) action item))
     ((err _) (assert false))))
 
-(defn assert-found-action (found action item)
-  (match found
-    ((some value) (assert-action value action item))
-    (none (assert false))))
+(defn assert-first-action (actions action item)
+  (assert (not (empty? actions)))
+  (assert-action (at actions 0) action item))
 
 (defn assert-action (found action item)
   (assert (= (as-str (action-kind->text (:kind found)))
@@ -52,19 +64,13 @@
 
 (defn assert-no-controller-action (next-text)
   (match (next-lines-from next-text)
-    ((ok lines)
-     (assert-no-action (first-controller-action lines)))
+    ((ok lines) (assert (empty? (controller-actions lines))))
     ((err _) (assert false))))
 
 (defn next-lines-from (text)
   (match (parse-json (as-str text))
     ((ok document) (parse-next-response document))
     ((err _) (err (str "invalid JSON")))))
-
-(defn assert-no-action (found)
-  (match found
-    (none (assert true))
-    (_ (assert false))))
 
 (defn assert-controller-actor (actor-value)
   (match actor-value
@@ -80,6 +86,36 @@
   (match found
     (none (assert true))
     (_ (assert false))))
+
+(defn max-active-from (text roadmap)
+  (roadmap-max-active (unwrap-ok (parse-json (as-str text)))
+                      roadmap))
+
+(defn non-whole-number? (outcome)
+  (match outcome
+    ((err (non-whole-number-field path _))
+     (= path (str "roadmaps[name=capped].max_active")))
+    (_ false)))
+
+(deftest roadmap-max-active-reads-the-named-roadmap-cap
+  (assert (= (max-active-from capped-roadmaps "capped")
+             (ok (some 3)))))
+
+(deftest roadmap-max-active-is-none-for-a-cleared-cap
+  (assert (= (max-active-from capped-roadmaps "open") (ok none)))
+  (assert (= (max-active-from uncapped-roadmaps "capped") (ok none))))
+
+(deftest roadmap-max-active-rejects-a-missing-roadmap
+  (assert (= (max-active-from capped-roadmaps "missing")
+             (err (field-error/missing-field (str "roadmaps[name=missing]"))))))
+
+(deftest roadmap-max-active-rejects-a-fractional-cap
+  (assert (non-whole-number? (max-active-from fractional-cap-roadmaps
+                                              "capped"))))
+
+(deftest roadmap-max-active-rejects-a-text-cap
+  (assert (= (max-active-from text-cap-roadmaps "capped")
+             (err (field-error/non-number-field (str "roadmaps[name=capped].max_active"))))))
 
 (deftest parse-next-response-reads-a-line
   (match (next-lines-from (controller-next (str "review") (str "rm-1")))
@@ -114,28 +150,46 @@
       ((err reason) (assert (= reason (str "`next` is missing"))))
       ((ok _) (assert false)))))
 
-(deftest first-controller-action-finds-a-controller-review
+(deftest controller-actions-finds-a-controller-review
   (assert-controller-action (controller-next (str "review") (str "rm-1"))
                             (str "review")
                             (str "rm-1")))
 
-(deftest first-controller-action-finds-a-controller-verify
+(deftest controller-actions-finds-a-controller-verify
   (assert-controller-action (controller-next (str "verify") (str "rm-2"))
                             (str "verify")
                             (str "rm-2")))
 
-(deftest first-controller-action-finds-a-controller-merge
+(deftest controller-actions-finds-a-controller-merge
   (assert-controller-action (controller-next (str "merge") (str "rm-3"))
                             (str "merge")
                             (str "rm-3")))
 
-(deftest first-controller-action-skips-a-decision
+(deftest controller-actions-skips-a-decision
   (assert-controller-action (decision-next)
                             (str "merge")
                             (str "rm-5")))
 
-(deftest first-controller-action-ignores-other-actors
+(deftest controller-actions-ignores-other-actors
   (assert-no-controller-action (ignored-next)))
+
+(deftest controller-actions-lists-every-controller-action-in-order
+  (let (lines (unwrap-ok (next-lines-from (str
+                                            "{\"next\":["
+                                            "{\"item\":\"rm-1\",\"actions\":[{\"action\":\"merge\","
+                                            "\"actor\":\"controller\"}]},"
+                                            "{\"item\":\"rm-2\",\"actions\":[{\"action\":\"send-fixes\","
+                                            "\"actor\":\"manager\"}]},"
+                                            "{\"item\":\"rm-3\",\"actions\":[{\"action\":\"review\","
+                                            "\"actor\":\"controller\"}]}]}")))
+        actions (controller-actions lines))
+    (assert (= (len actions) 2))
+    (assert-action (at actions 0)
+                   (str "merge")
+                   (str "rm-1"))
+    (assert-action (at actions 1)
+                   (str "review")
+                   (str "rm-3"))))
 
 (deftest parse-ready-response-reads-items
   (match (ready-items-from (str "{\"ready\":["
