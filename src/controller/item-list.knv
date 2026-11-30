@@ -1,0 +1,133 @@
+(module
+  "Reads the roadmap's item list once and answers which items run, which the merge watches and which are merging.")
+
+(use controller/failure ->action-failure action-failure)
+(use controller/fields field-error->message required-text)
+
+(use controller/json json-array json-error->message
+                     json-field parse-json)
+
+(use controller/merge-commands list-command)
+(use controller/process command-detail execute successful?)
+
+(export ->listed-item active-count item-status listed-item
+        merging-ids parse-item-list read-item-list skip-ids
+        text->item-status watched-ids watched-status?)
+
+(defstruct listed-item
+  :id string
+  :status item-status)
+
+(defenum item-status
+  dispatched
+  reported
+  in-review
+  fixing
+  merging
+  other)
+
+(type read-item-list
+  (fn ((ref str) (ref string))
+    (result (vec listed-item) action-failure)))
+
+(defn read-item-list (repo roadmap)
+  (let (command (list-command roadmap)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (map-err (parse-item-list (str (trim (:stdout outcome))))
+        (fn (reason)
+          (list-failure (:label command)
+                        0
+                        (str "invalid JSON: " reason))))
+      (err (list-failure (:label command)
+                         (:code outcome)
+                         (command-detail outcome))))))
+
+(defn parse-item-list (text)
+  (match (parse-json (as-str text))
+    ((ok document) (document-items document))
+    ((err failure) (err (json-error->message failure)))))
+
+(defn active-count (items)
+  (count (filter (iter items)
+           (fn (item)
+             (active-status? (:status item))))))
+
+(defn watched-ids (items) (ids-where items watched-status?))
+
+(defn skip-ids (items) (ids-where items skipped-status?))
+
+(defn merging-ids (items) (ids-where items merging-status?))
+
+(defn watched-status? (status)
+  (match status
+    (in-review true)
+    (fixing true)
+    (merging true)
+    (_ false)))
+
+(defn text->item-status (text)
+  (cond
+    ((= text "dispatched") item-status/dispatched)
+    ((= text "reported") item-status/reported)
+    ((= text "in_review") item-status/in-review)
+    ((= text "fixing") item-status/fixing)
+    ((= text "merging") item-status/merging)
+    (else item-status/other)))
+
+(defn list-failure (command code detail)
+  (->action-failure :action (str "item list")
+                    :item (str "-")
+                    :command (clone command)
+                    :code code
+                    :detail detail))
+
+(defn document-items (document)
+  (match (json-field document "items")
+    (none (err (str "`items` is missing")))
+    ((some value) (items-of value))))
+
+(defn items-of (value)
+  (match (json-array value)
+    (none (err (str "`items` is not an array")))
+    ((some items) (parse-listed-items items 0 (vec)))))
+
+(defn parse-listed-items (items index parsed)
+  (if (>= index (len items))
+    (ok parsed)
+    (parse-next-item items index parsed)))
+
+(defn parse-next-item (items index parsed)
+  (let-try (item (listed-item-of (at items index)))
+    (parse-listed-items items
+                        (inc index)
+                        (push-item! parsed item))))
+
+(defn push-item! (items item)
+  (do (push! items item) items))
+
+(defn listed-item-of (item)
+  (map-err (listed-item-fields item) field-error->message))
+
+(defn listed-item-fields (item)
+  (let-try (id (required-text item "id" "items[].id")
+            status (required-text item "status" "items[].status"))
+    (ok (->listed-item :id id
+                       :status (text->item-status (as-str status))))))
+
+(defn ids-where (items wanted?)
+  (collect (map (filter (iter items)
+                  (fn (item) (wanted? (:status item))))
+                (fn (item) (clone (:id item))))))
+
+(defn active-status? (status)
+  (match status (other false) (_ true)))
+
+(defn skipped-status? (status)
+  (match status
+    (merging true)
+    (fixing true)
+    (_ false)))
+
+(defn merging-status? (status)
+  (match status (merging true) (_ false)))

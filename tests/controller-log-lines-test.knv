@@ -1,17 +1,19 @@
-(use controller/failure ->action-failure
+(use controller/failure ->action-failure ->disarm-report
                         ->disarmed-command-failure
-                        ->session-start-failure
-                        ->signal-stop-report brief-role
-                        controller-error disarm-status
-                        factory-error merge-error)
+                        ->merge-sweep
+                        ->session-start-failure brief-role
+                        controller-error disarm-outcome
+                        factory-error merge-error
+                        stop-reason)
 
 (use controller/log ->pr-summary log-status stage-state
                     sub-line track)
 
 (use controller/log-lines ->log-item action-line
-                          controller-failure-of
+                          controller-failure-of disarm-line
                           failure-item-id failure-line
-                          log-action start-of stop-of)
+                          failure-sweep log-action
+                          main-failure start-of stop-of)
 
 (use controller/rules ->roadmap-load item-kind)
 (use controller/signal stop-signal)
@@ -93,16 +95,25 @@
                     :code code
                     :detail (str detail)))
 
-(defn signal-stop-of ()
-  (->signal-stop-report :item (str "rm-0001")
-                        :pull-request-number (str "12")
-                        :signal stop-signal/sigint
-                        :disarm disarm-status/disarmed))
-
 (defn last-label (labels)
   (match (last labels)
     ((some label) (str label))
     (none (str))))
+
+(defn disarmed-report (item pull-request)
+  (->disarm-report :item (str item)
+                   :outcome (disarm-outcome/disarmed (str pull-request))))
+
+(defn signal-disarm-line (report)
+  (disarm-line (str "14:00:00")
+               (log-item-of)
+               report
+               (stop-reason/signal stop-signal/sigint)))
+
+(defn swept-reports (failure)
+  (match (failure-sweep failure)
+    ((some swept) (clone (:reports (:sweep swept))))
+    (none (vec))))
 
 (deftest action-lines-show-each-lifecycle-status
   (let (item (log-item-of))
@@ -202,19 +213,6 @@
                (track/build-track stage-state/done
                                   stage-state/done
                                   stage-state/failed)))))
-
-(deftest a-refused-signal-disarm-has-no-disarmed-sub-line
-  (let (report (->signal-stop-report :item (str "rm-0001")
-                                     :pull-request-number (str "12")
-                                     :signal stop-signal/sigint
-                                     :disarm (disarm-status/not-disarmed 9
-                                                                         (str "cannot disarm")))
-        failure (controller-error/signal-stop report)
-        line (failure-line (str "14:00:00") (log-item-of) none failure))
-    (assert (= (labels-of (:sub-lines line))
-               (vec (str "error")
-                    (str "pr")
-                    (str "next"))))))
 
 (deftest a-reviewer-placeholder-shows-the-review-stage
   (let (failure (controller-error/placeholder-left (str "rm-0001")
@@ -334,18 +332,6 @@
     (assert (contains? (as-str (first-error (:sub-lines timed-out)))
                        (as-str (str "did not merge within 3600 seconds"))))))
 
-(deftest signal-stops-are-item-failures-without-a-manager-line
-  (let (failure (controller-error/signal-stop (signal-stop-of))
-        line (failure-line (str "14:00:00") (log-item-of) none failure))
-    (assert (= (:status line) log-status/failed))
-    (assert (= (labels-of (:sub-lines line))
-               (vec (str "error")
-                    (str "pr")
-                    (str "disarmed")
-                    (str "next"))))
-    (assert (contains? (as-str (first-error (:sub-lines line)))
-                       (as-str (str "SIGINT"))))))
-
 (deftest a-failed-next-command-is-a-controller-failure
   (let (failure (controller-error/command-failed (->action-failure
                                                    :action (str "next")
@@ -365,3 +351,65 @@
                     (str "manager")
                     (str "next"))))
     (assert (= (last-label labels) (str "next")))))
+
+(deftest a-disarmed-build-line-shows-the-pr-and-the-disarm
+  (let (line (signal-disarm-line (disarmed-report "rm-0001" "12")))
+    (assert (= (:status line) log-status/failed))
+    (assert (= (labels-of (:sub-lines line))
+               (vec (str "error")
+                    (str "pr")
+                    (str "disarmed")
+                    (str "next"))))
+    (assert (= (disarmed-value (:sub-lines line))
+               (str "gh pr merge 12 --disable-auto")))
+    (assert (contains? (as-str (first-error (:sub-lines line)))
+                       (as-str (str "SIGINT"))))))
+
+(deftest a-refused-disarm-line-has-no-disarmed-sub-line
+  (let (line (signal-disarm-line (->disarm-report :item (str "rm-0001")
+                                                  :outcome (disarm-outcome/not-disarmed
+                                                             (str "12")
+                                                             9
+                                                             (str "cannot disarm")))))
+    (assert (= (labels-of (:sub-lines line))
+               (vec (str "error")
+                    (str "pr")
+                    (str "next"))))))
+
+(deftest an-unreadable-item-line-names-no-pr
+  (let (line (signal-disarm-line (->disarm-report :item (str "rm-0001")
+                                                  :outcome (disarm-outcome/unreadable
+                                                             (str "show refused")))))
+    (assert (= (labels-of (:sub-lines line))
+               (vec (str "error") (str "next"))))
+    (assert (contains? (as-str (first-error (:sub-lines line)))
+                       (as-str (str "the item could not be read"))))))
+
+(deftest a-signal-stop-with-disarmed-builds-has-no-main-line
+  (let (failure (controller-error/signal-stopped
+                  stop-signal/sigint
+                  (->merge-sweep :reports (vec (disarmed-report "rm-0001" "12")
+                                               (disarmed-report "rm-0002" "13"))
+                                 :unlisted none)))
+    (assert (none? (main-failure failure)))
+    (assert (= (len (swept-reports failure)) 2))))
+
+(deftest a-signal-stop-with-no-merging-build-is-a-controller-failure
+  (let (failure (controller-error/signal-stopped
+                  stop-signal/sigint
+                  (->merge-sweep :reports (vec) :unlisted none)))
+    (assert (some? (main-failure failure)))
+    (assert (none? (failure-item-id failure)))))
+
+(deftest an-item-list-failure-shows-the-list-command
+  (let (failure (controller-error/item-list-failed
+                  (->action-failure :action (str "item list")
+                                    :item (str "-")
+                                    :command (str "rmap item list --roadmap r --json")
+                                    :code 9
+                                    :detail (str "list refused"))
+                  (->merge-sweep :reports (vec) :unlisted none))
+        line (controller-failure-of (str "14:00:00")
+                                    none
+                                    (unwrap (main-failure failure))))
+    (assert (= (:status line) (str "item list failed")))))

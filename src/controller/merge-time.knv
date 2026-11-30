@@ -1,0 +1,129 @@
+(module
+  "Reads the wall clock and the time rmap recorded an item moving to merging, and compares them with the merge timeout.")
+
+(use controller/json json-array json-error->message
+                     json-field json-text parse-json)
+
+(use controller/merge-commands log-command)
+(use controller/failure controller-error merge-error)
+
+(use controller/merge-target invalid-output
+                             merge-command-failure)
+
+(use controller/process execute successful?)
+(use controller/timestamp timestamp-seconds)
+
+(export merge-start-seconds merge-timed-out? read-clock)
+
+(def now-seconds
+  (rust "std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|duration| i64::try_from(duration.as_secs()).ok())"
+    (fn () (option int))))
+
+(type read-clock
+  (fn () (result int controller-error)))
+
+(defn read-clock ()
+  (match (now-seconds)
+    ((some seconds) (ok seconds))
+    (none (err controller-error/clock-unreadable))))
+
+(defn merge-timed-out? (start now timeout-seconds)
+  (>= (- now start) timeout-seconds))
+
+(defn merge-start-seconds (repo item target)
+  (match (read-merge-start repo item)
+    ((ok (some seconds)) (ok seconds))
+    ((ok none)
+     (err (merge-failure (merge-error/no-merge-start (clone item)
+                                                     (clone (:pull-request
+                                                              target))))))
+    ((err failure) (err failure))))
+
+(defn merge-failure (cause)
+  (controller-error/merge-failed cause))
+
+(defn read-merge-start (repo item)
+  (let (command (log-command item)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (map-err (start-seconds (text-of-outcome outcome))
+        (fn (reason)
+          (invalid-output item command
+                          (str "invalid event JSON")
+                          reason)))
+      (err (merge-command-failure item command outcome)))))
+
+(defn text-of-outcome (outcome)
+  (str (:stdout outcome)))
+
+(defn start-seconds (text)
+  (match (parse-json (as-str text))
+    ((ok document) (start-seconds-of document))
+    ((err failure) (err (json-error->message failure)))))
+
+(defn start-seconds-of (document)
+  (match (json-field document "events")
+    (none (ok none))
+    ((some value) (events-seconds value))))
+
+(defn events-seconds (value)
+  (match (json-array value)
+    (none (err (str "`events` is not an array")))
+    ((some events) (latest-merge-seconds events 0 none))))
+
+(defn latest-merge-seconds (events index latest)
+  (if (>= index (len events))
+    (ok latest)
+    (latest-merge-seconds events
+                          (inc index)
+                          (later-seconds latest
+                                         (event-seconds (at events index))))))
+
+(defn event-seconds (event)
+  (if (merging-event? event) (event-at-seconds event) none))
+
+(defn merging-event? (event)
+  (and (= (optional-text event "type")
+          (some (str "item-advanced")))
+       (= (advanced-status event)
+          (some (str "merging")))))
+
+(defn advanced-status (event)
+  (match (json-field event "payload")
+    (none none)
+    ((some payload) (status-field payload))))
+
+(defn status-field (payload)
+  (match (json-field payload "changes")
+    (none none)
+    ((some changes) (status-new changes))))
+
+(defn status-new (changes)
+  (match (json-field changes "status")
+    (none none)
+    ((some status) (status-value status))))
+
+(defn status-value (status)
+  (match (json-field status "new")
+    ((some value) (json-text value))
+    (none none)))
+
+(defn event-at-seconds (event)
+  (match (optional-text event "at")
+    ((some at) (timestamp-seconds (as-str at)))
+    (none none)))
+
+(defn optional-text (value key)
+  (match (json-field value key)
+    ((some found) (json-text found))
+    (none none)))
+
+(defn later-seconds (latest candidate)
+  (match candidate
+    (none (clone latest))
+    ((some seconds) (largest-seconds latest seconds))))
+
+(defn largest-seconds (latest seconds)
+  (match latest
+    (none (some seconds))
+    ((some found) (some (max found seconds)))))
