@@ -9,7 +9,7 @@
 
 ## Start
 
-1. Invoke the `{{skill}}` skill first.
+1. Invoke the `reviewing-prs` skill first.
 2. Read the description and acceptance criteria with `rmap item show {{item}}`.
 3. Read `AGENTS.md`.
 
@@ -21,7 +21,7 @@ The worktree is already at the pull request head.
 2. Read every changed line with `git diff origin/{{base}}...HEAD`.
 3. Use the gate in `AGENTS.md` as the review standard.
 4. Review the behavior against the acceptance criteria.
-5. Review the design with the `{{skill}}` skill.
+5. Review the design with the `reviewing-prs` skill.
 6. Check that command-line work uses `knave-commandant`.
 7. Record one criterion verdict for each acceptance criterion.
 

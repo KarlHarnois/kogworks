@@ -9,7 +9,7 @@
 
 ## Start
 
-1. Invoke the `{{skill}}` skill first.
+1. Invoke the `writing-knave` skill first.
 2. Read the description and acceptance criteria with `rmap item show {{item}}`.
 3. Read `AGENTS.md`.
 
@@ -19,7 +19,7 @@ The worktree is already at the pull request head.
 
 1. Fetch the base and the pull request head with `git fetch origin`.
 2. Read every changed line with `git diff origin/{{base}}...HEAD`.
-3. Review only the design of the pull request, with the `{{skill}}` skill.
+3. Review only the design of the pull request, with the `writing-knave` skill.
 4. Do not review the behavior against the acceptance criteria. Another reviewer owns that.
 
 ## Design verdict

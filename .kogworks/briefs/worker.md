@@ -10,7 +10,7 @@
 ## Start
 
 1. Read the description and acceptance criteria with `rmap item show {{item}}`.
-2. Invoke the `{{skill}}` skill.
+2. Invoke the `writing-knave` skill.
 3. Read `AGENTS.md`.
 
 ## Rulings
