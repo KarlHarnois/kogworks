@@ -1,0 +1,145 @@
+(module
+  "Updates the branch of every other approved build right after a merge, and sends back each build whose update conflicts.")
+
+(use controller/failure controller-error)
+(use controller/item-list item-status)
+
+(use controller/merge-commands record-head-command
+                               update-branch-command)
+
+(use controller/merge-conflict read-moved-head
+                               send-refused-back)
+
+(use controller/merge-retry execute-github)
+(use controller/merge-state conflicting? read-merge-state)
+
+(use controller/merge-target ->sent-back conflict-resolution
+                             ledger-change-failure
+                             merge-approval merge-settings
+                             merge-target read-merge-target
+                             run-merge-step sent-back)
+
+(use controller/process successful?)
+(use controller/rules item-kind)
+(use controller/runner-adapter runner)
+
+(export refresh-builds refresh-candidate-ids)
+
+(defn refresh-candidate-ids (items settled?)
+  (collect (map (filter (iter items)
+                  (fn (item)
+                    (and (refreshable-listing? item)
+                         (not (settled? (:id item))))))
+                (fn (item) (clone (:id item))))))
+
+(type refresh-builds
+  (fn ((ref str)
+       runner
+       (ref merge-settings)
+       (ref (vec string))
+       (vec sent-back))
+    (result (vec sent-back) controller-error)))
+
+(defn refresh-builds (repo runner settings ids earlier)
+  (refresh-from repo runner settings ids 0 earlier))
+
+(defn refreshable-listing? (item)
+  (and (= (:kind item) item-kind/build)
+       (refreshable-status? (:status item))))
+
+(defn refreshable-status? (status)
+  (match status
+    (merging true)
+    (in-review true)
+    (_ false)))
+
+(type refresh-from
+  (fn ((ref str)
+       runner
+       (ref merge-settings)
+       (ref (vec string))
+       int
+       (vec sent-back))
+    (result (vec sent-back) controller-error)))
+
+(defn refresh-from (repo runner settings ids index sent)
+  (if (>= index (len ids))
+    (ok sent)
+    (let-try (back (refresh-build repo runner settings (at ids index)))
+      (refresh-from repo runner settings ids
+                    (inc index)
+                    (with-back sent back)))))
+
+(defn with-back (sent back)
+  (match back
+    ((some found) (do (push! sent found) sent))
+    (none sent)))
+
+(type refresh-build
+  (fn ((ref str)
+       runner
+       (ref merge-settings)
+       (ref string))
+    (result (option sent-back) controller-error)))
+
+(defn refresh-build (repo runner settings item)
+  (match (read-merge-target repo item)
+    ((ok target)
+     (refresh-target repo runner settings item target))
+    ((err _) (ok none))))
+
+(defn refresh-target (repo runner settings item target)
+  (if (approved-build? target)
+    (update-branch repo runner settings item target)
+    (ok none)))
+
+(defn approved-build? (target)
+  (match (:item-status target)
+    (merging true)
+    (in-review (= (:approval target) merge-approval/approved))
+    (_ false)))
+
+(type update-branch
+  (fn ((ref str)
+       runner
+       (ref merge-settings)
+       (ref string)
+       (ref merge-target))
+    (result (option sent-back) controller-error)))
+
+(defn update-branch (repo runner settings item target)
+  (let (command (update-branch-command (:pull-request target))
+        outcome (execute-github repo command
+                                (:retry-delay-seconds settings)))
+    (if (successful? outcome)
+      (record-moved-head repo settings item target)
+      (send-back-if-conflicting repo runner settings item
+                                target outcome))))
+
+(defn record-moved-head (repo settings item target)
+  (match (read-moved-head repo settings item target 1)
+    ((ok (some head))
+     (map-ok (run-merge-step repo item
+                             (record-head-command item head)
+                             ledger-change-failure)
+             (fn (_) none)))
+    (_ (ok none))))
+
+(defn send-back-if-conflicting (repo runner settings item target outcome)
+  (match (read-merge-state repo settings item target)
+    ((ok state)
+     (send-back-conflicting repo runner item target state
+                            outcome))
+    ((err _) (ok none))))
+
+(defn send-back-conflicting (repo runner item target state outcome)
+  (if (conflicting? state)
+    (map-ok (send-refused-back repo runner item target state outcome)
+      (fn (resolution) (resolution->sent-back target resolution)))
+    (ok none)))
+
+(defn resolution->sent-back (target resolution)
+  (match resolution
+    (conflict-resolution/updated none)
+    ((handed-back back)
+     (some (->sent-back :target (clone target) :hand-back back)))))
