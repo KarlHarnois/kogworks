@@ -4,6 +4,7 @@
 (use knave-commandant switch-state)
 (use controller/agents check-agents)
 (use controller/cap read-cap set-command)
+(use controller/cleanup clean-finished-sessions)
 (use controller/dispatch dispatch)
 
 (use controller/failure ->action-failure ->failure-report
@@ -79,7 +80,7 @@
 (defstruct pass-progress
   :outcome pass-outcome
   :notices (vec notice)
-  :sessions session-watch
+  :watch session-watch
   :merged int)
 
 (defenum pass-outcome
@@ -95,11 +96,12 @@
   :session-check-seconds int
   :started instant
   :merge-wait merge-settings
+  :keep-seconds int
   :remote (option string))
 
 (defstruct run-state
   :notices (vec notice)
-  :sessions session-watch
+  :watch session-watch
   :merged int)
 
 (defstruct failed-run
@@ -108,7 +110,7 @@
 
 (defn controller-and-exit (repo poll stall session-check
                                 merge-timeout retry-delay
-                                once rerun)
+                                keep-sessions once rerun)
   (match (canonical-repo repo)
     ((ok absolute)
      (let (remote (read-remote (as-str absolute)))
@@ -116,7 +118,7 @@
                                 (build-controller-settings
                                   poll stall session-check
                                   merge-timeout retry-delay
-                                  remote)
+                                  keep-sessions remote)
                                 once rerun)))
     ((err failure)
      (do
@@ -126,7 +128,8 @@
 
 (defn build-controller-settings (poll stall session-check
                                       merge-timeout
-                                      retry-delay remote)
+                                      retry-delay
+                                      keep-sessions remote)
   (let (pass-seconds (poll-seconds poll)
         merge-wait (->merge-settings
                      :timeout-seconds (poll-seconds merge-timeout)
@@ -138,6 +141,7 @@
                            :session-check-seconds (poll-seconds session-check)
                            :started (now)
                            :merge-wait merge-wait
+                           :keep-seconds (poll-seconds keep-sessions)
                            :remote (clone remote))))
 
 (defn canonical-repo (repo)
@@ -166,7 +170,11 @@
     ((ok config)
      (match (prepare-start repo config)
        ((err report) (err (->failed-run :report report :merged 0)))
-       ((ok _) (start-controller repo config settings mode))))))
+       ((ok _)
+        (do
+          (clean-finished-sessions repo config
+                                   (:keep-seconds settings))
+          (start-controller repo config settings mode)))))))
 
 (defn prepare-start (repo config)
   (let-try (_ (check-start-agents repo config)
@@ -235,8 +243,8 @@
     (let (result (run-controller-loop
                    repo config settings mode
                    (->run-state :notices (vec)
-                                :sessions (->session-watch :checked-at none
-                                                           :stuck (vec))
+                                :watch (->session-watch :checked-at none
+                                                        :stuck (vec))
                                 :merged 0)))
       (restore-stop-handlers)
       result)))
@@ -264,7 +272,7 @@
   (match pass
     ((ok progress)
      (->run-state :notices (clone (:notices progress))
-                  :sessions (clone (:sessions progress))
+                  :watch (clone (:watch progress))
                   :merged (+ (:merged state) (:merged progress))))
     ((err _) state)))
 
@@ -320,11 +328,9 @@
             merged (checked-step repo config settings
                                  (pass-merges repo config settings))
             lines (checked-step repo config settings (pass-next repo config))
-            watch (checked-step repo config settings
-                                (pass-sessions repo config
-                                               settings
-                                               (:sessions state)
-                                               lines)))
+            watch (checked-step
+                    repo config settings
+                    (pass-sessions repo config settings (:watch state) lines)))
     (checked-action repo config settings
                     (run-pass-from repo config settings
                                    (:notices state)
@@ -471,7 +477,7 @@
      (let (increment (merged-increment done))
        (ok (->pass-progress :outcome done
                             :notices notices
-                            :sessions watch
+                            :watch watch
                             :merged (+ merged increment)))))
     ((err report) (err report))))
 

@@ -1,0 +1,128 @@
+(use controller/cleanup-plan ->cleanup-scope
+                             any-session-due?
+                             cleanup-requests
+                             parse-cleanup-ledger)
+
+(use controller/runner ->delete-request delete-force)
+
+(def last-close-seconds 1796030837)
+
+(def grace-seconds 600)
+
+(def all-closed-sessions
+  (vec "build-rm-792c" "review-rm-792c-1111111"
+       "research-rm-c950" "build-rm-f2d2" "build-rm-c8ab"
+       "research-rm-392b" "fake-manager"
+       "unrecorded-session"))
+
+(defn planned (listed now)
+  (cleanup-requests (ledger)
+                    (listed-names listed)
+                    (scope-at now)))
+
+(defn ledger ()
+  (unwrap-ok (parse-cleanup-ledger (export-text) (str "fake-roadmap"))))
+
+(defn malformed-ledger (found replacement)
+  (parse-cleanup-ledger (-> (export-text)
+                            as-str
+                            (split found)
+                            collect
+                            (join replacement))
+                        (str "fake-roadmap")))
+
+(defn export-text ()
+  (unwrap-ok (slurp "tests/fixtures/rmap/export-cleanup.json")))
+
+(defn scope-at (now)
+  (->cleanup-scope :manager (str "fake-manager")
+                   :now now
+                   :keep-seconds grace-seconds))
+
+(defn listed-names (names)
+  (collect (map (iter names)
+             (fn (name) (str name)))))
+
+(defn after-grace () (+ last-close-seconds grace-seconds))
+
+(defn unforced (session)
+  (->delete-request :session (str session)
+                    :force delete-force/unforced))
+
+(defn forced (session)
+  (->delete-request :session (str session)
+                    :force delete-force/forced))
+
+(deftest deletes-the-sessions-of-merged-accepted-and-dropped-items
+  (assert (= (planned all-closed-sessions (after-grace))
+             (vec (unforced "build-rm-792c")
+                  (forced "review-rm-792c-1111111")
+                  (unforced "research-rm-c950")
+                  (unforced "build-rm-f2d2")))))
+
+(deftest forces-only-a-review-session
+  (assert (= (planned (vec "review-rm-792c-1111111") (after-grace))
+             (vec (forced "review-rm-792c-1111111")))))
+
+(deftest keeps-the-sessions-until-the-grace-time-is-over
+  (assert (= (planned all-closed-sessions (dec (after-grace)))
+             (vec))))
+
+(deftest deletes-a-listed-session-of-a-dropped-item
+  (assert (= (planned (vec "build-rm-f2d2") (after-grace))
+             (vec (unforced "build-rm-f2d2")))))
+
+(deftest keeps-the-sessions-of-an-open-item
+  (assert (= (planned (vec "build-rm-c8ab") (after-grace))
+             (vec))))
+
+(deftest keeps-the-sessions-of-another-roadmap
+  (assert (= (planned (vec "research-rm-392b") (after-grace))
+             (vec))))
+
+(deftest keeps-the-manager-and-an-unrecorded-session
+  (assert (= (planned (vec "fake-manager" "unrecorded-session")
+                      (after-grace))
+             (vec))))
+
+(deftest rejects-an-export-that-is-not-json
+  (assert (= (parse-cleanup-ledger (str "not json") (str "fake-roadmap"))
+             (err (str "invalid JSON: invalid token `null` at 0")))))
+
+(deftest a-session-is-due-once-the-grace-time-is-over
+  (assert (any-session-due? (ledger)
+                            (scope-at (after-grace)))))
+
+(deftest no-session-is-due-within-the-grace-time
+  (assert (not (any-session-due? (ledger)
+                                 (scope-at (dec (after-grace)))))))
+
+(deftest rejects-a-closed-item-without-an-id
+  (assert (= (malformed-ledger "\"id\":\"rm-792c\"" "\"id\":null")
+             (err (str "`items[1].id` is not text")))))
+
+(deftest rejects-a-closed-item-without-a-close-time
+  (assert (= (malformed-ledger "\"closed_at\":\"2026-11-30T09:27:17.401Z\""
+                               "\"closed_at\":null")
+             (err (str "`items[1].closed_at` is not text")))))
+
+(deftest rejects-a-closed-item-with-an-unreadable-close-time
+  (assert (= (malformed-ledger "\"closed_at\":\"2026-11-30T09:27:17.401Z\""
+                               "\"closed_at\":\"yesterday\"")
+             (err (str "`items[1].closed_at` is not an RFC 3339 time: `yesterday`")))))
+
+(deftest rejects-a-session-without-a-name
+  (assert (= (malformed-ledger "\"name\":\"build-rm-792c\""
+                               "\"label\":\"build-rm-792c\"")
+             (err (str "`sessions[0].name` is missing")))))
+
+(deftest rejects-a-session-without-an-item
+  (assert (= (malformed-ledger
+               "\"item_id\":\"rm-792c\",\"kind\":\"work\",\"name\":\"build-rm-792c\""
+               "\"item_id\":null,\"kind\":\"work\",\"name\":\"build-rm-792c\"")
+             (err (str "`sessions[0].item_id` is not text")))))
+
+(deftest rejects-a-session-without-a-kind
+  (assert (= (malformed-ledger "\"kind\":\"work\",\"name\":\"build-rm-792c\""
+                               "\"name\":\"build-rm-792c\"")
+             (err (str "`sessions[0].kind` is missing")))))
