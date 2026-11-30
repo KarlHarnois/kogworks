@@ -2,8 +2,11 @@
   "Builds the controller log lines from controller values.")
 
 (use controller/failure brief-role controller-error
-                        disarm-status factory-error->message
-                        merge-error signal-stop->log-text
+                        disarm-outcome disarm-report
+                        disarm-report->text
+                        factory-error->message merge-error
+                        merge-sweep signal-stopped->text
+                        stop-audience stop-reason
                         unknown-agent->text)
 
 (use controller/log ->controller-failure ->item-line
@@ -16,8 +19,10 @@
 (use controller/rules item-kind)
 
 (export ->log-item action-line controller-failure-of
-        failure-item-id failure-line log-action log-item
-        merge-event-action short-head start-of stop-of)
+        disarm-line failure-item-id failure-line
+        failure-sweep log-action log-item main-failure
+        merge-event-action short-head start-of stop-of swept
+        unlisted-line)
 
 (defstruct log-item
   :id string
@@ -25,6 +30,10 @@
   :title string
   :branch (option string)
   :pull-request (option pr-summary))
+
+(defstruct swept
+  :sweep merge-sweep
+  :reason stop-reason)
 
 (defenum log-action
   dispatch
@@ -99,9 +108,86 @@
     ((disarmed-command-failed report)
      (action-item (:item (:failure report))))
     ((merge-failed cause) (some (merge-error-item cause)))
-    ((signal-stop report) (some (clone (:item report))))
     ((placeholder-left item _ _) (some (clone item)))
     (_ none)))
+
+(defn main-failure (failure)
+  (match failure
+    ((signal-stopped _ sweep)
+     (signal-main-failure failure sweep))
+    ((item-list-failed list-failure _)
+     (some (controller-error/command-failed (clone list-failure))))
+    (_ (some (clone failure)))))
+
+(defn failure-sweep (failure)
+  (match failure
+    ((signal-stopped signal sweep)
+     (some (->swept :sweep (clone sweep)
+                    :reason (stop-reason/signal (clone signal)))))
+    ((item-list-failed _ sweep)
+     (some (->swept :sweep (clone sweep)
+                    :reason stop-reason/item-list-failure)))
+    (_ none)))
+
+(type disarm-line
+  (fn (string (ref log-item)
+              (ref disarm-report)
+              (ref stop-reason))
+    item-line))
+
+(defn disarm-line (time log-item report reason)
+  (->item-line :time (str time)
+               :id (clone (:id log-item))
+               :track (build-failed-track log-action/merge)
+               :status log-status/failed
+               :title (clone (:title log-item))
+               :sub-lines (disarm-sub-lines log-item report reason)))
+
+(defn unlisted-line (time reason)
+  (->controller-failure :time (str time)
+                        :status (str "item list failed")
+                        :sub-lines (vec (sub-line/error (str "the armed builds could not be listed: "
+                                                             reason))
+                                        (sub-line/next (str "disarm any armed pull request by hand, then rerun")))))
+
+(defn disarm-sub-lines (log-item report reason)
+  (-> (vec (sub-line/error
+             (disarm-report->text report reason stop-audience/log)))
+      (push-disarm-pr! log-item (:outcome report))
+      (push-disarm-command! (:outcome report))
+      (push-line! (sub-line/next (str "rerun when you are ready")))))
+
+(defn push-disarm-pr! (lines log-item outcome)
+  (match (outcome-pull-request outcome)
+    (none lines)
+    ((some pull-request)
+     (push-summary! lines log-item pull-request))))
+
+(defn push-summary! (lines log-item pull-request)
+  (match (pr-from-text log-item pull-request none)
+    (none lines)
+    ((some summary) (push-line! lines (sub-line/pr summary)))))
+
+(defn push-disarm-command! (lines outcome)
+  (match outcome
+    ((disarm-outcome/disarmed pull-request)
+     (push-line! lines
+                 (sub-line/disarmed
+                   (str "gh pr merge " pull-request " --disable-auto"))))
+    (_ lines)))
+
+(defn outcome-pull-request (outcome)
+  (match outcome
+    ((disarm-outcome/disarmed pull-request)
+     (some (clone pull-request)))
+    ((disarm-outcome/not-disarmed pull-request _ _)
+     (some (clone pull-request)))
+    ((disarm-outcome/unreadable _) none)))
+
+(defn signal-main-failure (failure sweep)
+  (if (empty? (:reports sweep))
+    (some (clone failure))
+    none))
 
 (defn action-track (kind action)
   (match kind
@@ -162,12 +248,13 @@
     ((timed-out _ _ _) log-status/timed-out)
     ((settings-refused _ _) log-status/refused)
     ((item-fixing _ _) log-status/refused)
-    ((not-approved _ _ _) log-status/refused)))
+    ((not-approved _ _ _) log-status/refused)
+    ((no-merge-start _ _) log-status/failed)
+    ((pr-closed _ _) log-status/failed)))
 
 (defn failure-track (kind failure)
   (match failure
     ((merge-failed _) (build-failed-track log-action/merge))
-    ((signal-stop _) (build-failed-track log-action/merge))
     ((command-failed report)
      (failure-action-track kind (:action report)))
     ((start-failed start)
@@ -292,7 +379,6 @@
 (defn failure-pr (log-item failure)
   (match failure
     ((merge-failed cause) (merge-error-pr log-item cause))
-    ((signal-stop report) (signal-stop-pr log-item report))
     ((command-failed _) (clone (:pull-request log-item)))
     ((start-failed _) (clone (:pull-request log-item)))
     ((out-of-scope _) (clone (:pull-request log-item)))
@@ -321,12 +407,15 @@
     ((timed-out _ pull-request _)
      (pr-from-text log-item
                    (clone pull-request)
+                   (item-head log-item)))
+    ((no-merge-start _ pull-request)
+     (pr-from-text log-item
+                   (clone pull-request)
+                   (item-head log-item)))
+    ((pr-closed _ pull-request)
+     (pr-from-text log-item
+                   (clone pull-request)
                    (item-head log-item)))))
-
-(defn signal-stop-pr (log-item report)
-  (pr-from-text log-item
-                (clone (:pull-request-number report))
-                none))
 
 (defn item-head (log-item)
   (match (:pull-request log-item)
@@ -358,7 +447,6 @@
     ((disarmed-command-failed report)
      (some (clone (:command report))))
     ((merge-failed cause) (merge-error-disarm-command cause))
-    ((signal-stop report) (signal-stop-disarm-command report))
     (_ none)))
 
 (defn merge-error-disarm-command (cause)
@@ -371,12 +459,11 @@
     ((not-approved _ pull-request _)
      (disarm-command-of (clone pull-request)))
     ((timed-out _ pull-request _)
+     (disarm-command-of (clone pull-request)))
+    ((no-merge-start _ pull-request)
+     (disarm-command-of (clone pull-request)))
+    ((pr-closed _ pull-request)
      (disarm-command-of (clone pull-request)))))
-
-(defn signal-stop-disarm-command (report)
-  (match (:disarm report)
-    (disarmed (disarm-command-of (clone (:pull-request-number report))))
-    ((not-disarmed _ _) none)))
 
 (defn disarm-command-of (pull-request)
   (some (str "gh pr merge " pull-request " --disable-auto")))
@@ -395,7 +482,9 @@
      (command-error-text (:failure report)))
     ((factory-failed cause) (factory-error->message cause))
     ((merge-failed cause) (merge-error-log-text cause))
-    ((signal-stop report) (signal-stop->log-text report))
+    ((signal-stopped signal sweep)
+     (signal-stopped->text signal sweep stop-audience/log))
+    ((item-list-failed failure _) (command-error-text failure))
     ((unreadable-brief path reason)
      (str "cannot read the brief " path ": " reason))
     ((unreadable-findings path reason)
@@ -403,6 +492,7 @@
           reason))
     ((unreadable-repo path reason)
      (str "cannot resolve the repository " path ": " reason))
+    (clock-unreadable (str "the system clock cannot be read"))
     ((placeholder-left _ token _)
      (str "the brief still holds `" token "` after filling"))
     ((runner-failed cause) (runner-error->message cause))
@@ -438,12 +528,16 @@
           (short-head head)))
     ((timed-out _ pull-request seconds)
      (str "PR " pull-request " did not merge within "
-          seconds " seconds"))))
+          seconds " seconds"))
+    ((no-merge-start _ pull-request)
+     (str "PR " pull-request
+          " has no move to merging in the rmap log"))
+    ((pr-closed _ pull-request)
+     (str "PR " pull-request " was closed without merging"))))
 
 (defn failure-next (failure)
   (match failure
     ((merge-failed cause) (merge-error-next cause))
-    ((signal-stop _) (str "rerun when you are ready"))
     ((out-of-scope _) (str "fix the error above, then rerun"))
     ((placeholder-left _ _ _)
      (str "fix the brief placeholder, then rerun"))
@@ -458,7 +552,12 @@
     ((settings-refused _ detail) (settings-next detail))
     ((item-fixing _ _) (str "fix the error above, then rerun"))
     ((not-approved _ _ _)
-     (str "fix the error above, then rerun"))))
+     (str "fix the error above, then rerun"))
+    ((no-merge-start item _)
+     (str "check `rmap log --item " item "`, then rerun"))
+    ((pr-closed _ pull-request)
+     (str "reopen #" pull-request
+          " or close the item, then rerun"))))
 
 (defn settings-next (detail)
   (cond
@@ -545,7 +644,9 @@
     ((head-changed item _ _ _) (clone item))
     ((item-fixing item _) (clone item))
     ((not-approved item _ _) (clone item))
-    ((timed-out item _ _) (clone item))))
+    ((timed-out item _ _) (clone item))
+    ((no-merge-start item _) (clone item))
+    ((pr-closed item _) (clone item))))
 
 (defn push-line! (lines line)
   (do (push! lines line) lines))
