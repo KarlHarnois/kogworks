@@ -1,0 +1,105 @@
+(module
+  "Carries an approved build's verdicts to a new head that only merges the base branch cleanly, so that head needs no fresh review.")
+
+(use controller/clean-merge ->merge-heads check-clean-merge
+                            merge-heads merge-verdict)
+
+(use controller/item-show read-item)
+(use controller/json json-array json-field json-text)
+(use controller/process ->command execute successful?)
+(use controller/repo default-branch)
+
+(export carry-approval carry-outcome)
+
+(defenum carry-outcome
+  carried
+  not-carried)
+
+(defstruct moved-head
+  :approved string
+  :current string)
+
+(defn carry-approval (repo item)
+  (match (read-moved-head repo item)
+    ((some moved) (carry-moved-head repo item moved))
+    (none carry-outcome/not-carried)))
+
+(defn read-moved-head (repo item)
+  (match (read-item repo "carry" item moved-head-of)
+    ((ok found) found)
+    ((err _) none)))
+
+(defn moved-head-of (document)
+  (ok (then-some (json-field document "pull_request")
+                 pull-moved-head)))
+
+(defn pull-moved-head (pull)
+  (then-some (field-text pull "head")
+    (fn (current) (moved-from-approved-head pull current))))
+
+(defn moved-from-approved-head (pull current)
+  (then-some (latest-approved-head pull)
+    (fn (approved) (moved-head-between approved current))))
+
+(defn latest-approved-head (pull)
+  (then-some (then-some (json-field pull "reviews") json-array)
+    (fn (reviews)
+      (then-some (last reviews) approving-review-head))))
+
+(defn approving-review-head (review)
+  (if (= (field-text review "verdict")
+         (some (str "approve")))
+    (field-text review "head")
+    none))
+
+(defn moved-head-between (approved current)
+  (if (= approved current)
+    none
+    (some (->moved-head :approved approved :current current))))
+
+(defn field-text (value key)
+  (then-some (json-field value key) json-text))
+
+(defn carry-moved-head (repo item moved)
+  (match (default-branch repo)
+    ((ok base)
+     (carry-clean-merge repo item (merge-heads-of moved base)))
+    ((err _) carry-outcome/not-carried)))
+
+(defn merge-heads-of (moved base)
+  (->merge-heads :approved (clone (:approved moved))
+                 :merged (clone (:current moved))
+                 :base base))
+
+(type carry-clean-merge
+  (fn ((ref str) (ref string) merge-heads)
+    carry-outcome))
+
+(defn carry-clean-merge (repo item heads)
+  (match (check-clean-merge repo (ref heads))
+    (merge-verdict/clean (record-carry repo item heads))
+    ((merge-verdict/refused _) carry-outcome/not-carried)))
+
+(defn record-carry (repo item heads)
+  (if (successful? (execute repo (carry-command item heads)))
+    carry-outcome/carried carry-outcome/not-carried))
+
+(defn carry-command (item heads)
+  (let (reason (str "the head only merges "
+                    (:base heads)
+                    " cleanly into the approved head"))
+    (->command :program (str "rmap")
+               :args (vec (str "pr")
+                          (str "carry")
+                          (clone item)
+                          (str "--from")
+                          (clone (:approved heads))
+                          (str "--to")
+                          (clone (:merged heads))
+                          (str "--reason")
+                          (clone reason))
+               :label (str "rmap pr carry " item " --from "
+                           (:approved heads)
+                           " --to "
+                           (:merged heads)
+                           " --reason '" reason "'"))))

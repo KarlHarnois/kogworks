@@ -1,0 +1,98 @@
+(use fixtures/controller-fixture default-settings
+                                 prepare-repo read-text
+                                 run-controller stderr-text
+                                 write-fakes write-text)
+
+(use fixtures/git-fixture build-merge-repo merge-scenario)
+
+(def carry-item (str "rm-7a90"))
+
+(def fixture-approved-head
+  (str "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+
+(def fixture-new-head
+  (str "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+
+(defstruct carry-run
+  :root string
+  :approved string
+  :merged string
+  :stderr string
+  :sequence string)
+
+(defn run-scenario (name scenario)
+  (let (root (str "target/knave/controller-tests/carry-" name))
+    (let-try (_ (prepare-repo (as-str root))
+              heads (build-merge-repo root scenario)
+              _ (write-fakes (as-str root) (carry-settings))
+              _ (write-item root (:approved heads) (:merged heads))
+              output (run-controller (as-str (str root "/bin"))
+                                     (as-str (str root "/repo"))
+                                     (vec (str "--once")))
+              sequence (read-text (as-str (str root "/sequence"))))
+      (ok (->carry-run :root root
+                       :approved (clone (:approved heads))
+                       :merged (clone (:merged heads))
+                       :stderr (stderr-text output)
+                       :sequence sequence)))))
+
+(defn carry-settings ()
+  (default-settings (rmap-fixture "carry-moved-next")
+                    (str "{\"ready\":[]}")))
+
+(defn write-item (root approved merged)
+  (write-text (as-str (str root "/item-" carry-item ".json"))
+              (as-str (-> (rmap-fixture "carry-moved-item")
+                          (replace-text fixture-approved-head approved)
+                          (replace-text fixture-new-head merged)))))
+
+(defn rmap-fixture (name)
+  (unwrap-ok (read-text (as-str (str "tests/fixtures/rmap/" name ".json")))))
+
+(defn replace-text (text old new)
+  (join (collect (split (as-str text) (as-str old)))
+        (as-str new)))
+
+(defn carry-line (run)
+  (str "rmap pr carry " carry-item " --from "
+       (:approved run)
+       " --to "
+       (:merged run)
+       " --reason the head only merges main cleanly into the approved head\n"))
+
+(defn short (head)
+  (join (collect (map (take (chars (as-str head)) 7)
+                   (fn (character) (str character))))
+        ""))
+
+(deftest carries-the-approval-to-a-clean-merge-of-the-base
+  (let (run (unwrap-ok (run-scenario "clean" merge-scenario/clean-merge)))
+    (assert (contains? (as-str (:sequence run))
+                       (as-str (carry-line run))))
+    (assert (not (contains? (as-str (:sequence run)) "rmap review start")))))
+
+(deftest logs-the-carried-approval-with-both-heads
+  (let (run (unwrap-ok (run-scenario "log" merge-scenario/clean-merge)))
+    (assert (contains? (as-str (:stderr run)) "approval carried"))
+    (assert (contains? (as-str (:stderr run))
+                       (as-str (str "carried      "
+                                    (short (:approved run))
+                                    " to "
+                                    (short (:merged run))))))))
+
+(deftest reviews-a-merge-with-a-resolved-conflict
+  (let (run (unwrap-ok (run-scenario "conflict"
+                                     merge-scenario/resolved-conflict)))
+    (assert (not (contains? (as-str (:sequence run)) "rmap pr carry")))
+    (assert (contains? (as-str (:sequence run)) "rmap review start"))))
+
+(deftest reviews-a-merge-plus-an-extra-commit
+  (let (run (unwrap-ok (run-scenario "extra"
+                                     merge-scenario/merge-with-extra-commit)))
+    (assert (not (contains? (as-str (:sequence run)) "rmap pr carry")))
+    (assert (contains? (as-str (:sequence run)) "rmap review start"))))
+
+(deftest reviews-a-head-with-one-parent
+  (let (run (unwrap-ok (run-scenario "rebased" merge-scenario/rebased)))
+    (assert (not (contains? (as-str (:sequence run)) "rmap pr carry")))
+    (assert (contains? (as-str (:sequence run)) "rmap review start"))))
