@@ -74,7 +74,9 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 
 **Send every design problem to the manager in one `ringleader send {{manager}}` message before you record the design verdict.** For each design problem, name the source file and what to change. If `ringleader send` exits nonzero, retry it once. If it still fails, record the design verdict and stop.
 
-**If no design problem, follow-up suggestion or question stands, write no findings file and send no design problem message.**
+**If no design problem stands, delete `{{findings-file}}` with `rm -f`.** An earlier design review of the same head can leave that file behind.
+
+**If no design problem, follow-up suggestion or question stands, send no design problem message.**
 
 ## Design verdict
 
