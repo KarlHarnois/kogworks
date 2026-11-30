@@ -4,6 +4,9 @@
 (use controller/json json json-array json-error->message
                      json-field json-text parse-json)
 
+(use controller/fields field-error field-error->message
+                       required-text)
+
 (use controller/runner ->delete-request delete-force)
 (use controller/timestamp timestamp-seconds)
 
@@ -29,6 +32,10 @@
   :closed (vec closed-item)
   :sessions (vec recorded-session))
 
+(defenum ledger-error
+  (missing-field field-error)
+  (unreadable-time string string))
+
 (defstruct cleanup-scope
   :manager string
   :now int
@@ -36,7 +43,8 @@
 
 (defn parse-cleanup-ledger (text roadmap)
   (match (parse-json (as-str text))
-    ((ok document) (ok (ledger-of document roadmap)))
+    ((ok document)
+     (map-err (ledger-of document roadmap) ledger-error->message))
     ((err failure)
      (err (str "invalid JSON: " (json-error->message failure))))))
 
@@ -48,23 +56,45 @@
     (fn (session)
       (grace-over? ledger scope (:item session)))))
 
+(type ledger-of
+  (fn ((ref json) (ref string))
+    (result cleanup-ledger ledger-error)))
+
 (defn ledger-of (document roadmap)
-  (->cleanup-ledger :closed (roadmap-closed-items document roadmap)
-                    :sessions (recorded-sessions document)))
+  (let-try (closed (roadmap-closed-items! (array-at document "items")
+                                          roadmap 0
+                                          (vec))
+            sessions (recorded-sessions! (array-at document "sessions")
+                                         0
+                                         (vec)))
+    (ok (->cleanup-ledger :closed closed :sessions sessions))))
 
-(defn roadmap-closed-items (document roadmap)
-  (let (closed (vec))
-    (for-each (iter (array-at document "items"))
-      (fn (item)
-        (push-some! closed (closed-item-of item roadmap))))
-    closed))
+(type roadmap-closed-items!
+  (fn ((ref (vec json))
+       (ref string)
+       int
+       (vec closed-item))
+    (result (vec closed-item) ledger-error)))
 
-(defn recorded-sessions (document)
-  (let (sessions (vec))
-    (for-each (iter (array-at document "sessions"))
-      (fn (session)
-        (push-some! sessions (recorded-session-of session))))
-    sessions))
+(defn roadmap-closed-items! (items roadmap index closed)
+  (if (>= index (len items))
+    (ok closed)
+    (let-try (found (closed-item-of (at items index) roadmap index))
+      (push-some! closed found)
+      (recur items roadmap (inc index) closed))))
+
+(type recorded-sessions!
+  (fn ((ref (vec json))
+       int
+       (vec recorded-session))
+    (result (vec recorded-session) ledger-error)))
+
+(defn recorded-sessions! (sessions index recorded)
+  (if (>= index (len sessions))
+    (ok recorded)
+    (let-try (found (recorded-session-of (at sessions index) index))
+      (push! recorded found)
+      (recur sessions (inc index) recorded))))
 
 (defn push-some! (items found)
   (match found
@@ -79,31 +109,60 @@
       (then-some (fn (value) (json-array value)))
       (unwrap-or (vec))))
 
-(defn closed-item-of (item roadmap)
+(defn closed-item-of (item roadmap index)
   (if (and (= (text-at item "roadmap")
               (some (clone roadmap)))
            (closed-status? (text-at item "status")))
-    (closed-item-at item)
-    none))
+    (map-ok (closed-item-at item index) some)
+    (ok none)))
 
 (defn closed-status? (status)
   (match status
     ((some text) (contains? closed-statuses (as-str text)))
     (none false)))
 
-(defn closed-item-at (item)
-  (let-try (id (text-at item "id")
-            closed-at (text-at item "closed_at")
-            seconds (timestamp-seconds (as-str closed-at)))
-    (some (->closed-item :id id :closed-at seconds))))
+(type closed-item-at
+  (fn ((ref json) int)
+    (result closed-item ledger-error)))
 
-(defn recorded-session-of (session)
-  (let-try (name (text-at session "name")
-            item (text-at session "item_id")
-            kind (text-at session "kind"))
-    (some (->recorded-session :name name
-                              :item item
-                              :kind (text->session-kind (as-str kind))))))
+(defn closed-item-at (item index)
+  (let-try (id (required-text item "id"
+                              (as-str (record-path "items" index "id")))
+            closed-at (required-text item "closed_at"
+                                     (as-str
+                                       (record-path "items" index "closed_at")))
+            seconds (time-seconds (record-path "items" index "closed_at")
+                                  closed-at))
+    (ok (->closed-item :id id :closed-at seconds))))
+
+(defn time-seconds (path text)
+  (ok-or (timestamp-seconds (as-str text))
+         (ledger-error/unreadable-time path (clone text))))
+
+(type recorded-session-of
+  (fn ((ref json) int)
+    (result recorded-session ledger-error)))
+
+(defn recorded-session-of (session index)
+  (let-try (name (required-text session "name"
+                                (as-str (record-path "sessions" index "name")))
+            item (required-text session "item_id"
+                                (as-str
+                                  (record-path "sessions" index "item_id")))
+            kind (required-text session "kind"
+                                (as-str (record-path "sessions" index "kind"))))
+    (ok (->recorded-session :name name
+                            :item item
+                            :kind (text->session-kind (as-str kind))))))
+
+(defn record-path (array index field)
+  (str array "[" index "]." field))
+
+(defn ledger-error->message (failure)
+  (match failure
+    ((missing-field cause) (field-error->message cause))
+    ((unreadable-time path text)
+     (str "`" path "` is not an RFC 3339 time: `" text "`"))))
 
 (type text-at
   (fn ((ref json) (ref str))
