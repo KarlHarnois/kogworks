@@ -5,13 +5,15 @@
                        required-field required-number
                        required-object required-text)
 
+(use controller/events review-verdict)
 (use controller/json json json-array json-field json-text)
 (use controller/timestamp timestamp-seconds)
 
 (export ->design-review ->item-detail ->record-time
         criteria->text design-approval design-review
         item-detail item-error item-error->message
-        parse-item-detail record-time review-kind
+        parse-item-detail pull-review record-time
+        required-criteria required-reviews review-kind
         session-review-kind)
 
 (defstruct item-detail
@@ -44,15 +46,12 @@
   :verdict review-verdict
   :reviewer string
   :head string
+  :session-id (option int)
   :recorded-at record-time)
 
 (defenum review-kind
   behavior
   design)
-
-(defenum review-verdict
-  approve
-  changes)
 
 (defenum design-approval
   design-approved
@@ -67,7 +66,8 @@
   (invalid-review int field-error)
   (unknown-review-kind int string)
   (unknown-review-verdict int string)
-  (invalid-review-time int string))
+  (invalid-review-time int string)
+  (invalid-review-session int))
 
 (defn item-error->message (failure)
   (match failure
@@ -89,7 +89,10 @@
     ((invalid-review-time index text)
      (str "`pull_request.reviews[" index
           "].created_at` is `" text
-          "`, not an RFC 3339 time"))))
+          "`, not an RFC 3339 time"))
+    ((invalid-review-session index)
+     (str "`pull_request.reviews[" index
+          "].session_id` is not a whole number"))))
 
 (type parse-item-detail
   (fn ((ref json))
@@ -149,6 +152,17 @@
       ((some items) (criterion-texts items 0 (vec)))
       (none (err (item-error/non-array-criteria (str "item.criteria")))))))
 
+(type required-reviews
+  (fn ((ref json))
+    (result (vec pull-review) item-error)))
+
+(defn required-reviews (pull)
+  (let-try (found (required-field pull "reviews" "pull_request.reviews"))
+    (match (json-array found)
+      ((some items) (review-records items 0 (vec)))
+      (none (err (item-error/non-array-reviews (str
+                                                 "pull_request.reviews")))))))
+
 (defn criterion-texts (items index texts)
   (if (>= index (len items))
     (checked-criteria texts)
@@ -167,17 +181,6 @@
 
 (defn with-text! (texts text)
   (do (push! texts text) texts))
-
-(type required-reviews
-  (fn ((ref json))
-    (result (vec pull-review) item-error)))
-
-(defn required-reviews (pull)
-  (let-try (found (required-field pull "reviews" "pull_request.reviews"))
-    (match (json-array found)
-      ((some items) (review-records items 0 (vec)))
-      (none (err (item-error/non-array-reviews (str
-                                                 "pull_request.reviews")))))))
 
 (defn review-records (items index reviews)
   (if (>= index (len items))
@@ -199,12 +202,30 @@
             reviewer (review-text value "reviewer" index)
             head (review-text value "head" index)
             created-text (review-text value "created_at" index)
-            recorded-at (text->record-time created-text index))
+            recorded-at (text->record-time created-text index)
+            session-id (review-session-id value index))
     (ok (->pull-review :kind kind
                        :verdict verdict
                        :reviewer reviewer
                        :head head
+                       :session-id session-id
                        :recorded-at recorded-at))))
+
+(defn review-session-id (value index)
+  (match (json-field value "session_id")
+    (none (ok none))
+    ((some found) (present-session-id found index))))
+
+(defn present-session-id (found index)
+  (match found
+    ((json/number text) (session-id-of-text text index))
+    (_ (err (item-error/invalid-review-session index)))))
+
+(defn session-id-of-text (text index)
+  (match (the (result int parse-int-error)
+              (parse (as-str text)))
+    ((ok id) (ok (some id)))
+    ((err _) (err (item-error/invalid-review-session index)))))
 
 (defn text->record-time (text index)
   (match (timestamp-seconds (as-str text))

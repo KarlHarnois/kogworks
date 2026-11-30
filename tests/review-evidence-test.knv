@@ -1,0 +1,72 @@
+(use controller/item item-error)
+(use controller/json parse-json)
+
+(use controller/review-evidence ->criterion-verdict
+                                evidence-error
+                                parse-review-evidence
+                                verdict-state)
+
+(def bad-session-document
+  (str "{\"item\":{\"criteria\":[\"one\"]},"
+       "\"criterion_verdicts\":[],"
+       "\"pull_request\":{\"head\":\"a\",\"reviews\":[{"
+       "\"kind\":\"behavior\",\"verdict\":\"changes\","
+       "\"reviewer\":\"r\",\"head\":\"a\","
+       "\"created_at\":\"2026-11-30T19:25:27.370Z\","
+       "\"session_id\":\"two\"}]}}"))
+
+(defn fixture-evidence (name)
+  (parse-review-evidence (unwrap-ok (parse-json (as-str (unwrap-ok (slurp (as-str
+                                                                            (str
+                                                                              "tests/fixtures/rmap/review-"
+                                                                              name
+                                                                              ".json")))))))))
+
+(defn verdict-document (verdict)
+  (unwrap-ok (parse-json (as-str (str "{\"item\":{\"criteria\":[\"one\"]},"
+                                      "\"criterion_verdicts\":"
+                                      verdict "}")))))
+
+(deftest reads-the-head-criteria-verdicts-and-reviews
+  (let (evidence (unwrap-ok (fixture-evidence (str "changes-failed"))))
+    (assert (= (:head evidence)
+               (some (str "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))))
+    (assert (= (:criteria-count evidence) 3))
+    (assert (= (len (:reviews evidence)) 1))
+    (assert (= (at (:verdicts evidence) 1)
+               (->criterion-verdict :position 2
+                                    :state verdict-state/failed
+                                    :note (some (str "no test shows the second case"))
+                                    :head (str "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))))
+    (assert (= (:note (at (:verdicts evidence) 0))
+               none))))
+
+(deftest reads-an-item-without-a-pull-request
+  (let (evidence (unwrap-ok (parse-review-evidence (verdict-document (str
+                                                                       "[]")))))
+    (assert (= (:head evidence) none))
+    (assert (= (:criteria-count evidence) 1))))
+
+(deftest refuses-verdicts-that-are-not-an-array
+  (assert (= (parse-review-evidence (verdict-document (str "{}")))
+             (err evidence-error/non-array-verdicts))))
+
+(deftest refuses-an-unknown-verdict
+  (assert (= (parse-review-evidence (verdict-document (str "[{\"position\":1,\"verdict\":\"maybe\",\"head\":\"a\"}]")))
+             (err (evidence-error/unknown-verdict 0 (str "maybe"))))))
+
+(deftest refuses-a-position-that-is-not-whole
+  (assert (= (parse-review-evidence (verdict-document (str "[{\"position\":1.5,\"verdict\":\"met\",\"head\":\"a\"}]")))
+             (err (evidence-error/invalid-position 0 (str "1.5"))))))
+
+(deftest skips-a-criterion-that-has-no-verdict-yet
+  (let (evidence (unwrap-ok (fixture-evidence (str "two-changes"))))
+    (assert (= (collect (map (:verdicts evidence)
+                          (fn (verdict) (:position verdict))))
+               (vec 2 3)))))
+
+(deftest refuses-a-review-session-that-is-not-a-whole-number
+  (let (document (unwrap-ok (parse-json (as-str bad-session-document))))
+    (assert (= (parse-review-evidence document)
+               (err (evidence-error/item (item-error/invalid-review-session
+                                           0)))))))
