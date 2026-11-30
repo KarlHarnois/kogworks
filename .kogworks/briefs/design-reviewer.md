@@ -33,6 +33,10 @@ The worktree is already at the pull request head.
 - each error path and each stop path
 - each input format the change reads
 
+**Send every design problem to the manager in one `ringleader send {{manager}}` message before you record the design verdict.** Name the file and what to change for each design problem. If `ringleader send` exits nonzero, retry it once. If it still fails, record the design verdict and stop.
+
+**If no design problem stands, send no design problem message.**
+
 ## Design verdict
 
 **Record the design verdict LAST.** `rmap pr review` ends the live review session. Run:
@@ -57,4 +61,4 @@ rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}
 
 **Contact the manager with one `ringleader send {{manager}}` for a question or a block.** Send one message and stop. If `ringleader send` exits nonzero, retry it once. If it still fails, stop.
 
-**When you finish, send no chat message.** The controller reads rmap.
+**When you finish, send no chat message.** The controller reads the design verdict from rmap and the design problems from your `ringleader send` message.
