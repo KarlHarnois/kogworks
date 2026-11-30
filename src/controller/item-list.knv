@@ -4,29 +4,68 @@
 (use controller/failure ->action-failure action-failure
                         command-effect)
 
-(use controller/fields field-error->message required-text)
+(use controller/fields field-error field-error->message
+                       required-array required-number
+                       required-text)
 
-(use controller/json json-array json-error->message
-                     json-field parse-json)
+(use controller/json json json-error json-error->message
+                     parse-json)
 
 (use controller/merge-commands list-command)
+(use controller/rules item-kind item-kind-of)
 (use controller/process command-detail execute successful?)
 
-(export ->listed-item active-count item-status listed-item
-        merging-ids parse-item-list read-item-list skip-ids
-        text->item-status)
+(export ->listed-item active-count active-item? item-status
+        listed-item merging-ids output-error
+        output-error->message parse-document parse-item-list
+        read-item-list required-status skip-ids
+        status->text)
+
+(def status-names
+  (vec (->status-name :status item-status/open :text (str "open"))
+       (->status-name :status item-status/dispatched
+                      :text (str "dispatched"))
+       (->status-name :status item-status/reported
+                      :text (str "reported"))
+       (->status-name :status item-status/in-review
+                      :text (str "in_review"))
+       (->status-name :status item-status/fixing
+                      :text (str "fixing"))
+       (->status-name :status item-status/merging
+                      :text (str "merging"))
+       (->status-name :status item-status/merged
+                      :text (str "merged"))
+       (->status-name :status item-status/accepted
+                      :text (str "accepted"))
+       (->status-name :status item-status/dropped
+                      :text (str "dropped"))))
+
+(defenum output-error
+  (invalid-json json-error)
+  (field field-error))
 
 (defstruct listed-item
   :id string
-  :status item-status)
+  :status item-status
+  :kind item-kind
+  :title string
+  :priority int)
+
+(defstruct status-name
+  :status item-status
+  :text string)
 
 (defenum item-status
+  open
   dispatched
   reported
   in-review
   fixing
   merging
-  other)
+  merged
+  accepted
+  dropped
+  (other string))
 
 (type read-item-list
   (fn ((ref str) (ref string))
@@ -36,37 +75,85 @@
   (let (command (list-command roadmap)
         outcome (execute repo command))
     (if (successful? outcome)
-      (map-err (parse-item-list (str (trim (:stdout outcome))))
-        (fn (reason)
+      (map-err (parse-item-list (as-str (:stdout outcome)))
+        (fn (failure)
           (list-failure (:label command)
                         0
-                        (str "invalid JSON: " reason))))
+                        (str "invalid JSON: "
+                             (output-error->message failure)))))
       (err (list-failure (:label command)
                          (:code outcome)
                          (command-detail outcome))))))
 
+(defn output-error->message (failure)
+  (match failure
+    ((invalid-json cause) (json-error->message cause))
+    ((field cause) (field-error->message cause))))
+
+(type parse-item-list
+  (fn ((ref str))
+    (result (vec listed-item) output-error)))
+
 (defn parse-item-list (text)
-  (match (parse-json (as-str text))
-    ((ok document) (document-items document))
-    ((err failure) (err (json-error->message failure)))))
+  (let-try (document (parse-document text)
+            values (required-array (ref document) "items" "items"))
+    (parse-listed-items (ref values) 0 (vec))))
+
+(type parse-document
+  (fn ((ref str))
+    (result json output-error)))
+
+(defn parse-document (text)
+  (ok (try (parse-json (trim text)))))
+
+(type required-status
+  (fn ((ref json) (ref str))
+    (result item-status field-error)))
+
+(defn required-status (value path)
+  (let-try (text (required-text value "status" path))
+    (ok (text->item-status text))))
+
+(defn status->text (status)
+  (match status
+    ((item-status/other text) (clone text))
+    (_ (listed-status-text status))))
 
 (defn active-count (items)
   (count (filter (iter items)
-           (fn (item)
-             (active-status? (:status item))))))
+           (fn (item) (active-item? item)))))
 
 (defn skip-ids (items) (ids-where items skipped-status?))
 
 (defn merging-ids (items) (ids-where items merging-status?))
 
+(defn active-item? (item)
+  (and (active-status? (:status item))
+       (not (epic? (:kind item)))))
+
+(defn active-status? (status)
+  (match status
+    (dispatched true)
+    (reported true)
+    (in-review true)
+    (fixing true)
+    (merging true)
+    (_ false)))
+
+(defn listed-status-text (status)
+  (match (find (iter status-names)
+           (fn (name) (= (:status name) status)))
+    ((some name) (clone (:text name)))
+    (none (str))))
+
+(defn epic? (kind)
+  (match kind (epic true) (_ false)))
+
 (defn text->item-status (text)
-  (cond
-    ((= text "dispatched") item-status/dispatched)
-    ((= text "reported") item-status/reported)
-    ((= text "in_review") item-status/in-review)
-    ((= text "fixing") item-status/fixing)
-    ((= text "merging") item-status/merging)
-    (else item-status/other)))
+  (match (find (iter status-names)
+           (fn (name) (= (:text name) text)))
+    ((some name) (clone (:status name)))
+    (none (item-status/other text))))
 
 (defn list-failure (command code detail)
   (->action-failure :effect command-effect/no-ledger-change
@@ -76,46 +163,52 @@
                     :code code
                     :detail detail))
 
-(defn document-items (document)
-  (match (json-field document "items")
-    (none (err (str "`items` is missing")))
-    ((some value) (items-of value))))
-
-(defn items-of (value)
-  (match (json-array value)
-    (none (err (str "`items` is not an array")))
-    ((some items) (parse-listed-items items 0 (vec)))))
+(type parse-listed-items
+  (fn ((ref (vec json)) int (vec listed-item))
+    (result (vec listed-item) output-error)))
 
 (defn parse-listed-items (items index parsed)
   (if (>= index (len items))
     (ok parsed)
-    (parse-next-item items index parsed)))
-
-(defn parse-next-item (items index parsed)
-  (let-try (item (listed-item-of (at items index)))
-    (parse-listed-items items
-                        (inc index)
-                        (push-item! parsed item))))
+    (let-try (item (listed-item-of (at items index)))
+      (parse-listed-items items
+                          (inc index)
+                          (push-item! parsed item)))))
 
 (defn push-item! (items item)
   (do (push! items item) items))
 
-(defn listed-item-of (item)
-  (map-err (listed-item-fields item) field-error->message))
+(type listed-item-of
+  (fn ((ref json))
+    (result listed-item output-error)))
 
-(defn listed-item-fields (item)
+(defn listed-item-of (item)
   (let-try (id (required-text item "id" "items[].id")
-            status (required-text item "status" "items[].status"))
+            status (required-status item "items[].status")
+            kind (required-text item "kind" "items[].kind")
+            title (required-text item "title" "items[].title")
+            priority (required-priority item))
     (ok (->listed-item :id id
-                       :status (text->item-status (as-str status))))))
+                       :status status
+                       :kind (item-kind-of kind)
+                       :title title
+                       :priority priority))))
+
+(type required-priority
+  (fn ((ref json))
+    (result int field-error)))
+
+(defn required-priority (item)
+  (let-try (text (required-number item "priority" "items[].priority"))
+    (map-err (parse (as-str text))
+      (fn (cause)
+        (field-error/non-whole-number-field (str "items[].priority")
+                                            cause)))))
 
 (defn ids-where (items wanted?)
   (collect (map (filter (iter items)
                   (fn (item) (wanted? (:status item))))
                 (fn (item) (clone (:id item))))))
-
-(defn active-status? (status)
-  (match status (other false) (_ true)))
 
 (defn skipped-status? (status)
   (match status
