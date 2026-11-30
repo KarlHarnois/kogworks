@@ -9,7 +9,7 @@
 
 ## Start
 
-1. Invoke the `{{skill}}` skill first.
+1. Invoke the `writing-knave` skill first.
 2. Read the description and acceptance criteria with `rmap item show {{item}}`.
 3. Read `AGENTS.md`.
 
@@ -20,7 +20,7 @@ This review is the first design review of the pull request. The scope of this re
 
 1. Fetch the base and the pull request head with `git fetch origin`.
 2. Read every changed line with `git diff origin/{{base}}...HEAD`.
-3. Review only the design of the pull request, with the `{{skill}}` skill.
+3. Review only the design of the pull request, with the `writing-knave` skill.
 4. Do not review the behavior against the acceptance criteria. Another reviewer owns that.
 <!-- /first-review -->
 <!-- repeat-review -->
@@ -35,7 +35,7 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 5. If `git merge-tree` exits 0, read the repeat diff with `git diff <tree id> HEAD`.
 6. If `git merge-tree` exits 1, read `git diff {{last-design-head}} HEAD` instead. Leave out of the repeat diff every change that `git diff {{last-design-head}} "$base"` also shows.
 7. If `git merge-tree` exits with any other code, read `git diff {{last-design-head}} HEAD` and name the failure in the design problem message.
-8. Review only the repeat diff for new design problems, with the `{{skill}}` skill.
+8. Review only the repeat diff for new design problems, with the `writing-knave` skill.
 9. Do not review the behavior against the acceptance criteria. Another reviewer owns that.
 
 **A design problem in a repeat design review is any of these:**
