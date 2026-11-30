@@ -46,6 +46,18 @@ The brief keeps the lines between `<!-- first-review -->` and `<!-- /first-revie
 
 A repeat design reviewer checks that the head fixed each earlier finding or that a ruling dismissed it. A correctness bug blocks wherever the reviewer finds it. A lesser new finding on code an earlier round already saw goes to the manager as a follow-up suggestion. A repeat design reviewer does not reopen an owner decision or a ruling.
 
+## Session cleanup
+
+When the controller starts, it deletes the runner sessions of each `merged`, `accepted` or `dropped` item of its roadmap. It reads the sessions from `rmap export`. It waits `--keep-sessions` seconds after the close time rmap recorded, 600 by default. A person can attach to a session during that wait. The controller deletes only a session that the runner still lists. It passes `--force` for a review session and never for a worker session.
+
+The controller keeps these sessions:
+
+- the manager session
+- every session of an open item
+- every session rmap did not record for an item of the roadmap
+
+If the runner refuses a delete, the controller keeps the session and keeps running. It sends the manager one message that names the session.
+
 ## Design-review stop
 
 The factory's design-review limit caps the design reviews of a build that ask for changes. `:design-review-limit` sets the limit, which is 3 by default. At the limit, the controller starts no further design reviewer for the build. It raises one rmap decision for the owner instead. The decision names the build, the rounds and the latest design review that asked for changes. It offers three options:
