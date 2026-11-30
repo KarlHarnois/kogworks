@@ -1,4 +1,5 @@
-(use fixtures/controller-fixture default-settings exit-code
+(use fixtures/controller-fixture absolute-path
+                                 default-settings exit-code
                                  prepare-repo read-text
                                  run-controller stderr-text
                                  write-fakes write-text)
@@ -22,6 +23,78 @@
 (def latest-review "review-rm-2def-2222222")
 
 (def open-worker "build-rm-2def")
+
+(def run-shell
+  (rust "std::process::Command::new(\"sh\")
+      .args([\"-ec\", {1}])
+      .current_dir({0})
+      .env(\"GIT_CONFIG_GLOBAL\", \"/dev/null\")
+      .env(\"GIT_CONFIG_NOSYSTEM\", \"1\")
+      .status()
+      .map_err(|error| error.to_string())
+      .and_then(|status| if status.success() {{ Ok(()) }} else {{ Err(status.to_string()) }})"
+    (fn ((ref str) (ref str))
+      (result unit string))))
+
+(def fake-worktree
+  "/fake/worktrees/fake-repo/build-rm-792c")
+
+(def pushed-worktree
+  (str "git init -q --bare remote.git\n"
+       "git init -q work\n" "cd work\n"
+       "printf 'target/\\n' > .gitignore\n"
+       "git add .gitignore\n"
+       "git -c user.name=fake -c user.email=fake@example.com commit -qm first\n"
+       "git remote add origin ../remote.git\n"
+       "git push -q origin HEAD\n" "mkdir target\n"
+       "printf 'leftover\\n' > target/leftover.log\n"))
+
+(def uncommitted-change
+  "printf 'draft\\n' > work/notes.txt\n")
+
+(def unpushed-commit
+  (str "cd work\n"
+       "git -c user.name=fake -c user.email=fake@example.com commit -q --allow-empty -m second\n"))
+
+(defstruct held-run
+  :deletes (vec string)
+  :sends (vec string)
+  :worktree string)
+
+(defn held-outcome (name extra-work)
+  (let (root (str "target/knave/controller-tests/" name)
+        held (unwrap-ok (setup-held name extra-work)))
+    (assert (= (exit-code (unwrap-ok (run-with-grace root no-grace)))
+               0))
+    (assoc held
+           :deletes (runner-lines root "ringleader delete build-rm-792c")
+           :sends (runner-lines root "ringleader send"))))
+
+(defn setup-held (name extra-work)
+  (let-try (root (setup name)
+            _ (run-shell (as-str root) (as-str pushed-worktree))
+            _ (run-shell (as-str root) (as-str extra-work))
+            worktree (absolute-path (as-str (str root "/work")))
+            _ (point-at-worktree root worktree)
+            _ (hold-worker root))
+    (ok (->held-run :deletes (vec) :sends (vec) :worktree worktree))))
+
+(defn hold-worker (root)
+  (write-text (as-str (str root "/held-deletes"))
+              (as-str (str refused-worker "\n"))))
+
+(defn point-at-worktree (root worktree)
+  (let-try (sessions (read-text (as-str (str root "/sessions.json"))))
+    (write-text (as-str (str root "/sessions.json"))
+                (as-str (-> sessions as-str
+                            (split fake-worktree)
+                            collect
+                            (join (as-str worktree)))))))
+
+(defn kept-notice (worktree work)
+  (vec (str "ringleader send fake-manager kogworks controller could not delete session `build-rm-792c`: its worktree `"
+            worktree "` has " work
+            "; it keeps the session.")))
 
 (defn deleted-after-grace (name)
   (let (root (unwrap-ok (setup name)))
@@ -244,4 +317,47 @@
       (assert (= (exit-code output) 130))
       (assert (contains? (stderr-text output) "controller stopped"))
       (assert (= (len (runner-lines root "ringleader delete")) 1))
+      (assert (= (runner-lines root "ringleader send") (vec))))))
+
+(deftest forces-the-delete-of-a-held-worker-whose-worktree-holds-no-work
+  (let (outcome (held-outcome "cleanup-held-clean" (str ":")))
+    (assert (= (:deletes outcome)
+               (vec (str "ringleader delete build-rm-792c")
+                    (str "ringleader delete build-rm-792c --force"))))
+    (assert (= (:sends outcome) (vec)))))
+
+(deftest keeps-a-held-worker-with-an-uncommitted-change
+  (let (outcome (held-outcome "cleanup-held-uncommitted"
+                              (str uncommitted-change)))
+    (assert (= (:deletes outcome)
+               (vec (str "ringleader delete build-rm-792c"))))
+    (assert (= (:sends outcome)
+               (kept-notice (:worktree outcome) "1 uncommitted change")))))
+
+(deftest keeps-a-held-worker-with-an-unpushed-commit
+  (let (outcome (held-outcome "cleanup-held-unpushed" unpushed-commit))
+    (assert (= (:deletes outcome)
+               (vec (str "ringleader delete build-rm-792c"))))
+    (assert (= (:sends outcome)
+               (kept-notice (:worktree outcome)
+                            "1 commit missing from the remote")))))
+
+(deftest keeps-a-held-worker-whose-worktree-cannot-be-checked
+  (let (root (unwrap-ok (setup "cleanup-held-unchecked")))
+    (unwrap-ok (hold-worker root))
+    (unwrap-ok (run-with-grace root no-grace))
+    (assert (= (runner-lines root "ringleader delete build-rm-792c")
+               (vec (str "ringleader delete build-rm-792c"))))
+    (assert (= (len (runner-lines root
+                                  "ringleader send fake-manager kogworks controller could not delete session `build-rm-792c`: could not check its worktree: `git -C /fake/worktrees/fake-repo/build-rm-792c status --porcelain` failed"))
+               1))))
+
+(deftest forces-no-delete-after-a-signal-during-the-held-delete
+  (let (root (str "target/knave/controller-tests/cleanup-held-signal"))
+    (unwrap-ok (setup-held "cleanup-held-signal" (str ":")))
+    (unwrap-ok (write-text (as-str (str root "/held-signal")) "INT"))
+    (let (output (unwrap-ok (run-with-grace root no-grace)))
+      (assert (= (exit-code output) 130))
+      (assert (= (runner-lines root "ringleader delete build-rm-792c")
+                 (vec (str "ringleader delete build-rm-792c"))))
       (assert (= (runner-lines root "ringleader send") (vec))))))
