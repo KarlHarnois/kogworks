@@ -1,10 +1,12 @@
 (module
   "Prints the controller log lines to standard error.")
 
-(use controller/events event-entry event-error
-                       event-error->message event-log
-                       fixing-baselines latest-id
-                       parse-event-log roadmap-id-of)
+(use controller/events advanced-status event-entry
+                       event-error event-error->message
+                       event-log fixing-baselines latest-id
+                       lifecycle-change parse-event-log
+                       roadmap-id-of roadmap-lookup
+                       skipped-after skipped-event->message)
 
 (use controller/failure ->action-failure command-effect
                         controller-error)
@@ -19,9 +21,10 @@
                           starting-progress)
 
 (use controller/log ->log-settings ->pr-summary
-                    output-target render-alive
-                    render-controller-failure render-item
-                    render-start render-stop)
+                    ->skipped-line output-target
+                    render-alive render-controller-failure
+                    render-item render-skipped render-start
+                    render-stop)
 
 (use controller/log-lines ->log-item ->stop-waiting alive-of
                           controller-failure-of
@@ -31,7 +34,10 @@
                           waiting-line)
 
 (use controller/log-meter print-log-line)
-(use controller/merge-target merge-approval merge-target)
+
+(use controller/merge-target hand-back merge-approval
+                             merge-target sent-back)
+
 (use controller/merge-time read-clock)
 
 (use controller/process ->command command command-detail
@@ -40,6 +46,7 @@
 (use controller/review raised-stop review-approval
                        review-mode)
 
+(use controller/merge-commands show-command)
 (use controller/rules item-kind item-kind-of)
 
 (use controller/surroundings local-time local-time->text
@@ -47,13 +54,15 @@
                              stderr-terminal? stderr-width)
 
 (export merge-log-item print-alive print-events
-        print-failure print-session print-start print-stop
-        print-stop-raised read-log-item readable-log-items
-        review-log-item start-progress)
+        print-failure print-session print-signal-stop
+        print-start print-stop print-stop-raised
+        read-log-item readable-log-items review-log-item
+        sent-back-log-item start-progress)
 
 (defenum log-read-error
   (malformed event-error)
-  (missing-roadmap string))
+  (missing-roadmap string)
+  (unnamed-roadmap int string))
 
 (defenum item-read-error
   (show-failed string int string)
@@ -82,13 +91,18 @@
   (print-failure-line repo remote manager
                       (main-failure failure)))
 
-(defn print-stop (remote progress failed rerun max-active)
+(defn print-signal-stop (remote progress rerun load)
+  (do
+    (end-echoed-line)
+    (print-stop remote progress 0 rerun load)))
+
+(defn print-stop (remote progress failed rerun load)
   (let (line (stop-of (time-text)
                       (:merged progress)
                       (:accepted progress)
                       failed
                       (running-items-at progress (wall-seconds))
-                      rerun max-active))
+                      rerun load))
     (print-lines (render-stop (settings-for remote) line))))
 
 (type print-alive
@@ -131,6 +145,7 @@
 
 (defn review-log-item (id title kind branch pull-request head approval)
   (->log-item :id (str id)
+              :hand-back none
               :kind (item-kind-of kind)
               :title (str title)
               :branch (some (str branch))
@@ -156,11 +171,20 @@
     ((ok log-item) log-item)
     ((err _) (fallback-log-item (str item)))))
 
+(type sent-back-log-item
+  (fn ((ref sent-back)) log-item))
+
+(defn sent-back-log-item (back)
+  (let (target (:target back))
+    (assoc (merge-log-item (clone (:id target)) target)
+           :hand-back (some (clone (:hand-back back))))))
+
 (type merge-log-item
   (fn (string (ref merge-target)) log-item))
 
 (defn merge-log-item (item target)
   (->log-item :id (str item)
+              :hand-back none
               :kind (item-kind-of (clone (:kind target)))
               :title (str (:title target))
               :branch (clone (:branch target))
@@ -236,9 +260,13 @@
 
 (defn initial-progress (log roadmap command)
   (match (roadmap-id-of log roadmap)
-    (none (err (invalid-log command
-                            (log-read-error/missing-roadmap (str roadmap)))))
-    ((some id)
+    (missing (err (invalid-log command
+                               (log-read-error/missing-roadmap (str roadmap)))))
+    ((unnamed event-id)
+     (err (invalid-log command
+                       (log-read-error/unnamed-roadmap event-id
+                                                       (str roadmap)))))
+    ((found id)
      (ok (starting-progress (latest-id log)
                             (some id)
                             (fixing-baselines log)
@@ -258,10 +286,14 @@
      (err (invalid-log command (log-read-error/malformed failure))))
     ((ok log)
      (let (entries (wanted-entries progress log)
+           skipped (skipped-after log
+                                  (:event-id progress)
+                                  (:roadmap-id progress))
            events (read-item-events repo items entries)
            time (time-text)
            report (report-events progress events (as-str time)))
        (do
+         (print-skipped-lines remote skipped (as-str time))
          (print-item-lines remote (:lines report))
          (ok (assoc (:progress report)
                     :event-id (max (:event-id (:progress report))
@@ -289,32 +321,95 @@
 
 (defn read-item-events (repo items entries)
   (collect (map entries
-             (fn (entry) (item-event-for repo items entry)))))
+             (fn (entry) (item-event-for repo items entries entry)))))
+
+(defn print-skipped-lines (remote skipped-events time)
+  (let (settings (settings-for remote))
+    (print-rendered skipped-events
+      (fn (skipped)
+        (render-skipped settings (skipped-line-of skipped time))))))
+
+(defn skipped-line-of (skipped time)
+  (->skipped-line :time (str time)
+                  :event (skipped-event->message skipped)))
 
 (defn print-item-lines (remote lines)
   (let (settings (settings-for remote))
-    (loop (index 0)
-      (if (>= index (len lines))
-        (do)
-        (do
-          (print-lines (render-item settings (clone (at lines index))))
-          (recur (inc index)))))))
+    (print-rendered lines
+      (fn (line)
+        (render-item settings (clone line))))))
+
+(defn print-rendered (values render)
+  (loop (index 0)
+    (if (>= index (len values))
+      (do)
+      (do
+        (print-lines (render (at values index)))
+        (recur (inc index))))))
 
 (type item-event-for
   (fn ((ref str)
        (ref (vec log-item))
+       (ref (vec event-entry))
        (ref event-entry))
     item-event))
 
-(defn item-event-for (repo items entry)
-  (let (item (event-item-id (:change entry)))
+(defn item-event-for (repo items entries entry)
+  (let (change (:change entry)
+        item (event-item-id change))
     (match (find-item items item)
       ((some found)
-       (->item-event :change (clone (:change entry))
+       (->item-event :change (clone change)
                      :at (:at entry)
-                     :item (clone found)
+                     :item (entry-log-item found entries entry)
                      :read-error none))
       (none (shown-item-event repo item entry)))))
+
+(type entry-log-item
+  (fn ((ref log-item)
+       (ref (vec event-entry))
+       (ref event-entry))
+    log-item))
+
+(defn entry-log-item (found entries entry)
+  (assoc (clone found)
+         :hand-back (hand-back-for-event (:hand-back found)
+                                         (:id found)
+                                         entries entry)))
+
+(type hand-back-for-event
+  (fn ((ref (option hand-back))
+       (ref string)
+       (ref (vec event-entry))
+       (ref event-entry))
+    (option hand-back)))
+
+(defn hand-back-for-event (back item entries entry)
+  (match back
+    ((some found) (matching-hand-back found item entries entry))
+    (none none)))
+
+(defn matching-hand-back (back item entries entry)
+  (if (= (some (:id entry))
+         (first-fixing-after entries item (:after back)))
+    (some (clone back))
+    none))
+
+(type first-fixing-after
+  (fn ((ref (vec event-entry))
+       (ref string)
+       int)
+    (option int)))
+
+(defn first-fixing-after (entries item after)
+  (let (move (lifecycle-change/advanced (clone item)
+                                        advanced-status/fixing))
+    (-> entries
+        (filter (fn (entry)
+                  (and (> (:id entry) after)
+                       (= (:change entry) move))))
+        (map (fn (entry) (:id entry)))
+        min)))
 
 (defn shown-item-event (repo item entry)
   (match (show-log-item repo item)
@@ -364,7 +459,11 @@
   (match failure
     ((malformed cause) (event-error->message cause))
     ((missing-roadmap name)
-     (str "roadmap \"" name "\" not found in the event log"))))
+     (str "roadmap \"" name "\" not found in the event log"))
+    ((unnamed-roadmap event-id name)
+     (str "event " event-id
+          " creates a roadmap with no `changes.name`, so roadmap \""
+          name "\" cannot be found"))))
 
 (defn log-failure (command outcome)
   (controller-error/command-failed (->action-failure
@@ -416,6 +515,7 @@
 
 (defn log-item-of-record (item record document)
   (->log-item :id (str item)
+              :hand-back none
               :kind (item-kind-of (optional-text record "kind" "build"))
               :title (optional-text record "title" item)
               :branch (session-branch record)
@@ -424,6 +524,7 @@
 
 (defn fallback-log-item (item)
   (->log-item :id (str item)
+              :hand-back none
               :kind item-kind/unknown
               :title (str item)
               :branch none
@@ -502,14 +603,6 @@
   (the (result int parse-int-error)
        (parse (as-str text))))
 
-(defn show-command (item)
-  (->command :program (str "rmap")
-             :args (vec (str "item")
-                        (str "show")
-                        (str item)
-                        (str "--json"))
-             :label (str "rmap item show " item " --json")))
-
 (defn settings-for (remote)
   (->log-settings :colors (read-color-mode)
                   :width (stderr-width)
@@ -529,6 +622,11 @@
       (do
         (print-log-line (at lines index))
         (recur (inc index))))))
+
+(defn end-echoed-line ()
+  (if (stderr-terminal?)
+    (eprintln "")
+    (do)))
 
 (defn wall-seconds ()
   (match (read-clock)

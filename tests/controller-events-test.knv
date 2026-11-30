@@ -1,4 +1,5 @@
-(use controller/events lifecycle-change parse-event-log)
+(use controller/events lifecycle-change parse-event-log
+                       skipped-event->message)
 
 (use fixtures/controller-fixture default-settings exit-code
                                  prepare-repo run-controller
@@ -14,7 +15,9 @@
                              research-events
                              research-expected
                              research-item-json
-                             running-events)
+                             running-events
+                             unreadable-history-events
+                             unreadable-later-events)
 
 (def unread-error-line
   (str "rm-0002  ╰─ error        `rmap item show rm-0002 --json` exited 9: show refused"))
@@ -58,6 +61,9 @@
        "\"session_kind\":\"review\","
        "\"roadmap_id\":\"rm-2e0b\"}]}"))
 
+(def two-dispatched-items
+  (unwrap-ok (slurp "tests/fixtures/rmap/items-two-dispatched.json")))
+
 (defstruct abandoned-pair
   :item string
   :session string)
@@ -96,6 +102,14 @@
   (collect (map (filter (lines text)
                   (fn (line)
                     (contains? line (as-str (str "  " id "  ")))))
+                strip-time)))
+
+(type notice-lines
+  (fn ((ref string)) (vec string)))
+
+(defn notice-lines (text)
+  (collect (map (filter (lines text)
+                  (fn (line) (contains? line "controller  skipped")))
                 strip-time)))
 
 (defn strip-time (line)
@@ -170,16 +184,31 @@
       (assert (contains? (stderr-text output) "controller  log failed"))
       (assert (contains? (stderr-text output) "invalid JSON")))))
 
-(deftest stops-when-the-event-log-is-structurally-invalid
+(deftest starts-past-an-unreadable-event-before-the-start
   (let (root (unwrap-ok (setup "events-structural"
                                (default-settings (clone wait-next)
                                                  (clone empty-ready)))))
     (unwrap-ok (write-text (as-str (str root "/log-structural")) ""))
     (let (output (unwrap-ok (run root (vec (str "--once")))))
-      (assert (= (exit-code output) 1))
-      (assert (contains? (stderr-text output) "controller  log failed"))
-      (assert (contains? (stderr-text output) "`changes` is missing"))
-      (assert (not (contains? (stderr-text output) "invalid JSON"))))))
+      (assert (= (exit-code output) 0))
+      (assert (not (contains? (stderr-text output) "log failed")))
+      (assert (not (contains? (stderr-text output) "skipped"))))))
+
+(deftest skips-unreadable-events-and-keeps-running
+  (let (root (unwrap-ok (setup "events-unreadable"
+                               (assoc (default-settings (clone wait-next)
+                                                        (clone empty-ready))
+                                      :item-json (clone build-item-json)))))
+    (unwrap-ok (write-events root (clone unreadable-history-events)))
+    (unwrap-ok (write-text (as-str (str root "/log-history")) ""))
+    (unwrap-ok (write-text (as-str (str root "/events-later.log"))
+                           (as-str unreadable-later-events)))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 0))
+      (assert (= (item-lines (stderr-text output) (str "rm-0005"))
+                 (vec (str "rm-0005  build ▸ review ○ merge ○  building     Build the thing"))))
+      (assert (= (notice-lines (stderr-text output))
+                 (vec (str "controller  skipped event 5: `item_id` is missing")))))))
 
 (deftest stops-when-the-event-log-has-no-roadmap
   (let (root (unwrap-ok (setup "events-no-roadmap"
@@ -193,6 +222,17 @@
                 (stderr-text output)
                 "roadmap \"fake-roadmap\" not found in the event log")))))
 
+(deftest stops-when-the-roadmap-event-has-no-name
+  (let (root (unwrap-ok (setup "events-unnamed-roadmap"
+                               (default-settings (clone wait-next)
+                                                 (clone empty-ready)))))
+    (unwrap-ok (write-text (as-str (str root "/log-unnamed-roadmap")) ""))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "controller  log failed"))
+      (assert (contains? (stderr-text output)
+                         "event 1 creates a roadmap with no `changes.name`, so roadmap \"fake-roadmap\" cannot be found")))))
+
 (deftest stops-when-the-event-log-command-fails
   (let (root (unwrap-ok (setup "events-failed"
                                (default-settings (clone wait-next)
@@ -203,7 +243,7 @@
       (assert (contains? (stderr-text output) "controller  log failed"))
       (assert (contains? (stderr-text output) "log refused")))))
 
-(deftest stop-line-counts-the-running-items-of-the-run
+(deftest stop-line-lists-the-running-items-of-the-run
   (let (root (unwrap-ok (setup "events-running"
                                (assoc (default-settings (clone wait-next)
                                                         (clone empty-ready))
@@ -214,9 +254,35 @@
                                  (vec (str "--poll") (str "0")))))
       (assert (= (exit-code output) 1))
       (assert (contains? (stderr-text output)
-                         (as-str (str "0 merged · 0 accepted · 1 failed · 1/1 active"))))
-      (assert (contains? (stderr-text output)
                          (as-str (str "running      rm-0001 reviewing")))))))
+
+(deftest stop-line-counts-the-active-items-in-rmap
+  (let (root (unwrap-ok (setup "events-stop-active"
+                               (assoc (default-settings (clone wait-next)
+                                                        (clone empty-ready))
+                                      :items-json (clone two-dispatched-items)
+                                      :stop-after 2)))
+        output (unwrap-ok (run root
+                               (vec (str "--poll") (str "0")))))
+    (assert (= (exit-code output) 1))
+    (assert (contains? (stderr-text output)
+                       "0 merged · 0 accepted · 1 failed · 2/1 active"))
+    (assert (not (contains? (stderr-text output) "running ")))))
+
+(deftest stop-line-prints-an-unread-count-when-the-item-list-fails
+  (let (root (unwrap-ok (setup "events-stop-unread"
+                               (assoc (default-settings (clone wait-next)
+                                                        (clone empty-ready))
+                                      :items-json (clone two-dispatched-items)
+                                      :list-exit 9
+                                      :list-fail-from 2
+                                      :list-error (str "list refused"))))
+        output (unwrap-ok (run root
+                               (vec (str "--poll") (str "0")))))
+    (assert (= (exit-code output) 1))
+    (assert (contains? (stderr-text output) "list refused"))
+    (assert (contains? (stderr-text output)
+                       "0 merged · 0 accepted · 1 failed · ?/1 active"))))
 
 (deftest does-not-print-a-change-twice-when-a-pass-has-no-events
   (let (root (unwrap-ok (setup "events-empty-pass"
@@ -246,10 +312,13 @@
     (assert (= (:at (at (:entries log) 0))
                (some claimed-5-seconds)))))
 
-(deftest rejects-session-fields-at-the-event-root
-  (match (parse-event-log (clone root-session-ended))
-    ((err _) (assert true))
-    ((ok _) (assert false))))
+(deftest skips-session-fields-at-the-event-root
+  (let (log (unwrap-ok (parse-event-log (clone root-session-ended)))
+        skipped (:skipped log))
+    (assert (empty? (:entries log)))
+    (assert (= (:latest-id log) 403))
+    (assert (= (skipped-event->message (at skipped 0))
+               (str "event 403: `session_kind` is missing")))))
 
 (deftest prints-a-new-head-for-a-review-open-before-the-start
   (let (root (unwrap-ok (setup "events-open-review"

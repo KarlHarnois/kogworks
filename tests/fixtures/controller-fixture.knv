@@ -10,9 +10,10 @@
         make-dir max-active-call-count max-active-command
         prepare-design-repo prepare-manager-repo
         prepare-repo read-text reset-dir run-controller
-        run-controller-colored run-controller-in stderr-text
-        stdout-text stored-max-active write-fakes
-        write-script write-text)
+        run-controller-colored run-controller-in
+        run-controller-in-terminal stderr-text stdout-text
+        stored-max-active write-fakes write-script
+        write-text)
 
 (def controller-factory
   (assoc (clone fake-factory)
@@ -124,7 +125,7 @@
 (def rmap-script
   (str
     "#!/bin/sh\n"
-    "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
+    "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n" kill-hook
     "case \"$1 $2\" in\n"
     "  \"item list\") printf 'rmap %s\\n' \"$*\" >> \"$root/list-calls\" ;;\n"
     "  \"log --item\"|\"roadmap set\"|\"list --json\"|\"export \") ;;\n"
@@ -157,6 +158,10 @@
     "    printf '%s' \"$logs\" > \"$root/log-count-$3\"\n"
     "    if [ -f \"$root/log-$3-$logs.json\" ]; then\n"
     "      cat \"$root/log-$3-$logs.json\"\n"
+    "    elif [ -f \"$root/item-log-from-events\" ]; then\n"
+    "      printf '{\"events\":['\n"
+    "      grep -F \"\\\"item_id\\\":\\\"$3\\\"\" \"$root/events.log\" | paste -sd, -\n"
+    "      printf ']}\\n'\n"
     "    elif [ -f \"$root/log-$3.json\" ]; then\n"
     "      cat \"$root/log-$3.json\"\n" "    else\n"
     "      cat \"$root/log.json\"\n" "    fi\n"
@@ -167,7 +172,8 @@
     "    if [ -f \"$root/log-empty-third\" ] && [ \"$calls\" -eq 3 ]; then printf '{\"events\":[]}\\n' ; exit 0 ; fi\n"
     "    if [ -f \"$root/log-fail-later\" ] && [ \"$calls\" -gt 1 ]; then printf 'log refused later\\n' >&2 ; exit 9 ; fi\n"
     "    if [ -f \"$root/log-no-roadmap\" ]; then printf '{\"events\":[]}\\n' ; exit 0 ; fi\n"
-    "    if [ -f \"$root/log-structural\" ]; then printf '{\"events\":[{\"id\":1,\"type\":\"item-claimed\",\"item_id\":\"rm-0001\",\"roadmap_id\":\"rm-fake\",\"payload\":{}}]}\\n' ; exit 0 ; fi\n"
+    "    if [ -f \"$root/log-unnamed-roadmap\" ]; then printf '{\"events\":[{\"actor\":\"fake-actor\",\"at\":\"2026-11-30T18:31:48.698Z\",\"decision_id\":null,\"id\":1,\"item_id\":null,\"payload\":{\"changes\":{\"manager_session\":{\"new\":\"mgr\",\"old\":null},\"status\":{\"new\":\"active\",\"old\":null}}},\"roadmap_id\":\"rm-fake\",\"type\":\"roadmap-created\"}]}\\n' ; exit 0 ; fi\n"
+    "    if [ -f \"$root/log-structural\" ]; then printf '{\"events\":[{\"id\":0,\"type\":\"roadmap-created\",\"item_id\":null,\"roadmap_id\":\"rm-fake\",\"payload\":{\"changes\":{\"name\":{\"old\":null,\"new\":\"fake-roadmap\"}}}},{\"id\":1,\"type\":\"item-claimed\",\"item_id\":\"rm-0001\",\"roadmap_id\":\"rm-fake\",\"payload\":{}}]}\\n' ; exit 0 ; fi\n"
     "    printf '{\"events\":[{\"id\":0,\"type\":\"roadmap-created\",\"item_id\":null,\"roadmap_id\":\"rm-fake\",\"payload\":{\"changes\":{\"name\":{\"old\":null,\"new\":\"fake-roadmap\"}}}}'\n"
     "    if [ -f \"$root/log-broken\" ]; then printf 'not json' ; fi\n"
     "    if [ -f \"$root/log-broken\" ]; then exit 0 ; fi\n"
@@ -240,6 +246,9 @@
     "        emit_status item-advanced \"$3\" \"$4\"\n"
     "        if [ -f \"$root/items-after-advance.json\" ]; then\n"
     "          cp \"$root/items-after-advance.json\" \"$root/items.json\"\n"
+    "        fi\n"
+    "        if [ -f \"$root/item-$3-after-advance.json\" ]; then\n"
+    "          cp \"$root/item-$3-after-advance.json\" \"$root/item-$3.json\"\n"
     "        fi\n" "        ;;\n" "      close)\n"
     "        if [ [CLOSE_EXIT] -ne 0 ]; then\n"
     "          printf '%s\\n' '[CLOSE_ERROR]' >&2\n"
@@ -259,7 +268,10 @@
     "    ;;\n" "  pr)\n"
     "    if [ \"$2\" = \"head\" ]; then emit_head \"$3\" \"$4\"; fi\n"
     "    ;;\n" "  ruling) cat \"$root/rulings.json\" ;;\n"
-    "  export)\n" "    exports=0\n"
+    "  export)\n"
+    "    if [ -f \"$root/export-signal\" ]; then\n"
+    "      kill -s \"$(cat \"$root/export-signal\")\" \"$PPID\"\n"
+    "      exit 130\n" "    fi\n" "    exports=0\n"
     "    if [ -f \"$root/export-count\" ]; then exports=$(cat \"$root/export-count\"); fi\n"
     "    exports=$((exports + 1))\n"
     "    printf '%s' \"$exports\" > \"$root/export-count\"\n"
@@ -276,10 +288,24 @@
     "        cat \"$root/propose.json\"\n" "        ;;\n"
     "    esac\n" "    ;;\n" "esac\n" "exit 0\n"))
 
+(def kill-hook
+  (str "kill_after_command() {\n" "  kills=0\n"
+       "  if [ -f \"$root/kill-count\" ]; then kills=$(cat \"$root/kill-count\"); fi\n"
+       "  kills=$((kills + 1))\n"
+       "  printf '%s' \"$kills\" > \"$root/kill-count\"\n"
+       "  printf '%s %s\\n' \"$kills\" \"$kill_command\" >> \"$root/kill-commands\"\n"
+       "  if [ \"$kills\" -eq \"$(cat \"$root/kill-after\")\" ]; then\n"
+       "    kill -s \"$(cat \"$root/kill-signal\")\" \"$PPID\"\n"
+       "  fi\n" "}\n"
+       "kill_command=\"$(basename \"$0\") $*\"\n"
+       "if [ -f \"$root/kill-after\" ]; then\n"
+       "  trap 'status=$?; kill_after_command; exit $status' EXIT\n"
+       "fi\n"))
+
 (def ringleader-script
   (str
     "#!/bin/sh\n"
-    "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
+    "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n" kill-hook
     "if [ \"$1\" = \"new\" ]; then\n" "  shift\n"
     "  name=\n" "  repo=\n" "  agent=\n" "  base=\n"
     "  main=\n" "  prompt=\n" "  while [ $# -gt 0 ]; do\n"
@@ -303,6 +329,9 @@
     "  fi\n"
     "  printf ' --prompt <filled>\\n' >> \"$root/sequence\"\n"
     "  printf '%s' \"$prompt\" > \"$root/prompt\"\n"
+    "  if [ -f \"$root/new-signal\" ]; then\n"
+    "    kill -s \"$(cat \"$root/new-signal\")\" \"$PPID\"\n"
+    "    exit 130\n" "  fi\n"
     "  if [ [NEW_EXIT] -ne 0 ]; then\n"
     "    printf '%s\\n' '[NEW_ERROR]' >&2\n"
     "    exit [NEW_EXIT]\n" "  fi\n"
@@ -316,6 +345,9 @@
     "    printf '{\"result\":{\"sessions\":[]}}'\n" "  fi\n"
     "elif [ \"$1\" = \"delete\" ]; then\n"
     "  printf 'ringleader %s\\n' \"$*\" >> \"$root/sequence\"\n"
+    "  if [ -f \"$root/delete-signal\" ]; then\n"
+    "    kill -s \"$(cat \"$root/delete-signal\")\" \"$PPID\"\n"
+    "    exit 130\n" "  fi\n"
     "  if [ -f \"$root/refused-deletes\" ] && grep -qx \"$2\" \"$root/refused-deletes\"; then\n"
     "    printf 'session %s has work that is not pushed\\n' \"$2\" >&2\n"
     "    exit 1\n" "  fi\n"
@@ -331,6 +363,9 @@
     "  printf '{\"schema_version\":1,\"result\":{\"repos\":[{\"name\":\"%s\",\"path\":\"%s\",\"source\":\"scan\",\"base_branch\":null}]}}' \"$name\" \"$repo\"\n"
     "elif [ \"$1\" = \"restart\" ]; then\n"
     "  printf 'ringleader restart %s\\n' \"$2\" >> \"$root/sequence\"\n"
+    "  if [ -f \"$root/restart-signal\" ]; then\n"
+    "    kill -s \"$(cat \"$root/restart-signal\")\" \"$PPID\"\n"
+    "    exit 130\n" "  fi\n"
     "  if [ [RESTART_EXIT] -ne 0 ]; then\n"
     "    printf 'no such session\\n' >&2\n"
     "    exit [RESTART_EXIT]\n" "  fi\n"
@@ -368,82 +403,86 @@
        "  *) printf 'origin/main\\n' ;;\n" "esac\n"))
 
 (def gh-script
-  (str
-    "#!/bin/sh\n"
-    "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
-    "printf 'gh %s\\n' \"$*\" >> \"$root/sequence\"\n"
-    "check_network() {\n" "  name=$1\n" "  limit=$2\n"
-    "  file=\"$root/$name-attempts\"\n" "  count=0\n"
-    "  if [ -f \"$file\" ]; then count=$(cat \"$file\"); fi\n"
-    "  count=$((count + 1))\n"
-    "  printf '%s' \"$count\" > \"$file\"\n"
-    "  if [ \"$limit\" -gt 0 ] && [ \"$count\" -le \"$limit\" ]; then\n"
-    "    printf '%s\\n' '[NETWORK_ERROR]' >&2\n"
-    "    exit 1\n" "  fi\n" "}\n" "case \"$1 $2\" in\n"
-    "  \"repo view\")\n"
-    "    check_network repo-view [REPO_VIEW_NETWORK_FAILURES]\n"
-    "    if [ [REPO_VIEW_EXIT] -ne 0 ]; then\n"
-    "      printf '%s\\n' '[REPO_VIEW_ERROR]' >&2\n"
-    "      exit [REPO_VIEW_EXIT]\n" "    fi\n"
-    "    printf '%s\\n' '[SLUG]'\n" "    ;;\n"
-    "  \"api repos/[SLUG]\")\n"
-    "    check_network allow-auto-merge [ALLOW_AUTO_MERGE_NETWORK_FAILURES]\n"
-    "    if [ [API_EXIT] -ne 0 ]; then\n"
-    "      printf '%s\\n' '[API_ERROR]' >&2\n"
-    "      exit [API_EXIT]\n" "    fi\n"
-    "    printf '%s\\n' '[ALLOW_AUTO_MERGE]'\n" "    ;;\n"
-    "  \"api repos/[SLUG]/branches/main/protection\")\n"
-    "    check_network required-checks [REQUIRED_CHECKS_NETWORK_FAILURES]\n"
-    "    if [ [REQUIRED_CHECKS_EXIT] -ne 0 ]; then\n"
-    "      printf '%s\\n' '[REQUIRED_CHECKS_ERROR]' >&2\n"
-    "      exit [REQUIRED_CHECKS_EXIT]\n" "    fi\n"
-    "    if [ [API_EXIT] -ne 0 ]; then\n"
-    "      printf '%s\\n' '[API_ERROR]' >&2\n"
-    "      exit [API_EXIT]\n" "    fi\n"
-    "    printf '%s\\n' '[REQUIRED_CHECKS]'\n" "    ;;\n"
-    "  \"pr merge\")\n" "    case \" $* \" in\n"
-    "      *\" --auto \"*|*\" --disable-auto \"*)\n"
-    "        printf '%s\\n' 'unexpected auto-merge command' >&2\n"
-    "        exit 99\n" "        ;;\n" "      *)\n"
-    "        check_network merge [MERGE_NETWORK_FAILURES]\n"
-    "        merges=0\n"
-    "        if [ -f \"$root/merge-count\" ]; then merges=$(cat \"$root/merge-count\"); fi\n"
-    "        merges=$((merges + 1))\n"
-    "        printf '%s' \"$merges\" > \"$root/merge-count\"\n"
-    "        if [ \"$merges\" -ge 2 ]; then\n"
-    "          if [ -n \"[LATER_MERGE_SIGNAL]\" ]; then\n"
-    "            kill -s [LATER_MERGE_SIGNAL] \"$PPID\"\n"
-    "          fi\n"
-    "          if [ [LATER_MERGE_EXIT] -ne 0 ]; then\n"
-    "            printf '%s\\n' '[LATER_MERGE_ERROR]' >&2\n"
-    "            exit [LATER_MERGE_EXIT]\n" "          fi\n"
-    "        else\n"
-    "          if [ -n \"[MERGE_SIGNAL]\" ]; then\n"
-    "            kill -s [MERGE_SIGNAL] \"$PPID\"\n"
-    "          fi\n"
-    "          if [ [MERGE_EXIT] -ne 0 ]; then\n"
-    "            printf '%s\\n' '[MERGE_ERROR]' >&2\n"
-    "            exit [MERGE_EXIT]\n" "          fi\n"
-    "        fi\n" "        ;;\n" "    esac\n" "    ;;\n"
-    "  \"pr view\")\n"
-    "    if [ -f \"$root/view-$3.json\" ]; then\n"
-    "      cat \"$root/view-$3.json\"\n" "      exit 0\n"
-    "    fi\n" "    if [ -n \"[VIEW_SIGNAL]\" ] &&\n"
-    "       { [ -z \"[VIEW_SIGNAL_PR]\" ] || [ \"$3\" = \"[VIEW_SIGNAL_PR]\" ]; }; then\n"
-    "      kill -s [VIEW_SIGNAL] \"$PPID\"\n" "    fi\n"
-    "    if [ [VIEW_EXIT] -ne 0 ] &&\n"
-    "       { [ -z \"[VIEW_EXIT_PR]\" ] || [ \"$3\" = \"[VIEW_EXIT_PR]\" ]; }; then\n"
-    "      printf '%s\\n' '[VIEW_ERROR]' >&2\n"
-    "      exit [VIEW_EXIT]\n" "    fi\n"
-    "    check_network view [VIEW_NETWORK_FAILURES]\n"
-    "    views=0\n"
-    "    if [ -f \"$root/view-count\" ]; then views=$(cat \"$root/view-count\"); fi\n"
-    "    views=$((views + 1))\n"
-    "    printf '%s' \"$views\" > \"$root/view-count\"\n"
-    "    if [ \"$views\" -ge 2 ]; then\n"
-    "      cat \"$root/later-view.json\"\n" "    else\n"
-    "      cat \"$root/view.json\"\n" "    fi\n" "    ;;\n"
-    "esac\n" "exit 0\n"))
+  (str "#!/bin/sh\n"
+       "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
+       kill-hook
+       "printf 'gh %s\\n' \"$*\" >> \"$root/sequence\"\n"
+       "check_network() {\n" "  name=$1\n" "  limit=$2\n"
+       "  file=\"$root/$name-attempts\"\n" "  count=0\n"
+       "  if [ -f \"$file\" ]; then count=$(cat \"$file\"); fi\n"
+       "  count=$((count + 1))\n"
+       "  printf '%s' \"$count\" > \"$file\"\n"
+       "  if [ \"$limit\" -gt 0 ] && [ \"$count\" -le \"$limit\" ]; then\n"
+       "    printf '%s\\n' '[NETWORK_ERROR]' >&2\n"
+       "    exit 1\n" "  fi\n" "}\n" "case \"$1 $2\" in\n"
+       "  \"repo view\")\n"
+       "    check_network repo-view [REPO_VIEW_NETWORK_FAILURES]\n"
+       "    if [ [REPO_VIEW_EXIT] -ne 0 ]; then\n"
+       "      printf '%s\\n' '[REPO_VIEW_ERROR]' >&2\n"
+       "      exit [REPO_VIEW_EXIT]\n" "    fi\n"
+       "    printf '%s\\n' '[SLUG]'\n" "    ;;\n"
+       "  \"api repos/[SLUG]/branches/main/protection\")\n"
+       "    check_network required-checks [REQUIRED_CHECKS_NETWORK_FAILURES]\n"
+       "    if [ [REQUIRED_CHECKS_EXIT] -ne 0 ]; then\n"
+       "      printf '%s\\n' '[REQUIRED_CHECKS_ERROR]' >&2\n"
+       "      exit [REQUIRED_CHECKS_EXIT]\n" "    fi\n"
+       "    if [ [API_EXIT] -ne 0 ]; then\n"
+       "      printf '%s\\n' '[API_ERROR]' >&2\n"
+       "      exit [API_EXIT]\n" "    fi\n"
+       "    printf '%s\\n' '[REQUIRED_CHECKS]'\n" "    ;;\n"
+       "  \"pr merge\")\n" "    case \" $* \" in\n"
+       "      *\" --auto \"*|*\" --disable-auto \"*)\n"
+       "        printf '%s\\n' 'unexpected auto-merge command' >&2\n"
+       "        exit 99\n" "        ;;\n" "      *)\n"
+       "        check_network merge [MERGE_NETWORK_FAILURES]\n"
+       "        merges=0\n"
+       "        if [ -f \"$root/merge-count\" ]; then merges=$(cat \"$root/merge-count\"); fi\n"
+       "        merges=$((merges + 1))\n"
+       "        printf '%s' \"$merges\" > \"$root/merge-count\"\n"
+       "        if [ \"$merges\" -ge 2 ]; then\n"
+       "          if [ -n \"[LATER_MERGE_SIGNAL]\" ]; then\n"
+       "            kill -s [LATER_MERGE_SIGNAL] \"$PPID\"\n"
+       "          fi\n"
+       "          if [ [LATER_MERGE_EXIT] -ne 0 ]; then\n"
+       "            printf '%s\\n' '[LATER_MERGE_ERROR]' >&2\n"
+       "            exit [LATER_MERGE_EXIT]\n"
+       "          fi\n" "        else\n"
+       "          if [ -n \"[MERGE_SIGNAL]\" ]; then\n"
+       "            kill -s [MERGE_SIGNAL] \"$PPID\"\n"
+       "          fi\n"
+       "          if [ [MERGE_EXIT] -ne 0 ]; then\n"
+       "            printf '%s\\n' '[MERGE_ERROR]' >&2\n"
+       "            exit [MERGE_EXIT]\n" "          fi\n"
+       "        fi\n" "        : > \"$root/pr-merged\"\n"
+       "        ;;\n" "    esac\n" "    ;;\n"
+       "  \"pr update-branch\")\n"
+       "    if [ [UPDATE_BRANCH_EXIT] -ne 0 ]; then\n"
+       "      printf '%s\\n' '[UPDATE_BRANCH_ERROR]' >&2\n"
+       "      exit [UPDATE_BRANCH_EXIT]\n" "    fi\n"
+       "    ;;\n" "  \"pr view\")\n"
+       "    if [ -f \"$root/pr-merged\" ] && [ -f \"$root/merged-view.json\" ]; then\n"
+       "      cat \"$root/merged-view.json\"\n"
+       "      exit 0\n" "    fi\n"
+       "    if [ -f \"$root/view-$3.json\" ]; then\n"
+       "      cat \"$root/view-$3.json\"\n" "      exit 0\n"
+       "    fi\n" "    if [ -n \"[VIEW_SIGNAL]\" ] &&\n"
+       "       { [ -z \"[VIEW_SIGNAL_PR]\" ] || [ \"$3\" = \"[VIEW_SIGNAL_PR]\" ]; }; then\n"
+       "      kill -s [VIEW_SIGNAL] \"$PPID\"\n" "    fi\n"
+       "    if [ [VIEW_EXIT] -ne 0 ] &&\n"
+       "       { [ -z \"[VIEW_EXIT_PR]\" ] || [ \"$3\" = \"[VIEW_EXIT_PR]\" ]; }; then\n"
+       "      printf '%s\\n' '[VIEW_ERROR]' >&2\n"
+       "      exit [VIEW_EXIT]\n" "    fi\n"
+       "    check_network view [VIEW_NETWORK_FAILURES]\n"
+       "    views=0\n"
+       "    if [ -f \"$root/view-count\" ]; then views=$(cat \"$root/view-count\"); fi\n"
+       "    views=$((views + 1))\n"
+       "    printf '%s' \"$views\" > \"$root/view-count\"\n"
+       "    if [ -f \"$root/view-call-$views.json\" ]; then\n"
+       "      cat \"$root/view-call-$views.json\"\n"
+       "    elif [ \"$views\" -ge 2 ]; then\n"
+       "      cat \"$root/later-view.json\"\n" "    else\n"
+       "      cat \"$root/view.json\"\n" "    fi\n"
+       "    ;;\n" "esac\n" "exit 0\n"))
 
 (def absolute-path
   (rust "std::fs::canonicalize({0}).map(|path| path.to_string_lossy().into_owned()).map_err(|error| error.to_string())"
@@ -464,6 +503,29 @@
       .output()
       .map_err(|error| error.to_string())
   }}"
+    (fn ((ref str) (ref str) (ref (vec string)))
+      (result process-output string))))
+
+(def run-controller-in-terminal
+  (rust "(|| -> Result<std::process::Output, String> {{
+    let bin = std::fs::canonicalize({0}).map_err(|error| error.to_string())?;
+    let program = std::fs::canonicalize(\"./target/knave/kogworks/kogworks\")
+      .map_err(|error| error.to_string())?;
+    let path = format!(\"{{}}:{{}}\",
+                       bin.display(),
+                       std::env::var(\"PATH\").unwrap_or_default());
+    std::process::Command::new(\"script\")
+      .arg(\"-qec\")
+      .arg(\"\\\"$KOGWORKS_PROGRAM\\\" controller --repo \\\"$KOGWORKS_REPO\\\" $KOGWORKS_ARGS\")
+      .arg(\"/dev/null\")
+      .env(\"SHELL\", \"/bin/sh\")
+      .env(\"PATH\", path)
+      .env(\"KOGWORKS_PROGRAM\", program)
+      .env(\"KOGWORKS_REPO\", {1})
+      .env(\"KOGWORKS_ARGS\", {2}.join(\" \"))
+      .output()
+      .map_err(|error| error.to_string())
+  }})()"
     (fn ((ref str) (ref str) (ref (vec string)))
       (result process-output string))))
 
@@ -550,6 +612,8 @@
   :merge-exit int
   :merge-error string
   :merge-signal string
+  :update-branch-exit int
+  :update-branch-error string
   :later-merge-exit int
   :later-merge-error string
   :later-merge-signal string
@@ -563,7 +627,6 @@
   :network-error string
   :merge-network-failures int
   :repo-view-network-failures int
-  :allow-auto-merge-network-failures int
   :required-checks-network-failures int
   :view-network-failures int
   :close-exit int
@@ -575,7 +638,6 @@
   :required-checks-exit int
   :required-checks-error string
   :slug string
-  :allow-auto-merge string
   :required-checks string
   :view-exit int
   :view-error string
@@ -617,6 +679,8 @@
                    :merge-exit 0
                    :merge-error (str)
                    :merge-signal (str)
+                   :update-branch-exit 0
+                   :update-branch-error (str)
                    :later-merge-exit 0
                    :later-merge-error (str)
                    :later-merge-signal (str)
@@ -630,7 +694,6 @@
                    :network-error (str)
                    :merge-network-failures 0
                    :repo-view-network-failures 0
-                   :allow-auto-merge-network-failures 0
                    :required-checks-network-failures 0
                    :view-network-failures 0
                    :close-exit 0
@@ -642,7 +705,6 @@
                    :required-checks-exit 0
                    :required-checks-error (str)
                    :slug (str "fake-owner/fake-repo")
-                   :allow-auto-merge (str "true")
                    :required-checks (str "1")
                    :view-exit 0
                    :view-error (str)
@@ -754,6 +816,10 @@
                      (clone (:merge-error settings)))
       (replace-token (str "[MERGE_SIGNAL]")
                      (clone (:merge-signal settings)))
+      (replace-token (str "[UPDATE_BRANCH_EXIT]")
+                     (str (:update-branch-exit settings)))
+      (replace-token (str "[UPDATE_BRANCH_ERROR]")
+                     (clone (:update-branch-error settings)))
       (replace-token (str "[LATER_MERGE_EXIT]")
                      (str (:later-merge-exit settings)))
       (replace-token (str "[LATER_MERGE_ERROR]")
@@ -780,8 +846,6 @@
                      (str (:merge-network-failures settings)))
       (replace-token (str "[REPO_VIEW_NETWORK_FAILURES]")
                      (str (:repo-view-network-failures settings)))
-      (replace-token (str "[ALLOW_AUTO_MERGE_NETWORK_FAILURES]")
-                     (str (:allow-auto-merge-network-failures settings)))
       (replace-token (str "[REQUIRED_CHECKS_NETWORK_FAILURES]")
                      (str (:required-checks-network-failures settings)))
       (replace-token (str "[VIEW_EXIT]")
@@ -813,8 +877,6 @@
       (replace-token (str "[REQUIRED_CHECKS_ERROR]")
                      (clone (:required-checks-error settings)))
       (replace-token (str "[SLUG]") (:slug settings))
-      (replace-token (str "[ALLOW_AUTO_MERGE]")
-                     (:allow-auto-merge settings))
       (replace-token (str "[REQUIRED_CHECKS]")
                      (:required-checks settings))
       (replace-token (str "[MAX_ACTIVE_EXIT]")

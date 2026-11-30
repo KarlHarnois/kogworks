@@ -7,16 +7,19 @@
 (use controller/item-list merging-ids read-item-list
                           skip-ids)
 
+(use controller/merge-conflict resolve-conflict)
 (use controller/merge-run merge-run run-merge)
 
 (use controller/merge-state check-merge-target close-item
-                            closed-error head-change-error
+                            closed-error conflicting?
+                            head-change-error
                             merge-readiness merge-state
                             pr-state read-merge-state
                             timed-out-error)
 
-(use controller/merge-target merge-settings merge-target
-                             read-merge-target)
+(use controller/merge-target ->sent-back conflict-resolution
+                             merge-settings merge-target
+                             read-merge-target sent-back)
 
 (use controller/merge-time merge-start-seconds
                            merge-timed-out? read-clock)
@@ -28,13 +31,15 @@
 (defstruct merge-pass
   :skip-ids (vec string)
   :merged int
-  :refused (vec ledger-refusal))
+  :refused (vec ledger-refusal)
+  :sent-back (vec sent-back))
 
 (defstruct merge-tally
   :merged int
   :budget merge-budget
   :failure (option controller-error)
-  :refused (vec ledger-refusal))
+  :refused (vec ledger-refusal)
+  :sent-back (vec sent-back))
 
 (defstruct item-check
   :progress build-progress
@@ -42,7 +47,8 @@
 
 (defenum build-progress
   merged
-  waiting)
+  waiting
+  (handed-back sent-back))
 
 (defenum merge-budget
   available
@@ -66,7 +72,8 @@
                                      now))
     (ok (->merge-pass :skip-ids (skip-ids items)
                       :merged (:merged tally)
-                      :refused (clone (:refused tally))))))
+                      :refused (clone (:refused tally))
+                      :sent-back (clone (:sent-back tally))))))
 
 (defn read-merging-list (repo roadmap)
   (map-err (read-item-list repo roadmap)
@@ -77,7 +84,8 @@
          tally (->merge-tally :merged 0
                               :budget merge-budget/available
                               :failure none
-                              :refused (vec)))
+                              :refused (vec)
+                              :sent-back (vec)))
     (if (>= index (len ids))
       (tally-result tally)
       (recur (inc index)
@@ -102,7 +110,15 @@
                             (progress-merged-count (:progress found)))
                  :budget (:budget found)
                  :failure (clone (:failure tally))
-                 :refused (clone (:refused tally))))
+                 :refused (clone (:refused tally))
+                 :sent-back (with-sent-back (clone (:sent-back tally))
+                                            (:progress found))))
+
+(defn with-sent-back (sent progress)
+  (match progress
+    ((build-progress/handed-back back)
+     (do (push! sent (clone back)) sent))
+    (_ sent)))
 
 (defn tally-after-failure (tally found)
   (match (ledger-refusal-of found)
@@ -115,13 +131,15 @@
     (->merge-tally :merged (:merged tally)
                    :budget merge-budget/spent
                    :failure (clone (:failure tally))
-                   :refused refused)))
+                   :refused refused
+                   :sent-back (clone (:sent-back tally)))))
 
 (defn tally-after-other-failure (tally found)
   (->merge-tally :merged (:merged tally)
                  :budget merge-budget/spent
                  :failure (first-failure (:failure tally) found)
-                 :refused (clone (:refused tally))))
+                 :refused (clone (:refused tally))
+                 :sent-back (clone (:sent-back tally))))
 
 (defn first-failure (earlier found)
   (match earlier
@@ -129,7 +147,7 @@
     (none (some found))))
 
 (defn progress-merged-count (progress)
-  (match progress (merged 1) (waiting 0)))
+  (match progress (build-progress/merged 1) (_ 0)))
 
 (type check-merging-item
   (fn ((ref str)
@@ -152,8 +170,30 @@
     (closed (err (closed-error item target)))
     (moved (err (head-change-error item target state)))
     ((open readiness)
-     (merge-unless-timed-out repo config settings item
-                             target readiness turn))))
+     (merge-unless-conflicting repo config settings item
+                               target state readiness
+                               turn))))
+
+(defn merge-unless-conflicting (repo config settings item
+                                     target state readiness
+                                     turn)
+  (if (conflicting? state)
+    (map-ok (resolve-conflict repo
+                              (:runner config)
+                              settings item target state)
+            (fn (resolution)
+              (conflict-check target resolution (:budget turn))))
+    (merge-unless-timed-out repo config settings item target
+                            readiness turn)))
+
+(defn conflict-check (target resolution budget)
+  (match resolution
+    (conflict-resolution/updated (waiting-check budget))
+    ((conflict-resolution/handed-back found)
+     (->item-check :progress (build-progress/handed-back
+                               (->sent-back :target (clone target)
+                                            :hand-back found))
+                   :budget budget))))
 
 (defn close-merged (repo settings item target budget)
   (map-ok (close-item repo settings item target)

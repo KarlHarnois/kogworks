@@ -1,0 +1,141 @@
+(module
+  "Builds a governed repository with a fake rmap and a fake gh that replay captured output, and runs the status command against it.")
+
+(export exit-code fake-gh logged-calls prepare-status-repo
+        run-status stderr-text stdout-text)
+
+(def reset-dir
+  (rust "{{
+    match std::fs::remove_dir_all({0}) {{
+      Ok(_) => Ok(()),
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+      Err(error) => Err(error.to_string()),
+    }}
+  }}"
+    (fn ((ref str)) (result unit string))))
+
+(def make-dir
+  (rust "std::fs::create_dir_all({0}).map_err(|error| error.to_string())"
+    (fn ((ref str)) (result unit string))))
+
+(def write-text
+  (rust "std::fs::write({0}, {1}).map_err(|error| error.to_string())"
+    (fn ((ref str) (ref str))
+      (result unit string))))
+
+(def read-text
+  (rust "std::fs::read_to_string({0}).map_err(|error| error.to_string())"
+    (fn ((ref str)) (result string string))))
+
+(def absolute
+  (rust "std::fs::canonicalize({0}).map(|path| path.to_string_lossy().into_owned()).map_err(|error| error.to_string())"
+    (fn ((ref str)) (result string string))))
+
+(def make-executable
+  (rust "{{
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata({0})
+      .map_err(|error| error.to_string())?
+      .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions({0}, permissions)
+      .map_err(|error| error.to_string())
+  }}"
+    (fn ((ref str)) (result unit string))))
+
+(def run-status-process
+  (rust "{{
+    let bin = std::fs::canonicalize({0}).map_err(|error| error.to_string())?;
+    let path = format!(\"{{}}:{{}}\",
+                       bin.display(),
+                       std::env::var(\"PATH\").unwrap_or_default());
+    std::process::Command::new(\"./target/knave/kogworks/kogworks\")
+      .arg(\"status\")
+      .args({1}.iter().map(|argument| argument.as_str()))
+      .env(\"PATH\", path)
+      .output()
+      .map_err(|error| error.to_string())
+  }}"
+    (fn ((ref str) (ref (vec string)))
+      (result process-output string))))
+
+(def exit-code
+  (rust "{0}.status.code().map(i64::from).unwrap_or(-1)"
+    (fn ((ref process-output)) int)))
+
+(def stdout-text
+  (rust "String::from_utf8_lossy({0}.stdout.as_slice()).into_owned()"
+    (fn ((ref process-output)) string)))
+
+(def stderr-text
+  (rust "String::from_utf8_lossy({0}.stderr.as_slice()).into_owned()"
+    (fn ((ref process-output)) string)))
+
+(def factory-json
+  (str "{\"roadmap\": \"rm1\", \"max_active\": 3}\n"))
+
+(def fake-rmap-script
+  (str "#!/bin/sh\n"
+       "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
+       "printf 'rmap %s\\n' \"$*\" >> \"$root/calls\"\n"
+       "case \"$1 $2\" in\n"
+       "  \"item list\") cat \"[FIXTURES]/item-list.json\" ;;\n"
+       "  \"decision list\") cat \"[FIXTURES]/decision-list.json\" ;;\n"
+       "  \"item show\") cat \"[FIXTURES]/item-show-$3.json\" ;;\n"
+       "  *) echo \"unexpected rmap call\" >&2; exit 2 ;;\n"
+       "esac\n"))
+
+(def fake-gh-script
+  (str "#!/bin/sh\n"
+       "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
+       "printf 'gh %s\\n' \"$*\" >> \"$root/calls\"\n"
+       "[OUTPUT]\n"))
+
+(deftype process-output (rust "std::process::Output"))
+
+(defenum fake-gh
+  mergeable
+  failing)
+
+(defn prepare-status-repo (root gh)
+  (let-try (fixtures (absolute "tests/fixtures/status")
+            _ (reset-dir root)
+            _ (make-dir (as-str (str root "/repo/.kogworks")))
+            _ (make-dir (as-str (str root "/bin")))
+            _ (write-text (as-str (str root "/repo/.kogworks/factory.json"))
+                          (as-str factory-json))
+            _ (write-script root "rmap" (rmap-script (as-str fixtures))))
+    (write-script root "gh" (gh-script (as-str fixtures) gh))))
+
+(defn run-status (root args)
+  (run-status-process (as-str (str root "/bin"))
+                      (ref args)))
+
+(type logged-calls
+  (fn ((ref str)) (vec string)))
+
+(defn logged-calls (root)
+  (match (read-text (as-str (str root "/calls")))
+    ((ok text)
+     (collect (map (lines (as-str text))
+                (fn (line) (str line)))))
+    ((err _) (vec))))
+
+(defn write-script (root name text)
+  (let (path (str root "/bin/" name))
+    (let-try (_ (write-text (as-str path) (as-str text)))
+      (make-executable (as-str path)))))
+
+(defn rmap-script (fixtures)
+  (join (collect (split (as-str fake-rmap-script) "[FIXTURES]"))
+        fixtures))
+
+(defn gh-script (fixtures gh)
+  (join (collect (split (as-str fake-gh-script) "[OUTPUT]"))
+        (as-str (gh-output fixtures gh))))
+
+(defn gh-output (fixtures gh)
+  (match gh
+    (mergeable (str "cat \"" fixtures "/gh-pr-view-mergeable.json\""))
+    (failing (str "cat \"" fixtures
+                  "/gh-pr-view-missing.err\" >&2\nexit 1"))))

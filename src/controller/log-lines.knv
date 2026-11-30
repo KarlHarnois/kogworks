@@ -4,7 +4,6 @@
 (use controller/failure action-failure brief-role
                         controller-error
                         factory-error->message merge-error
-                        signal-stopped->text stop-audience
                         unknown-agent->text)
 
 (use controller/log ->alive-line ->controller-failure
@@ -12,9 +11,9 @@
                     ->stop-line item-line log-status
                     pr-summary stage-state sub-line track)
 
-(use controller/merge-target merge-approval)
+(use controller/merge-target hand-back merge-approval)
 (use controller/runner-adapter runner-error->message)
-(use controller/rules ->roadmap-load item-kind)
+(use controller/rules item-kind)
 (use controller/session-watch turn-role)
 
 (export ->log-item ->stop-waiting alive-of
@@ -28,7 +27,8 @@
   :title string
   :branch (option string)
   :approval merge-approval
-  :pull-request (option pr-summary))
+  :pull-request (option pr-summary)
+  :hand-back (option hand-back))
 
 (defstruct stop-waiting
   :decision string
@@ -55,14 +55,13 @@
                 :merged merged
                 :accepted accepted))
 
-(defn stop-of (time merged accepted failed running rerun max-active)
+(defn stop-of (time merged accepted failed running rerun load)
   (->stop-line :time (str time)
                :merged merged
                :accepted accepted
                :failed failed
                :running (clone running)
-               :load (->roadmap-load :active (len running)
-                                     :max-active max-active)
+               :load load
                :rerun (str rerun)))
 
 (type waiting-line
@@ -158,6 +157,7 @@
     ((head-changed _ _ _ _) log-status/head-moved)
     ((timed-out _ _ _) log-status/timed-out)
     ((settings-refused _ _) log-status/refused)
+    ((no-worker _) log-status/refused)
     ((item-fixing _ _) log-status/refused)
     ((not-approved _ _ _) log-status/refused)
     ((no-merge-start _ _) log-status/failed)
@@ -297,6 +297,7 @@
 (defn merge-error-pr (log-item cause)
   (match cause
     ((settings-refused _ _) (clone (:pull-request log-item)))
+    ((no-worker _) (clone (:pull-request log-item)))
     ((head-changed _ pull-request _ _)
      (pr-from-text log-item (clone pull-request) none))
     ((item-fixing _ pull-request)
@@ -357,8 +358,6 @@
     ((out-of-scope report) (out-of-scope-text report))
     ((factory-failed cause) (factory-error->message cause))
     ((merge-failed cause) (merge-error-log-text cause))
-    ((signal-stopped signal)
-     (signal-stopped->text signal stop-audience/log))
     ((item-list-failed failure) (command-error-text failure))
     ((unreadable-brief path reason)
      (str "cannot read the brief " path ": " reason))
@@ -394,6 +393,8 @@
 (defn merge-error-log-text (cause)
   (match cause
     ((settings-refused _ detail) (clone detail))
+    ((no-worker _)
+     (str "the item has no worker session to rebase"))
     ((head-changed _ pull-request approved observed)
      (str "PR " pull-request " head is "
           (short-head observed)
@@ -429,6 +430,8 @@
     ((timed-out _ pull-request _)
      (str "find what holds #" pull-request " open, then rerun"))
     ((settings-refused _ detail) (settings-next detail))
+    ((no-worker _)
+     (str "rebase the pull request by hand or give the item a worker session, then rerun"))
     ((item-fixing _ _) (str "fix the error above, then rerun"))
     ((not-approved _ _ _)
      (str "fix the error above, then rerun"))
@@ -440,8 +443,6 @@
 
 (defn settings-next (detail)
   (cond
-    ((contains? (clone detail) "allow_auto_merge")
-     (str "enable \"Allow auto-merge\" in the repository settings, then rerun"))
     ((contains? (clone detail) "required status check")
      (str
        "add a required status check to the main branch protection, then rerun"))
@@ -515,6 +516,7 @@
 (defn merge-error-item (cause)
   (match cause
     ((settings-refused item _) (clone item))
+    ((no-worker item) (clone item))
     ((head-changed item _ _ _) (clone item))
     ((item-fixing item _) (clone item))
     ((not-approved item _ _) (clone item))

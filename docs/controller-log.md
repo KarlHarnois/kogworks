@@ -71,6 +71,7 @@ Below 110 columns the track shows glyphs only:
 | Alive | `time  · running <id> <status> <n>m, ... · <n> merged` |
 | Stop | `time  ■ controller stopped  <counts>` followed by sub-lines |
 | Controller failure | `time  controller  <status>` followed by sub-lines |
+| Skipped event | `time  controller  skipped event <id>: <reason>`, with no sub-lines |
 
 Columns are two spaces apart. The time is local wall-clock time as `HH:MM:SS`.
 
@@ -120,6 +121,7 @@ The status is at most 11 characters. It carries no SHA and no duration.
 | `new head` | build | a new head is recorded during a review | yellow |
 | `abandoned` | build | a review session ends with no verdict | yellow |
 | `waiting` | build | the build reaches the design-review limit and the controller raises a decision for the owner | yellow |
+| `waiting` | any | the controller starts a worker or reviewer session that ringleader does not list | yellow |
 | `merging` | build | the item moves to `merging` | gray |
 | `merged #n` | build | the item closes as `merged`; `#n` is the pull request | `merged` green |
 | `reported` | research, design | the item moves to `reported` | gray |
@@ -140,10 +142,18 @@ The controller merges a pull request itself and never arms GitHub auto-merge. Th
 
 - An already merged pull request: the controller closes the item and prints `merged #n`.
 - The merge state `CLEAN`, `HAS_HOOKS` or `UNSTABLE`: the controller runs `gh pr merge <n> --merge --match-head-commit <approved head>`. In the same pass or the next, the controller closes the item and prints `merged #n` once the pull request reports merged.
-- Any other merge state: the controller prints nothing and reads the pull request again on the next pass. A running check, an unknown state and a conflict each wait this way.
+- Any other merge state: the controller prints nothing and reads the pull request again on the next pass. A running check and an unknown state each wait this way.
 - A merge that GitHub refuses as not mergeable yet waits for the next pass too.
 
 The controller merges at most one pull request in a pass, because each merge moves the base branch. A build in `merging` for longer than `--merge-timeout` fails as `timed out`.
+
+The controller also reads the pull request's mergeable state, before it moves a build to `merging` and on each pass for each build in `merging`. The mergeable state `CONFLICTING` comes before the merge timeout:
+
+1. The controller runs `gh pr update-branch <n>`.
+2. When the update succeeds, the controller reads the pull request up to 5 times, `--merge-retry-delay` apart, until the head moves. It then records the new head with `rmap pr head`, which returns the build to `in_review` for a fresh review, and adds no hand back sub-lines. When the head has not moved after 5 reads, the controller takes step 3.
+3. When the update fails, or the head did not move, the controller sends the worker session a rebase message with `ringleader send`, then moves the item to `fixing`, in that order. The `fixing (n)` line of that move carries the hand back sub-lines. If the controller stops between the two steps, the next start finds the same conflict and sends the message again.
+
+A hand back does not stop the controller, and the controller takes the next action of another item. An item with no worker session to message fails as `refused`. The mergeable state `UNKNOWN` is not a conflict: the build waits for the next pass.
 
 ### Title
 
@@ -184,7 +194,7 @@ Under `waiting`:
 
 | Label | Value |
 |---|---|
-| `decision` | the decision, the count of design reviews that asked for changes, and the design-review limit |
+| `decision` | the decision, the count of design reviews that asked for changes since the latest design approval, and the design-review limit |
 | `reviewer` | the latest design review that asked for changes, with its head |
 
 ```
@@ -193,9 +203,31 @@ Under `waiting`:
           ╰─ reviewer     design-rm-2f77-3333333 at 3333333, the latest design review that asked for changes
 ```
 
+When the controller starts a missing session, the `waiting` line carries one `worker` or `reviewer` sub-line:
+
+```
+15:12:40  rm-2f77  build ▸ review ○ merge ○  waiting      Start the worker again
+          ╰─ worker       started build-rm-2f77 · was missing
+```
+
 The controller prints the `waiting` line once, when it raises the decision. While the decision waits, the notice for the decision prints on later passes.
 
 Under `fixing (n)`, only when no review verdict came before it: `moved`, reading `in_review to fixing with no review verdict`.
+
+Under `fixing (n)`, when the controller sent the build back because its pull request conflicts with the base branch:
+
+| Label | Value |
+|---|---|
+| `error` | `conflicts with <base>`, with the pull request's base branch |
+| `worker` | `message sent to <session>`, with the worker session |
+
+```
+05:02:45  rm-c35b  build ▸ review ○ merge ○  fixing (2)   Apply the factory's max active to the roadmap when the cont…
+          ├─ error        conflicts with main
+          ╰─ worker       message sent to build-rm-c35b
+```
+
+The controller prints the `fixing (n)` line once for the move, with both sub-lines, and prints no other line for the hand back.
 
 Review outcomes that do not stop the controller:
 
@@ -231,10 +263,11 @@ Failures:
           ╰─ next         find what holds #35 open, then rerun
 
 14:31:10  rm-77c0  build ✓ review ✓ merge ✗  refused      Print the stop summary when the controller exits
-          ├─ error        `gh api repos/KarlHarnois/kogworks --jq .allow_auto_merge` printed `false`, not `true`
+          ├─ error        `gh api repos/KarlHarnois/kogworks/branches/main/protection --jq
+          │               .required_status_checks.contexts | length` reports no required status check
           ├─ pr           #37  build-rm-77c0 @ a81f0c2
           ├─ manager      message sent to kw-manager
-          ╰─ next         enable "Allow auto-merge" in the repository settings, then rerun
+          ╰─ next         add a required status check to the main branch protection, then rerun
 
 14:35:48  rm-77c0  build ✓ review ✗ merge ○  failed       Print the stop summary when the controller exits
           ├─ error        a session named review-rm-77c0-a81f0c2 already exists
@@ -265,12 +298,14 @@ The line is gray. It names each running item with its status and the whole minut
 
 ## Stop block
 
-When the controller stops, it prints the stop line with the counts of merged, accepted and failed items for this run, then the count of active items in the same `<n>/<max> active` or `<n> active` form as the start line. Under it:
+When the controller stops, it prints the stop line with the counts of merged, accepted and failed items for this run, then the count of active items in the same `<n>/<max> active` or `<n> active` form as the start line. Both lines count the roadmap's active items in rmap: at stop, the controller reads `rmap item list` again and counts the items in an active status, whether or not this run started them. When that read fails, or the controller stops before it knows the roadmap, the line prints `?` for the count, such as `?/6 active`, and the stop goes on. Under it:
 
 | Label | Value |
 |---|---|
 | `running` | one line for each item still running: the ID, its status, the minutes, and `its session keeps running` |
 | `rerun` | the command that started the controller, in bold |
+
+A stop by SIGINT or SIGTERM shows the stop line alone. The stop block has no failure block and counts no failed item for the signal. If standard error is a terminal, the controller first prints a line break. The stop line then starts at the first column, below the `^C` that the terminal echoes. The controller exits with 130 for SIGINT and 143 for SIGTERM.
 
 ## Color
 
@@ -343,7 +378,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 |---|---|
 | Lifecycle changes | `rmap log --since <event id> --json`, event types `item-claimed`, `item-reported`, `review-started`, `item-reviewed`, `item-advanced`, `head-recorded`, `session-ended`, `item-closed` |
 | Title, kind, criteria, verdicts, reviews | `rmap item show <id> --json`, fields `item`, `criterion_verdicts`, `pull_request.reviews` |
-| `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status |
+| `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status, read at start and again at stop |
 | `<max>` in `<n>/<max> active` | `rmap list --json`, field `max_active` of the roadmap |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
 | Minutes of a running item in the alive line and the stop block | the `at` time of the event that set its status, against the wall clock |
@@ -351,6 +386,8 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 | Failures | the controller's own errors |
 
 The controller keeps the ID of the last event it has printed and asks only for later events.
+
+An event that changes no lifecycle status, such as a question report, or whose `changes` lack a field the controller needs, prints no line. At start the controller reads the whole log to count earlier moves to `fixing`, but it skips any event it cannot read with no line. After the start, an event of this roadmap, or of no readable roadmap, that it cannot read prints one skipped event line and the controller keeps running. A `roadmap-created` event with no `changes.name` stops the start with its own error when no event names the roadmap.
 
 ## Not shown
 
