@@ -1,5 +1,5 @@
 (module
-  "Finds the worker and reviewer sessions that rmap names on their turn while the runner lists them exited, stopped or waiting in this repository, and plans their restarts and nudges.")
+  "Finds the worker and reviewer sessions that rmap names on their turn while the runner lists them exited, stopped or waiting in this repository, or does not list them, and plans their restarts, nudges and starts.")
 
 (use controller/cleanup-plan cleanup-memory)
 (use controller/json json json-array json-field json-text)
@@ -10,19 +10,23 @@
 (use controller/runner runner-repo runner-session
                        session-state)
 
-(export ->idle-clock ->session-turn ->session-view
-        ->session-watch ->stuck-turn ->watched-session
-        check-due? fresh-record give-up-cause idle-clock
-        max-nudges max-restarts nudge-standing
+(export ->idle-clock ->missing-turn ->session-turn
+        ->session-view ->session-watch ->stuck-turn
+        ->watched-session check-due? fresh-record
+        give-up-cause idle-clock max-nudges max-restarts
+        max-starts missing-turn nudge-standing
         plan-session-steps repo-name-of repo-sessions
         restart-standing session-step session-turn
-        session-turns session-view session-watch stuck-turn
-        turn-kind turn-kind->text turn-role turn-role-of
-        watched-session with-turn-start)
+        session-turns session-view session-watch start-kind
+        start-standing stuck-turn turn-kind turn-kind->text
+        turn-role turn-role-of watched-session
+        with-turn-start)
 
 (def max-restarts 2)
 
 (def max-nudges 1)
+
+(def max-starts 2)
 
 (defstruct session-watch
   :checked-at (option int)
@@ -40,19 +44,30 @@
 (defenum session-step
   (restart stuck-turn)
   (nudge stuck-turn int)
+  (start missing-turn)
   (give-up stuck-turn give-up-cause)
+  (give-up-start missing-turn)
   (keep watched-session))
 
 (defstruct watched-session
   :turn session-turn
   :standing restart-standing
   :nudges nudge-standing
+  :starts start-standing
   :idle-since (option int)
   :unsent (vec string))
 
 (defstruct stuck-turn
   :record watched-session
   :state session-state)
+
+(defstruct missing-turn
+  :record watched-session
+  :start-kind start-kind)
+
+(defenum start-kind
+  work
+  review)
 
 (defstruct session-turn
   :item string
@@ -75,6 +90,10 @@
 
 (defenum nudge-standing
   (nudged int)
+  given-up)
+
+(defenum start-standing
+  (started int)
   given-up)
 
 (defenum give-up-cause
@@ -159,6 +178,7 @@
   (->watched-session :turn turn
                      :standing (restart-standing/restarted 0)
                      :nudges (nudge-standing/nudged 0)
+                     :starts (start-standing/started 0)
                      :idle-since none
                      :unsent (vec)))
 
@@ -319,8 +339,7 @@
   (let (record (record-of previous turn))
     (match (state-of view turn)
       ((some state) (step-in-state record turn state clock))
-      (none (map-some record
-              (fn (found) (session-step/keep found)))))))
+      (none (missing-step record turn)))))
 
 (type state-of
   (fn ((ref session-view) (ref session-turn))
@@ -367,6 +386,45 @@
   (map-some (find previous
               (fn (record) (= (:turn record) turn)))
             (fn (record) (clone record))))
+
+(type missing-step
+  (fn ((option watched-session) (ref session-turn))
+    (option session-step)))
+
+(defn missing-step (record turn)
+  (match (start-kind-of (:kind turn))
+    ((some kind)
+     (some (start-step (record-or-fresh record turn) kind)))
+    (none (map-some record
+            (fn (found) (session-step/keep found))))))
+
+(defn start-kind-of (kind)
+  (match kind
+    (turn-kind/work (some start-kind/work))
+    (turn-kind/fix none)
+    (turn-kind/review (some start-kind/review))))
+
+(type start-step
+  (fn (watched-session start-kind) session-step))
+
+(defn start-step (record kind)
+  (match (:starts record)
+    ((started count)
+     (start-or-give-up (clone record) kind count))
+    (given-up (session-step/keep (clone record)))))
+
+(type start-or-give-up
+  (fn (watched-session start-kind int) session-step))
+
+(defn start-or-give-up (record kind count)
+  (if (< count max-starts)
+    (session-step/start (->missing-turn :record (assoc record
+                                                       :starts (start-standing/started
+                                                                 (inc count)))
+                                        :start-kind kind))
+    (session-step/give-up-start (->missing-turn :record (assoc record
+                                                               :starts start-standing/given-up)
+                                                :start-kind kind))))
 
 (type dead-step
   (fn (watched-session session-state) session-step))

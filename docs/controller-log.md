@@ -120,6 +120,7 @@ The status is at most 11 characters. It carries no SHA and no duration.
 | `new head` | build | a new head is recorded during a review | yellow |
 | `abandoned` | build | a review session ends with no verdict | yellow |
 | `waiting` | build | the build reaches the design-review limit and the controller raises a decision for the owner | yellow |
+| `waiting` | any | the controller starts a worker or reviewer session that ringleader does not list | yellow |
 | `merging` | build | the item moves to `merging` | gray |
 | `merged #n` | build | the item closes as `merged`; `#n` is the pull request | `merged` green |
 | `reported` | research, design | the item moves to `reported` | gray |
@@ -201,6 +202,13 @@ Under `waiting`:
           ╰─ reviewer     design-rm-2f77-3333333 at 3333333, the latest design review that asked for changes
 ```
 
+When the controller starts a missing session, the `waiting` line carries one `worker` or `reviewer` sub-line:
+
+```
+15:12:40  rm-2f77  build ▸ review ○ merge ○  waiting      Start the worker again
+          ╰─ worker       started build-rm-2f77 · was missing
+```
+
 The controller prints the `waiting` line once, when it raises the decision. While the decision waits, the notice for the decision prints on later passes.
 
 Under `fixing (n)`, only when no review verdict came before it: `moved`, reading `in_review to fixing with no review verdict`.
@@ -254,10 +262,11 @@ Failures:
           ╰─ next         find what holds #35 open, then rerun
 
 14:31:10  rm-77c0  build ✓ review ✓ merge ✗  refused      Print the stop summary when the controller exits
-          ├─ error        `gh api repos/KarlHarnois/kogworks --jq .allow_auto_merge` printed `false`, not `true`
+          ├─ error        `gh api repos/KarlHarnois/kogworks/branches/main/protection --jq
+          │               .required_status_checks.contexts | length` reports no required status check
           ├─ pr           #37  build-rm-77c0 @ a81f0c2
           ├─ manager      message sent to kw-manager
-          ╰─ next         enable "Allow auto-merge" in the repository settings, then rerun
+          ╰─ next         add a required status check to the main branch protection, then rerun
 
 14:35:48  rm-77c0  build ✓ review ✗ merge ○  failed       Print the stop summary when the controller exits
           ├─ error        a session named review-rm-77c0-a81f0c2 already exists
@@ -294,6 +303,8 @@ When the controller stops, it prints the stop line with the counts of merged, ac
 |---|---|
 | `running` | one line for each item still running: the ID, its status, the minutes, and `its session keeps running` |
 | `rerun` | the command that started the controller, in bold |
+
+A stop by SIGINT or SIGTERM shows the stop line alone. The stop block has no failure block and counts no failed item for the signal. If standard error is a terminal, the controller first prints a line break. The stop line then starts at the first column, below the `^C` that the terminal echoes. The controller exits with 130 for SIGINT and 143 for SIGTERM.
 
 ## Color
 
