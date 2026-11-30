@@ -1,0 +1,322 @@
+(module
+  "Turns a session runner request into a ringleader command, and reads the output of the agent list and of the session list.")
+
+(use controller/runner-names defrunners runner-name-known?)
+
+(use controller/json json-array json-error->message
+                     json-field json-text parse-json)
+
+(use controller/process ->command command)
+
+(use controller/runner ->runner-repo ->runner-session
+                       runner-error runner-repo
+                       runner-request runner-session
+                       send-request session-state
+                       start-request)
+
+(export agents-from-output command-for known-runner-name?
+        known-runners-text message-command repos-from-output
+        runner runner->text runner-error->message
+        runner-program runner-sessions-from-output
+        send-command-for sessions-from-output text->runner)
+
+(defrunners runner-names known-runners-text runner
+            runner->text text->runner "ringleader")
+
+(defstruct ringleader-builder
+  :program string)
+
+(defn known-runner-name? (name)
+  (runner-name-known? runner-names name))
+
+(defn send-command-for (runner request)
+  (send-command (:program (builder-for runner)) request))
+
+(type command-for
+  (fn (runner runner-request) (result command runner-error)))
+
+(defn command-for (runner request)
+  (ringleader-command (builder-for runner) request))
+
+(defn agents-from-output (text)
+  (match (parse-json text)
+    ((ok document) (agents-from-document document))
+    ((err failure)
+     (err (runner-error/invalid-agents-output (json-error->message failure))))))
+
+(defn sessions-from-output (text)
+  (match (parse-json text)
+    ((ok document) (ok (session-names document)))
+    ((err failure)
+     (err (runner-error/invalid-sessions-output (json-error->message
+                                                  failure))))))
+
+(defn message-command (runner session)
+  (send-label (runner-program runner) session))
+
+(defn runner-program (runner)
+  (clone (:program (builder-for runner))))
+
+(defn runner-error->message (failure)
+  (match failure
+    ((branch-name-differs session branch)
+     (str "the session name `" session "` and the branch `"
+          branch
+          "` differ; ringleader starts a session on a branch named after the session"))
+    ((invalid-agents-output reason)
+     (str "cannot read the agent list: " reason))
+    ((invalid-sessions-output reason)
+     (str "invalid JSON: " reason))
+    ((invalid-repos-output reason)
+     (str "cannot read the repo list: " reason))))
+
+(type runner-sessions-from-output
+  (fn ((ref str))
+    (result (vec runner-session) runner-error)))
+
+(defn runner-sessions-from-output (text)
+  (map-err (then-ok (map-err (parse-json text) json-error->message)
+             (fn (document) (parsed-sessions document)))
+           (fn (reason) (runner-error/invalid-sessions-output reason))))
+
+(type repos-from-output
+  (fn ((ref str))
+    (result (vec runner-repo) runner-error)))
+
+(defn repos-from-output (text)
+  (map-err (then-ok (map-err (parse-json text) json-error->message)
+             (fn (document) (parsed-repos document)))
+           (fn (reason) (runner-error/invalid-repos-output reason))))
+
+(defn builder-for (runner)
+  (match runner
+    (ringleader (->ringleader-builder :program (runner->text runner)))))
+
+(type ringleader-command
+  (fn (ringleader-builder runner-request)
+    (result command runner-error)))
+
+(defn ringleader-command (builder request)
+  (let (program (:program builder))
+    (ringleader-request-command program request)))
+
+(defn ringleader-request-command (program request)
+  (match request
+    ((start start) (start-command program start))
+    ((start-in-main-checkout start)
+     (ok (new-session-command program
+                              (clone (:session start))
+                              (clone (:repo start))
+                              (clone (:agent start))
+                              (vec (str "--main-checkout"))
+                              (clone (:prompt start)))))
+    (list-agents (ok (agents-command program)))
+    (list-sessions (ok (sessions-command program)))
+    (list-repos (ok (repos-command program)))
+    ((restart session) (ok (restart-command program session)))))
+
+(type send-command
+  (fn ((ref string) (ref send-request))
+    command))
+
+(defn send-command (program request)
+  (->command :program (str program)
+             :args (vec (str "send")
+                        (clone (:session request))
+                        (clone (:message request)))
+             :label (send-label program (:session request))))
+
+(defn send-label (program session)
+  (str program " send " session))
+
+(type start-command
+  (fn ((ref string) (ref start-request))
+    (result command runner-error)))
+
+(defn start-command (program request)
+  (if (= (as-str (:session request))
+         (as-str (:branch request)))
+    (ok (new-session-command program
+                             (clone (:session request))
+                             (clone (:repo request))
+                             (clone (:agent request))
+                             (base-flags (clone (:base-branch request)))
+                             (clone (:prompt request))))
+    (err (runner-error/branch-name-differs (clone (:session request))
+                                           (clone (:branch request))))))
+
+(defn base-flags (base)
+  (match base
+    (none (vec))
+    ((some branch) (vec (str "--base-branch") (clone branch)))))
+
+(defn new-session-command (program session repo agent flags prompt)
+  (->command :program (str program)
+             :args (start-args session repo agent flags prompt)
+             :label (str program " new --name " session
+                         " --repo " repo " --agent " agent
+                         (flag-text flags)
+                         " --prompt <filled brief>")))
+
+(defn start-args (session repo agent flags prompt)
+  (let (args (vec (str "new")
+                  (str "--name")
+                  (clone session)
+                  (str "--repo")
+                  (clone repo)
+                  (str "--agent")
+                  (clone agent)))
+    (for-each (iter flags)
+      (fn (flag) (push! args (clone flag))))
+    (push! args (str "--prompt"))
+    (push! args (clone prompt))
+    args))
+
+(defn flag-text (flags)
+  (if (= (len flags) 0)
+    (str)
+    (str " " (join flags " "))))
+
+(defn repos-command (program)
+  (->command :program (str program)
+             :args (vec (str "repo")
+                        (str "list")
+                        (str "--json"))
+             :label (str program " repo list --json")))
+
+(defn restart-command (program session)
+  (->command :program (str program)
+             :args (vec (str "restart") (clone session))
+             :label (str program " restart " session)))
+
+(defn agents-command (program)
+  (->command :program (str program)
+             :args (vec (str "agent")
+                        (str "list")
+                        (str "--json"))
+             :label (str program " agent list --json")))
+
+(defn sessions-command (program)
+  (->command :program (str program)
+             :args (vec (str "list") (str "--json"))
+             :label (str program " list --json")))
+
+(defn agents-from-document (document)
+  (match (json-field document "result")
+    (none (err (invalid-agents "the output has no `result` object")))
+    ((some result) (agents-from-result result))))
+
+(defn agents-from-result (result)
+  (match (json-field result "agents")
+    (none (err (invalid-agents "the output has no `result.agents`")))
+    ((some agents) (agent-list agents))))
+
+(defn agent-list (agents)
+  (match (json-array agents)
+    (none (err (invalid-agents "`result.agents` is not an array")))
+    ((some items) (agent-names! items 0 (vec)))))
+
+(defn agent-names! (items index names)
+  (if (>= index (len items))
+    (ok names)
+    (agent-name-from! items index names)))
+
+(defn agent-name-from! (items index names)
+  (match (agent-name (at items index))
+    ((some name)
+     (do
+       (push! names name)
+       (agent-names! items (inc index) names)))
+    (none (err (invalid-agents "an agent has no `name` text")))))
+
+(defn agent-name (agent)
+  (match (json-field agent "name")
+    (none none)
+    ((some value) (json-text value))))
+
+(defn invalid-agents (reason)
+  (runner-error/invalid-agents-output (str reason)))
+
+(defn session-names (document)
+  (named-sessions! (listed-sessions document) 0 (vec)))
+
+(defn listed-sessions (document)
+  (-> (json-field document "result")
+      (then-some (fn (result) (json-field result "sessions")))
+      (then-some (fn (sessions) (json-array sessions)))
+      (unwrap-or (vec))))
+
+(defn named-sessions! (sessions index names)
+  (if (>= index (len sessions))
+    names
+    (named-sessions! sessions
+                     (inc index)
+                     (with-session-name! names
+                                         (session-name (at sessions index))))))
+
+(defn with-session-name! (names name)
+  (match name
+    ((some text) (do (push! names text) names))
+    (none names)))
+
+(defn session-name (session)
+  (then-some (json-field session "name")
+    (fn (name) (json-text name))))
+
+(defn parsed-sessions (document)
+  (let-try (items (result-items document "sessions"))
+    (ok (reduce items (vec)
+          (fn (parsed item)
+            (with-listed-session parsed (parse-runner-session item)))))))
+
+(defn with-listed-session (parsed item)
+  (match item
+    ((ok session) (with-item! parsed session))
+    ((err _) parsed)))
+
+(defn parsed-repos (document)
+  (let-try (items (result-items document "repos"))
+    (reduce items (ok (vec))
+      (fn (parsed item)
+        (with-parsed parsed (parse-runner-repo item))))))
+
+(defn with-parsed (parsed item)
+  (then-ok parsed
+    (fn (found)
+      (map-ok item
+        (fn (one) (with-item! found one))))))
+
+(defn result-items (document key)
+  (ok-or (-> (json-field document "result")
+             (then-some (fn (result) (json-field result key)))
+             (then-some (fn (items) (json-array items))))
+         (str "the output has no `result." key "` array")))
+
+(defn parse-runner-session (value)
+  (let-try (name (required-text value "name")
+            repo (required-text value "repo")
+            state (required-text value "state"))
+    (ok (->runner-session :name name
+                          :repo repo
+                          :state (session-state-of state)))))
+
+(defn parse-runner-repo (value)
+  (let-try (name (required-text value "name")
+            path (required-text value "path"))
+    (ok (->runner-repo :name name :path path))))
+
+(defn required-text (value key)
+  (ok-or (then-some (json-field value key)
+           (fn (found) (json-text found)))
+         (str "an entry has no `" key "` text")))
+
+(defn session-state-of (text)
+  (cond
+    ((= text (str "working")) session-state/working)
+    ((= text (str "waiting")) session-state/waiting)
+    ((= text (str "exited")) session-state/exited)
+    ((= text (str "stopped")) session-state/stopped)
+    (else (session-state/other text))))
+
+(defn with-item! (parsed found)
+  (do (push! parsed found) parsed))

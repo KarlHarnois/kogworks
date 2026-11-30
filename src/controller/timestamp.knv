@@ -1,0 +1,131 @@
+(module
+  "Converts an RFC 3339 timestamp, as rmap writes it, to seconds since the Unix epoch.")
+
+(export timestamp-seconds)
+
+(def seconds-per-day 86400)
+
+(def seconds-per-hour 3600)
+
+(def seconds-per-minute 60)
+
+(def clock-end 19)
+
+(defstruct civil-date
+  :year int
+  :month int
+  :day int)
+
+(defn timestamp-seconds (text)
+  (if (single-byte-text? text)
+    (ascii-timestamp-seconds text)
+    none))
+
+(defn single-byte-text? (text)
+  (and (>= (len text) (+ clock-end 1))
+       (= (len text) (count (chars text)))))
+
+(defn ascii-timestamp-seconds (text)
+  (let-try (date (date-of text)
+            clock (clock-seconds text)
+            zone (without-fraction (subs text clock-end (len text)))
+            offset (offset-seconds (as-str zone)))
+    (some (- (+ (* (days-from-civil date) seconds-per-day) clock)
+             offset))))
+
+(defn date-of (text)
+  (let-try (year (number-at text 0 4)
+            month (number-at text 5 7)
+            day (number-at text 8 10))
+    (if (and (separator-at? text 4 "-")
+             (separator-at? text 7 "-")
+             (date-separator? text)
+             (<= 1 month 12)
+             (<= 1 day 31))
+      (some (->civil-date :year year :month month :day day))
+      none)))
+
+(defn date-separator? (text)
+  (or (separator-at? text 10 "T")
+      (separator-at? text 10 "t")
+      (separator-at? text 10 " ")))
+
+(defn clock-seconds (text)
+  (let-try (hour (number-at text 11 13)
+            minute (number-at text 14 16)
+            second (number-at text 17 19))
+    (if (and (separator-at? text 13 ":")
+             (separator-at? text 16 ":")
+             (< hour 24)
+             (< minute 60)
+             (<= second 60))
+      (some (+ (* hour seconds-per-hour)
+               (* minute seconds-per-minute)
+               second))
+      none)))
+
+(defn without-fraction (rest)
+  (if (starts-with? rest ".")
+    (after-fraction-digits rest (fraction-digit-count rest))
+    (some (str rest))))
+
+(defn fraction-digit-count (rest)
+  (count (take-while (chars (subs rest 1 (len rest)))
+                     digit?)))
+
+(defn after-fraction-digits (rest digits)
+  (if (> digits 0)
+    (some (str (subs rest (+ digits 1) (len rest))))
+    none))
+
+(defn offset-seconds (zone)
+  (cond
+    ((or (= zone "Z") (= zone "z")) (some 0))
+    ((numeric-offset? zone) (signed-offset-seconds zone))
+    (else none)))
+
+(defn numeric-offset? (zone)
+  (and (= (len zone) 6)
+       (or (starts-with? zone "+") (starts-with? zone "-"))
+       (separator-at? zone 3 ":")))
+
+(defn signed-offset-seconds (zone)
+  (let-try (hours (number-at zone 1 3)
+            minutes (number-at zone 4 6))
+    (if (and (< hours 24) (< minutes 60))
+      (some (* (offset-sign zone)
+               (+ (* hours seconds-per-hour)
+                  (* minutes seconds-per-minute))))
+      none)))
+
+(defn offset-sign (zone)
+  (if (starts-with? zone "-") -1 1))
+
+(defn separator-at? (text index separator)
+  (= (subs text index (+ index 1)) separator))
+
+(defn number-at (text start end)
+  (let (part (subs text start end))
+    (if (every? (chars part) digit?)
+      (digits->number part)
+      none)))
+
+(defn digits->number (part)
+  (match (the (result int parse-int-error) (parse part))
+    ((ok number) (some number))
+    ((err _) none)))
+
+(defn days-from-civil (date)
+  (let (month (:month date)
+        year (if (<= month 2)
+               (- (:year date) 1)
+               (:year date))
+        era (/ (if (>= year 0) year (- year 399))
+               400)
+        year-of-era (- year (* era 400))
+        shifted-month (if (> month 2) (- month 3) (+ month 9))
+        day-of-year (+ (/ (+ (* 153 shifted-month) 2) 5)
+                       (- (:day date) 1))
+        day-of-era (- (+ (* year-of-era 365) (/ year-of-era 4) day-of-year)
+                      (/ year-of-era 100)))
+    (- (+ (* era 146097) day-of-era) 719468)))

@@ -5,7 +5,11 @@
                       review-scope reviewer-brief)
 
 (use controller/design-history design-scope-for)
-(use controller/failure ->action-failure controller-error)
+
+(use controller/failure ->action-failure
+                        ->session-start-failure
+                        controller-error runner-failure)
+
 (use controller/factory factory-config role)
 
 (use controller/item criteria->text design-approval
@@ -17,7 +21,11 @@
 (use controller/process ->command command-detail execute
                         join-path successful?)
 
+(use controller/runner-adapter command-for message-command
+                               runner)
+
 (use controller/repo default-branch)
+(use controller/runner ->start-request runner-request)
 (use controller/session abandon-command failed-start-detail)
 
 (export design-review-gate review-mode review-mode->text
@@ -106,7 +114,9 @@
                             session base)
       ((err failure) (err failure))
       ((ok prompt)
-       (start-review-session repo item mode role
+       (start-review-session repo
+                             (:runner config)
+                             item mode role
                              (clone detail)
                              session prompt)))))
 
@@ -154,17 +164,19 @@
 
 (defn filled-prompt (repo config item mode role detail session base scope)
   (let (path (join-path repo (as-str (:brief role))))
-    (let (values (->reviewer-values :item (clone item)
-                                    :roadmap (clone (:roadmap config))
-                                    :session (clone session)
-                                    :pr (clone (:pr detail))
-                                    :head (clone (:head detail))
-                                    :criteria (criteria->text (:criteria
-                                                                detail))
-                                    :base (clone base)
-                                    :skill (clone (:skill role))
-                                    :manager (clone (:manager config))
-                                    :review-scope scope))
+    (let (values (->reviewer-values
+                   :item (clone item)
+                   :roadmap (clone (:roadmap config))
+                   :session (clone session)
+                   :pr (clone (:pr detail))
+                   :head (clone (:head detail))
+                   :criteria (criteria->text (:criteria detail))
+                   :base (clone base)
+                   :skill (clone (:skill role))
+                   :manager (clone (:manager config))
+                   :message-manager (message-command (:runner config)
+                                                     (:manager config))
+                   :review-scope scope))
       (match (fill-brief (as-str path) (reviewer-brief values))
         ((err failure) (err failure))
         ((ok prompt) (ok (stressed-prompt mode prompt)))))))
@@ -182,6 +194,7 @@
 
 (type start-review-session
   (fn ((ref str)
+       runner
        (ref string)
        review-mode
        (ref role)
@@ -190,17 +203,18 @@
        (ref string))
     (result started-review controller-error)))
 
-(defn start-review-session (repo item mode role detail session prompt)
+(defn start-review-session (repo runner item mode role detail session prompt)
   (let (start (review-start-command item session))
     (let (outcome (execute repo start))
       (if (successful? outcome)
-        (start-reviewer repo item mode role
+        (start-reviewer repo runner item mode role
                         (clone detail)
                         session prompt)
         (err (command-failure mode item start outcome))))))
 
 (type start-reviewer
   (fn ((ref str)
+       runner
        (ref string)
        review-mode
        (ref role)
@@ -209,10 +223,11 @@
        (ref string))
     (result started-review controller-error)))
 
-(defn start-reviewer (repo item mode role detail session prompt)
-  (let (start (reviewer-start-command repo role session
-                                      (clone (:branch detail))
-                                      prompt))
+(defn start-reviewer (repo runner item mode role detail session prompt)
+  (let-try (start (reviewer-start-command repo runner role
+                                          session
+                                          (clone (:branch detail))
+                                          prompt))
     (let (outcome (execute repo start))
       (if (successful? outcome)
         (reviewer-started session detail)
@@ -225,15 +240,18 @@
 (defn abandon-and-fail (repo item mode session start outcome)
   (let (abandon (abandon-command session))
     (let (end-outcome (execute repo abandon))
-      (err (start-failure mode item start outcome end-outcome)))))
+      (err (start-failure mode item session start outcome end-outcome)))))
 
-(defn start-failure (mode item start outcome end-outcome)
-  (controller-error/command-failed
-    (->action-failure :action (review-mode->text mode)
-                      :item (clone item)
-                      :command (clone (:label start))
-                      :code (:code outcome)
-                      :detail (failed-start-detail outcome end-outcome))))
+(defn start-failure (mode item session start outcome end-outcome)
+  (controller-error/start-failed
+    (->session-start-failure
+      :failure (->action-failure :action (review-mode->text mode)
+                                 :item (clone item)
+                                 :command (clone (:label start))
+                                 :code (:code outcome)
+                                 :detail (failed-start-detail outcome
+                                                              end-outcome))
+      :session (clone session))))
 
 (defn command-failure (mode item command outcome)
   (controller-error/command-failed (->action-failure
@@ -268,21 +286,13 @@
                         (clone session))
              :label (str "rmap review start " item " --session " session)))
 
-(defn reviewer-start-command (repo role session branch prompt)
+(defn reviewer-start-command (repo runner role session branch prompt)
   (let (agent (:agent role))
-    (->command :program (str "ringleader")
-               :args (vec (str "new")
-                          (str "--name")
-                          (clone session)
-                          (str "--repo")
-                          (str repo)
-                          (str "--agent")
-                          (clone agent)
-                          (str "--base-branch")
-                          (clone branch)
-                          (str "--prompt")
-                          (clone prompt))
-               :label (str "ringleader new --name " session
-                           " --repo " repo " --agent " agent
-                           " --base-branch " branch
-                           " --prompt <filled brief>"))))
+    (let (request (->start-request :session (clone session)
+                                   :branch (clone session)
+                                   :base-branch (some (clone branch))
+                                   :agent (clone agent)
+                                   :repo (str repo)
+                                   :prompt (clone prompt)))
+      (map-err (command-for runner (runner-request/start request))
+               runner-failure))))

@@ -18,12 +18,26 @@
                          (as-str text))))
 
 (defn working-a-listing ()
-  (-> (listing-fixture)
-      as-str
-      (split "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"exited\"")
-      collect
-      (join
-        "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"working\"")))
+  (replace-text
+    (listing-fixture)
+    "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"exited\""
+    "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"working\""))
+
+(defn write-rmap-log (root item text)
+  (unwrap-ok (write-text (as-str (str root "/log-" item ".json"))
+                         (as-str text))))
+
+(defn write-rmap-log-call (root item call text)
+  (unwrap-ok (write-text (as-str (str root "/log-" item "-" call ".json"))
+                         (as-str text))))
+
+(defn other-repo-listing ()
+  (replace-text (listing-fixture)
+                "\"name\":\"build-a\",\"repo\":\"kogworks\""
+                "\"name\":\"build-a\",\"repo\":\"other-repo\""))
+
+(defn replace-text (text old new)
+  (-> text as-str (split old) collect (join new)))
 
 (defn listing-fixture ()
   (unwrap-ok (slurp "tests/fixtures/ringleader/list.json")))
@@ -108,6 +122,47 @@
                            "ringleader send fake-manager work: rm-dae9: session build-a is still exited after 2 restarts")
                  1)))))
 
+(deftest starts-a-fresh-count-when-a-second-fix-round-starts-between-checks
+  (let (root (setup "second-fix-round"
+                    (assoc (settings-for "next-fix.json") :stop-after 6)))
+    (write-rmap-log root "rm-5a92"
+                    (rmap-fixture "log-fix-1.json"))
+    (write-rmap-log-call root "rm-5a92" 4
+                         (rmap-fixture "log-fix-2.json"))
+    (write-rmap-log-call root "rm-5a92" 5
+                         (rmap-fixture "log-fix-2.json"))
+    (let (output (unwrap-ok (run-passes root 0)))
+      (assert (contains? (stderr-text output) "poll limit"))
+      (assert (= (count-of (sequence-text root) "ringleader restart build-b")
+                 4))
+      (assert (= (count-of (sequence-text root)
+                           "ringleader send fake-manager fix: rm-5a92: session build-b is still stopped after 2 restarts")
+                 1)))))
+
+(deftest retells-an-undelivered-prompt-failure-at-the-next-check
+  (let (root (setup "prompt-failure-undelivered"
+                    (assoc (settings-for "next-work.json")
+                           :stop-after 3
+                           :send-failures 1
+                           :manager-send-failures 1))
+        output (unwrap-ok (run-passes root 0)))
+    (assert (contains? (stderr-text output)
+                       "restarted build-a · was exited, prompt failed · message to fake-manager failed"))
+    (assert (contains? (stderr-text output)
+                       "build-a · earlier message sent to fake-manager"))
+    (assert (= (count-of (sequence-text root)
+                         "ringleader send fake-manager work: rm-dae9: session build-a restarted, but its prompt failed")
+               2))))
+
+(deftest leaves-a-same-named-session-of-another-repo-alone
+  (let (root (setup "other-repo" (settings-for "next-work.json")))
+    (unwrap-ok (write-text (as-str (str root "/sessions.json"))
+                           (as-str (other-repo-listing))))
+    (let (output (unwrap-ok (run-once root)))
+      (assert (= (exit-code output) 0))
+      (assert (not (contains? (sequence-text root) "restart build-a")))
+      (assert (contains? (sequence-text root) "restart build-b")))))
+
 (deftest retells-an-undelivered-give-up-at-the-next-check
   (let (root (setup "give-up-undelivered"
                     (assoc (settings-for "next-work.json")
@@ -117,7 +172,7 @@
     (assert (contains? (stderr-text output)
                        "build-a still stuck · message to fake-manager failed"))
     (assert (contains? (stderr-text output)
-                       "build-a still stuck · message sent to fake-manager"))
+                       "build-a · earlier message sent to fake-manager"))
     (assert (= (count-of (sequence-text root)
                          "ringleader send fake-manager work: rm-dae9: session build-a is still exited after 2 restarts")
                2))))
@@ -187,4 +242,15 @@
     (unwrap-ok (write-text (as-str (str root "/sessions.json")) "not json"))
     (let (output (unwrap-ok (run-once root)))
       (assert (= (exit-code output) 1))
-      (assert (contains? (stderr-text output) "ringleader list failed")))))
+      (assert (contains? (stderr-text output) "session check failed"))
+      (assert (contains? (stderr-text output) "ringleader list --json")))))
+
+(deftest stops-when-the-runner-lists-no-repo-at-the-repository
+  (let (root (setup "repo-missing" (settings-for "next-work.json")))
+    (unwrap-ok (write-text (as-str (str root "/repos.json"))
+                           (as-str (unwrap-ok (slurp "tests/fixtures/ringleader/repo-list.json")))))
+    (let (output (unwrap-ok (run-once root)))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output)
+                         "the runner lists no repo at"))
+      (assert (not (contains? (sequence-text root) "restart"))))))

@@ -1,19 +1,20 @@
 (module
-  "Finds the worker and reviewer sessions that rmap names on their turn while ringleader lists them exited or stopped, and plans their restarts.")
+  "Finds the worker and reviewer sessions that rmap names on their turn while the runner lists them exited or stopped in this repository, and plans their restarts.")
 
-(use controller/fields field-error->message required-field)
-(use controller/json json-array json-text)
-(use controller/notice delivery)
+(use controller/json json json-array json-field json-text)
 
 (use controller/rules action-kind actor next-action
                       next-line subject)
 
-(export ->listed-session ->session-turn ->session-watch
-        ->stuck-session ->stuck-turn check-due?
-        listed-session max-restarts parse-session-list
-        plan-session-steps restart-standing session-state
-        session-step session-turn session-turns
-        session-watch stuck-session stuck-turn turn-role)
+(use controller/runner runner-repo runner-session
+                       session-state)
+
+(export ->session-turn ->session-view ->session-watch
+        ->stuck-session ->stuck-turn check-due? max-restarts
+        plan-session-steps repo-name-of restart-standing
+        session-step session-turn session-turns session-view
+        session-watch stuck-session stuck-turn turn-role
+        with-turn-start)
 
 (def max-restarts 2)
 
@@ -21,49 +22,45 @@
   :checked-at (option int)
   :stuck (vec stuck-session))
 
+(defstruct session-view
+  :repo string
+  :sessions (vec runner-session))
+
 (defenum session-step
   (restart stuck-turn int)
   (give-up stuck-turn)
-  (retell stuck-turn)
   (keep stuck-session))
+
+(defstruct stuck-session
+  :turn session-turn
+  :standing restart-standing
+  :unsent (vec string))
 
 (defstruct stuck-turn
   :turn session-turn
-  :state session-state)
+  :state session-state
+  :unsent (vec string))
 
 (defstruct session-turn
   :item string
   :kind action-kind
   :role turn-role
-  :session string)
+  :session string
+  :started (option int))
 
 (defenum turn-role
   worker
   reviewer)
 
-(defstruct listed-session
-  :name string
-  :state session-state)
-
-(defenum session-state
-  working
-  waiting
-  exited
-  stopped
-  (other string))
-
-(defstruct stuck-session
-  :turn session-turn
-  :standing restart-standing)
-
 (defenum restart-standing
   (restarted int)
-  (given-up delivery))
+  given-up)
 
-(defenum listed-step
-  (session listed-session)
-  (failure string)
-  done)
+(defstruct turn-event
+  :id int
+  :kind string
+  :status (option string)
+  :session (option string))
 
 (defn check-due? (watch now interval)
   (match (:checked-at watch)
@@ -77,23 +74,33 @@
 (defn session-turns (lines)
   (reduce lines (vec) with-line-turns))
 
-(defn parse-session-list (document)
-  (let-try (envelope (required-object document "result")
-            sessions (required-object envelope "sessions"))
-    (match (json-array sessions)
-      ((some values) (parse-listed-sessions values))
-      (none (err (str "`sessions` is not an array"))))))
+(type with-turn-start
+  (fn (session-turn (ref json)) session-turn))
+
+(defn with-turn-start (turn log)
+  (let (started (turn-start (turn-events log) turn))
+    (assoc turn :started started)))
+
+(type repo-name-of
+  (fn ((ref (vec runner-repo)) (ref str))
+    (option string)))
+
+(defn repo-name-of (repos path)
+  (map-some (find repos
+              (fn (repo)
+                (= (as-str (:path repo)) path)))
+            (fn (repo) (clone (:name repo)))))
 
 (type plan-session-steps
   (fn ((ref (vec stuck-session))
        (ref (vec session-turn))
-       (ref (vec listed-session)))
+       (ref session-view))
     (vec session-step)))
 
-(defn plan-session-steps (previous turns listed)
+(defn plan-session-steps (previous turns view)
   (reduce turns (vec)
     (fn (steps turn)
-      (with-step steps (step-for previous listed turn)))))
+      (with-step steps (step-for previous view turn)))))
 
 (type with-line-turns
   (fn ((vec session-turn) (ref next-line))
@@ -128,7 +135,8 @@
          (->session-turn :item (clone item)
                          :kind (clone (:kind action))
                          :role role
-                         :session session))))
+                         :session session
+                         :started none))))
     (none none)))
 
 (defn worker-session (action)
@@ -143,46 +151,86 @@
     (review (some turn-role/reviewer))
     (_ none)))
 
-(defn parse-listed-sessions (values)
-  (loop (index 0
-         sessions (vec))
-    (match (listed-step-at values index)
-      ((session session)
-       (recur (inc index) (with-session! sessions session)))
-      ((failure reason) (err reason))
-      (done (ok sessions)))))
+(defn turn-events (log)
+  (-> (json-field log "events")
+      (then-some (fn (events) (json-array events)))
+      (unwrap-or (vec))
+      (reduce (vec) with-event)))
 
-(defn listed-step-at (values index)
-  (if (>= index (len values))
-    listed-step/done
-    (listed-step-of (parse-listed-session (at values index)))))
+(defn with-event (events value)
+  (match (turn-event-of value)
+    ((some event) (do (push! events event) events))
+    (none events)))
 
-(defn listed-step-of (parsed)
-  (match parsed
-    ((ok session) (listed-step/session session))
-    ((err reason) (listed-step/failure reason))))
+(defn turn-event-of (value)
+  (let (changes (event-changes value))
+    (then-some (event-id value)
+      (fn (id)
+        (map-some (text-at value "type")
+          (fn (kind)
+            (->turn-event :id id
+                          :kind kind
+                          :status (new-text changes "status")
+                          :session (new-text changes "session"))))))))
 
-(defn with-session! (sessions session)
-  (do (push! sessions session) sessions))
+(defn event-id (value)
+  (match (json-field value "id")
+    ((some (json/number text)) (parsed-id text))
+    (_ none)))
 
-(defn parse-listed-session (value)
-  (let-try (name (required-text value "name")
-            state (required-text value "state"))
-    (ok (->listed-session :name name
-                          :state (session-state-of state)))))
+(defn parsed-id (text)
+  (match (the (result int parse-int-error)
+              (parse (as-str text)))
+    ((ok id) (some id))
+    ((err _) none)))
 
-(defn required-text (value key)
-  (let-try (found (required-object value key))
-    (ok-or (json-text found)
-           (str "`" (str key) "` is not text"))))
+(defn event-changes (value)
+  (-> (json-field value "payload")
+      (then-some (fn (payload) (json-field payload "changes")))
+      (map-some (fn (changes) (clone changes)))))
 
-(defn session-state-of (text)
-  (cond
-    ((= text (str "working")) session-state/working)
-    ((= text (str "waiting")) session-state/waiting)
-    ((= text (str "exited")) session-state/exited)
-    ((= text (str "stopped")) session-state/stopped)
-    (else (session-state/other text))))
+(type new-text
+  (fn ((ref (option json)) (ref str))
+    (option string)))
+
+(defn new-text (changes key)
+  (match changes
+    ((some found) (changed-text found key))
+    (none none)))
+
+(defn changed-text (found key)
+  (-> (json-field found key)
+      (then-some (fn (change) (json-field change "new")))
+      (then-some (fn (value) (json-text value)))))
+
+(defn text-at (value key)
+  (then-some (json-field value key)
+    (fn (found) (json-text found))))
+
+(type turn-start
+  (fn ((vec turn-event) (ref session-turn))
+    (option int)))
+
+(defn turn-start (events turn)
+  (reduce events none
+    (fn (found event)
+      (if (starts-turn? event turn)
+        (some (:id event))
+        found))))
+
+(type starts-turn?
+  (fn ((ref turn-event) (ref session-turn))
+    bool))
+
+(defn starts-turn? (event turn)
+  (match (:kind turn)
+    (work (= (:kind event) (str "item-claimed")))
+    (fix (and (= (:kind event) (str "item-advanced"))
+              (= (:status event)
+                 (some (str "fixing")))))
+    (_ (and (= (:kind event) (str "review-started"))
+            (= (:session event)
+               (some (clone (:session turn))))))))
 
 (defn with-step (steps step)
   (match step
@@ -191,25 +239,27 @@
 
 (type step-for
   (fn ((ref (vec stuck-session))
-       (ref (vec listed-session))
+       (ref session-view)
        (ref session-turn))
     (option session-step)))
 
-(defn step-for (previous listed turn)
-  (match (state-of listed turn)
+(defn step-for (previous view turn)
+  (match (state-of view turn)
     ((some state) (step-in-state previous turn state))
     (none (kept-record previous turn))))
 
 (type state-of
-  (fn ((ref (vec listed-session))
-       (ref session-turn))
+  (fn ((ref session-view) (ref session-turn))
     (option session-state)))
 
-(defn state-of (listed turn)
-  (map-some (find listed
-              (fn (session)
-                (= (:name session) (:session turn))))
+(defn state-of (view turn)
+  (map-some (find (:sessions view)
+              (fn (session) (turn-session? session view turn)))
             (fn (session) (clone (:state session)))))
+
+(defn turn-session? (session view turn)
+  (and (= (:name session) (:session turn))
+       (= (:repo session) (:repo view))))
 
 (type step-in-state
   (fn ((ref (vec stuck-session))
@@ -239,10 +289,20 @@
     session-step))
 
 (defn stuck-step (previous turn state)
-  (let (stuck (->stuck-turn :turn (clone turn) :state (clone state)))
-    (match (record-of previous turn)
-      (none (session-step/restart stuck 1))
-      ((some record) (next-stuck-step record stuck)))))
+  (match (record-of previous turn)
+    (none (session-step/restart (stuck-turn-of turn state (vec)) 1))
+    ((some record) (next-stuck-step record state))))
+
+(type stuck-turn-of
+  (fn ((ref session-turn)
+       (ref session-state)
+       (vec string))
+    stuck-turn))
+
+(defn stuck-turn-of (turn state unsent)
+  (->stuck-turn :turn (clone turn)
+                :state (clone state)
+                :unsent unsent))
 
 (type record-of
   (fn ((ref (vec stuck-session))
@@ -254,21 +314,19 @@
               (fn (record) (= (:turn record) turn)))
             (fn (record) (clone record))))
 
-(defn next-stuck-step (record stuck)
-  (match (:standing record)
-    ((restarted count) (restart-or-give-up stuck count))
-    ((given-up sent) (given-up-step record stuck sent))))
+(type next-stuck-step
+  (fn ((ref stuck-session) (ref session-state))
+    session-step))
 
-(defn given-up-step (record stuck sent)
-  (match sent
-    (delivered (session-step/keep (clone record)))
-    (undelivered (session-step/retell stuck))))
+(defn next-stuck-step (record state)
+  (let (stuck (stuck-turn-of (:turn record)
+                             state
+                             (clone (:unsent record))))
+    (match (:standing record)
+      ((restarted count) (restart-or-give-up stuck count))
+      (given-up (session-step/keep (clone record))))))
 
 (defn restart-or-give-up (stuck count)
   (if (< count max-restarts)
     (session-step/restart stuck (inc count))
     (session-step/give-up stuck)))
-
-(defn required-object (value key)
-  (map-err (required-field value key key)
-           field-error->message))

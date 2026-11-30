@@ -1,8 +1,13 @@
 (use controller/factory read-factory)
-(use controller/json parse-json)
 
-(use controller/manager list-command session-listed?
-                        start-command)
+(use controller/manager manager-start-request
+                        session-listed?)
+
+(use controller/process ->command)
+(use controller/runner runner-request)
+
+(use controller/runner-adapter command-for runner
+                               sessions-from-output)
 
 (use factory/json factory->json)
 (use factory/roles roles)
@@ -12,7 +17,8 @@
                                  prepare-manager-repo
                                  prepare-repo read-text
                                  run-controller stderr-text
-                                 write-fakes write-text)
+                                 write-fakes write-script
+                                 write-text)
 
 (use fixtures/fake-factory fake-factory)
 
@@ -88,35 +94,46 @@
                                                                         "/repo")))))))))
 
 (deftest a-listed-session-name-is-listed
-  (assert (session-listed? (unwrap-ok (parse-json (as-str listed-manager)))
+  (assert (session-listed? (unwrap-ok (sessions-from-output (as-str
+                                                              listed-manager)))
                            "fake-manager")))
 
 (deftest an-unlisted-session-name-is-not-listed
-  (assert (not (session-listed? (unwrap-ok (parse-json (as-str listed-manager)))
+  (assert (not (session-listed? (unwrap-ok (sessions-from-output (as-str listed-manager)))
                                 "other-manager"))))
 
 (deftest a-document-without-sessions-lists-no-session
-  (assert (not (session-listed? (unwrap-ok (parse-json "{}"))
+  (assert (not (session-listed? (unwrap-ok (sessions-from-output "{}"))
                                 "fake-manager"))))
 
-(deftest list-command-asks-ringleader-for-json
-  (assert (= (:args (list-command))
-             (vec (str "list") (str "--json")))))
+(deftest a-list-sessions-request-asks-ringleader-for-json
+  (assert (= (command-for runner/ringleader runner-request/list-sessions)
+             (ok (->command :program (str "ringleader")
+                            :args (vec (str "list") (str "--json"))
+                            :label (str "ringleader list --json"))))))
 
-(deftest start-command-starts-the-manager-in-the-main-checkout
+(deftest the-manager-start-request-starts-in-the-main-checkout
   (let (config (manager-config "manager-start-command")
-        role (unwrap (clone (:manager-role config))))
-    (assert (= (:args (start-command "/repo" config role "the brief"))
-               (vec (str "new")
-                    (str "--name")
-                    (str "fake-manager")
-                    (str "--repo")
-                    (str "/repo")
-                    (str "--agent")
-                    (str "fake-manager-agent")
-                    (str "--main-checkout")
-                    (str "--prompt")
-                    (str "the brief"))))))
+        role (unwrap (clone (:manager-role config)))
+        request (manager-start-request "/repo" config role "the brief"))
+    (assert (= (command-for runner/ringleader
+                            (runner-request/start-in-main-checkout request))
+               (ok (->command :program (str "ringleader")
+                              :args (vec (str "new")
+                                         (str "--name")
+                                         (str "fake-manager")
+                                         (str "--repo")
+                                         (str "/repo")
+                                         (str "--agent")
+                                         (str "fake-manager-agent")
+                                         (str "--main-checkout")
+                                         (str "--prompt")
+                                         (str "the brief"))
+                              :label (str "ringleader new --name fake-manager"
+                                          " --repo /repo"
+                                          " --agent fake-manager-agent"
+                                          " --main-checkout"
+                                          " --prompt <filled brief>")))))))
 
 (deftest starts-a-missing-manager-with-its-filled-brief
   (let (root (unwrap-ok (setup "manager-missing"))
@@ -161,3 +178,16 @@
     (let (output (unwrap-ok (run root)))
       (assert (= (exit-code output) 1))
       (assert (contains? (stderr-text output) "no such agent")))))
+
+(deftest stops-when-the-manager-role-names-an-unknown-agent
+  (let (root (unwrap-ok (setup "manager-unknown-agent")))
+    (unwrap-ok (write-script (str root "/bin/ringleader")
+                             (str "#!/bin/sh\n"
+                                  "printf '%s' '{\"result\":{\"agents\":"
+                                  "[{\"name\":\"fake-agent\"},"
+                                  "{\"name\":\"fake-reviewer-agent\"}]}}'\n")))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "manager"))
+      (assert (contains? (stderr-text output) "fake-manager-agent"))
+      (assert (not (contains? (sequence-text root) "ringleader new"))))))
