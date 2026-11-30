@@ -127,7 +127,7 @@
     "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
     "case \"$1 $2\" in\n"
     "  \"item list\") printf 'rmap %s\\n' \"$*\" >> \"$root/list-calls\" ;;\n"
-    "  \"log --item\"|\"roadmap set\"|\"export \") ;;\n"
+    "  \"log --item\"|\"roadmap set\"|\"list --json\"|\"export \") ;;\n"
     "  *) printf 'rmap %s\\n' \"$*\" >> \"$root/sequence\" ;;\n"
     "esac\n" "case \"$1\" in\n" "  roadmap)\n"
     "    printf 'rmap %s\\n' \"$*\" >> \"$root/max-active-commands\"\n"
@@ -155,9 +155,20 @@
     "    printf '%s' \"$count\" > \"$root/counter\"\n"
     "    if [ [STOP_AFTER] -gt 0 ] && [ \"$count\" -ge [STOP_AFTER] ]; then\n"
     "      printf 'poll limit\\n' >&2\n" "      exit 7\n"
-    "    fi\n" "    cat \"$root/next.json\"\n" "    ;;\n"
-    "  ready) cat \"$root/ready.json\" ;;\n" "  item)\n"
-    "    case \"$2\" in\n" "      list)\n"
+    "    fi\n"
+    "    if [ \"$count\" -ge 2 ] && [ -f \"$root/later-next.json\" ]; then\n"
+    "      cat \"$root/later-next.json\"\n" "    else\n"
+    "      cat \"$root/next.json\"\n" "    fi\n" "    ;;\n"
+    "  ready) cat \"$root/ready.json\" ;;\n" "  list)\n"
+    "    max_active=null\n"
+    "    if [ -f \"$root/stored-max-active\" ]; then\n"
+    "      max_active=$(cat \"$root/stored-max-active\")\n"
+    "    fi\n"
+    "    printf '{\"roadmaps\":[{\"created_at\":\"2026-11-30T08:34:50.491Z\",'\n"
+    "    printf '\"id\":\"rm-9bd5\",\"manager\":\"m\",\"max_active\":%s,' \"$max_active\"\n"
+    "    printf '\"name\":\"fake-roadmap\",\"status\":\"active\"}],\"schema_version\":4}'\n"
+    "    ;;\n" "  item)\n" "    case \"$2\" in\n"
+    "      list)\n"
     "        calls=$(wc -l < \"$root/list-calls\")\n"
     "        if [ [LIST_EXIT] -ne 0 ] && [ \"$calls\" -ge [LIST_FAIL_FROM] ]; then\n"
     "          printf '%s\\n' '[LIST_ERROR]' >&2\n"
@@ -199,12 +210,22 @@
     "      printf '%s\\n' '[REVIEW_ERROR]' >&2\n"
     "      exit [REVIEW_EXIT]\n" "    fi\n" "    ;;\n"
     "  ruling) cat \"$root/rulings.json\" ;;\n"
-    "  export)\n"
-    "    if [ -f \"$root/export.json\" ]; then\n"
+    "  export)\n" "    exports=0\n"
+    "    if [ -f \"$root/export-count\" ]; then exports=$(cat \"$root/export-count\"); fi\n"
+    "    exports=$((exports + 1))\n"
+    "    printf '%s' \"$exports\" > \"$root/export-count\"\n"
+    "    if [ -f \"$root/export-$exports.json\" ]; then\n"
+    "      cat \"$root/export-$exports.json\"\n"
+    "    elif [ -f \"$root/export.json\" ]; then\n"
     "      cat \"$root/export.json\"\n" "    else\n"
     "      printf '{\"items\":[],\"sessions\":[]}'\n"
-    "    fi\n" "    ;;\n" "  session) ;;\n" "esac\n"
-    "exit 0\n"))
+    "    fi\n" "    ;;\n" "  session) ;;\n" "  decision)\n"
+    "    case \"$2\" in\n"
+    "      list) cat \"$root/decisions.json\" ;;\n"
+    "      propose)\n"
+    "        cat > \"$root/proposed-decision.json\"\n"
+    "        cat \"$root/propose.json\"\n" "        ;;\n"
+    "    esac\n" "    ;;\n" "esac\n" "exit 0\n"))
 
 (def ringleader-script
   (str
@@ -256,7 +277,9 @@
     "elif [ \"$1 $2\" = \"repo list\" ]; then\n"
     "  repo=$(cd \"$root/repo\" && pwd -P)\n"
     "  if [ -f \"$root/repos.json\" ]; then cat \"$root/repos.json\"; exit 0; fi\n"
-    "  printf '{\"schema_version\":1,\"result\":{\"repos\":[{\"name\":\"kogworks\",\"path\":\"%s\",\"source\":\"scan\",\"base_branch\":null}]}}' \"$repo\"\n"
+    "  name=kogworks\n"
+    "  if [ -f \"$root/repo-name\" ]; then name=$(cat \"$root/repo-name\"); fi\n"
+    "  printf '{\"schema_version\":1,\"result\":{\"repos\":[{\"name\":\"%s\",\"path\":\"%s\",\"source\":\"scan\",\"base_branch\":null}]}}' \"$name\" \"$repo\"\n"
     "elif [ \"$1\" = \"restart\" ]; then\n"
     "  printf 'ringleader restart %s\\n' \"$2\" >> \"$root/sequence\"\n"
     "  if [ [RESTART_EXIT] -ne 0 ]; then\n"
@@ -453,12 +476,15 @@
 
 (defstruct fake-settings
   :next-json string
+  :later-next-json string
   :next-signal string
   :ready-json string
   :items-json string
   :log-json string
   :item-json string
   :item-later-json string
+  :decisions-json string
+  :propose-json string
   :rulings-json string
   :stop-after int
   :claim-exit int
@@ -516,12 +542,16 @@
 
 (defn default-settings (next-json ready-json)
   (->fake-settings :next-json next-json
+                   :later-next-json (str)
                    :next-signal (str)
                    :ready-json ready-json
                    :items-json (str "{\"items\":[]}")
                    :log-json (clone unexpired-merge-log)
                    :item-json (clone dispatch-item-json)
                    :item-later-json (str)
+                   :decisions-json (str
+                                     "{\"decisions\":[],\"schema_version\":4}")
+                   :propose-json (str)
                    :rulings-json (str "{\"rulings\":[]}")
                    :stop-after 0
                    :claim-exit 0
@@ -760,13 +790,27 @@
                           (as-str (:log-json settings)))
             _ (write-text (as-str (str root "/item.json"))
                           (as-str (:item-json settings)))
+            _ (write-text (as-str (str root "/decisions.json"))
+                          (as-str (:decisions-json settings)))
+            _ (write-text (as-str (str root "/propose.json"))
+                          (as-str (:propose-json settings)))
             _ (write-text (as-str (str root "/rulings.json"))
                           (as-str (:rulings-json settings)))
             _ (write-text (as-str (str root "/view.json"))
                           (as-str (:view-json settings)))
             _ (write-text (as-str (str root "/later-view.json"))
                           (as-str (:later-view-json settings))))
-    (write-later-item root settings)))
+    (write-later-files root settings)))
+
+(defn write-later-files (root settings)
+  (let-try (_ (write-later-item root settings))
+    (write-later-next root settings)))
+
+(defn write-later-next (root settings)
+  (if (empty? (:later-next-json settings))
+    (ok (do))
+    (write-text (as-str (str root "/later-next.json"))
+                (as-str (:later-next-json settings)))))
 
 (defn write-later-item (root settings)
   (if (empty? (:item-later-json settings))

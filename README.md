@@ -56,15 +56,35 @@ On each pass, the controller reads every build in `merging` once. When GitHub re
 
 ## Session cleanup
 
-When the controller starts, it deletes the runner sessions of each `merged`, `accepted` or `dropped` item of its roadmap. It reads the sessions from `rmap export`. It waits `--keep-sessions` seconds after the close time rmap recorded, 600 by default. A person can attach to a session during that wait. The controller deletes only a session that the runner still lists. It passes `--force` for a review session and never for a worker session.
+The controller deletes runner sessions at each session check, at start and then once every `--session-check` seconds. It reads the sessions from `rmap export`. It uses the listing of the session check and makes no listing of its own. It deletes only a session that the runner still lists in this repo.
+
+The controller deletes these sessions:
+
+| Session | Grace time starts at |
+| --- | --- |
+| Each session of a `merged`, `accepted` or `dropped` item of its roadmap | The close time rmap recorded |
+| Each review session of an open item that a later review session replaced | The `started_at` of the later review session |
+
+It waits `--keep-sessions` seconds after the grace time starts, 600 by default. A person can attach to a session during that wait. The grace time comes from rmap, so it holds across a restart. The controller passes `--force` for a review session and never for a worker session.
 
 The controller keeps these sessions:
 
 - the manager session
-- every session of an open item
+- the worker session of an open item
+- the latest review session of an open item
 - every session rmap did not record for an item of the roadmap
 
-If the runner refuses a delete, the controller keeps the session and keeps running. It sends the manager one message that names the session.
+If the runner refuses a delete, the controller keeps the session for the rest of the run and keeps running. It sends the manager one message that names the session. If the controller cannot read `rmap export`, it sends the manager one message and keeps running. It sends no further message until a check reads the export again.
+
+## Design-review stop
+
+The factory's design-review limit caps the design reviews of a build that ask for changes. `:design-review-limit` sets the limit, which is 3 by default. At the limit, the controller starts no further design reviewer for the build. It raises one rmap decision for the owner instead. The decision names the build, the rounds and the latest design review that asked for changes. It offers three options:
+
+1. Accept the remaining findings as follow-ups. The controller then merges the build on its next merge action.
+2. Run one more design round. The controller then starts one more design reviewer. If that review asks for changes, the controller raises a new decision.
+3. Drop the build.
+
+Until the owner accepts option 1 or 2, the controller holds the build and never merges it.
 
 ## Stuck sessions
 

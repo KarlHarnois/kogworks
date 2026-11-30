@@ -8,13 +8,20 @@
 
 (use controller/failure ->action-failure
                         ->session-start-failure
-                        controller-error runner-failure)
+                        command-effect controller-error
+                        runner-failure)
+
+(use controller/design-decision raise-stop read-stop-answer)
+
+(use controller/design-stop ->design-stop at-limit?
+                            design-step design-step-for
+                            design-stop)
 
 (use controller/factory factory-config role)
 
 (use controller/item criteria->text design-approval
-                     item-detail item-error->message
-                     parse-item-detail)
+                     design-review item-detail
+                     item-error->message parse-item-detail)
 
 (use controller/json json-error->message parse-json)
 
@@ -28,16 +35,29 @@
 (use controller/runner ->start-request runner-request)
 (use controller/session abandon-command failed-start-detail)
 
-(export design-review-gate review-mode review-mode->text
-        start-review started-review)
+(export design-gate design-review-gate raised-stop
+        review-mode review-mode->text start-review
+        started-review)
 
 (defenum review-mode
   review
   verify
   design)
 
+(defenum design-gate
+  merge
+  (started started-review)
+  (raised raised-stop)
+  held)
+
 (defstruct started-review
   :session string
+  :detail item-detail)
+
+(defstruct raised-stop
+  :decision string
+  :stop design-stop
+  :latest design-review
   :detail item-detail)
 
 (defn review-mode->text (mode)
@@ -53,28 +73,89 @@
                              (:reviewer config)
                              detail))))
 
+(type design-review-gate
+  (fn ((ref str)
+       (ref factory-config)
+       (ref string)
+       (ref role))
+    (result design-gate controller-error)))
+
 (defn design-review-gate (repo config item role)
   (match (show-item repo review-mode/design item)
     ((err failure) (err failure))
     ((ok detail)
-     (approved-or-started repo config item role detail))))
+     (approved-or-stopped repo config item role detail))))
 
-(defn approved-or-started (repo config item role detail)
+(defn approved-or-stopped (repo config item role detail)
   (match (:design-approval detail)
-    (design-approval/design-approved (ok none))
+    (design-approval/design-approved (ok design-gate/merge))
     (design-approval/design-missing
-      (match (start-review-with-role repo config item
-                                     review-mode/design role
-                                     detail)
-        ((ok started) (ok (some started)))
-        ((err failure) (err failure))))))
+      (stop-checked-gate repo config item role detail))))
+
+(defn stop-checked-gate (repo config item role detail)
+  (let (stop (design-stop-of config item detail))
+    (match (stop-answer-at-limit repo stop)
+      ((err failure) (err failure))
+      ((ok answer)
+       (gate-for-step repo config item role detail stop
+                      (design-step-for stop answer))))))
+
+(type design-stop-of
+  (fn ((ref factory-config)
+       (ref string)
+       (ref item-detail))
+    design-stop))
+
+(defn design-stop-of (config item detail)
+  (->design-stop :item (clone item)
+                 :head (clone (:head detail))
+                 :limit (clone (:design-review-limit config))
+                 :changes (clone (:design-changes detail))))
+
+(defn stop-answer-at-limit (repo stop)
+  (if (at-limit? stop)
+    (read-stop-answer repo stop)
+    (ok none)))
+
+(type gate-for-step
+  (fn ((ref str)
+       (ref factory-config)
+       (ref string)
+       (ref role)
+       (ref item-detail)
+       (ref design-stop)
+       design-step)
+    (result design-gate controller-error)))
+
+(defn gate-for-step (repo config item role detail stop step)
+  (match step
+    (review (design-review-started repo config item role detail))
+    (merge (ok design-gate/merge))
+    (hold (ok design-gate/held))
+    ((raise latest)
+     (stop-raised repo config detail stop latest))))
+
+(defn design-review-started (repo config item role detail)
+  (map-ok (start-review-with-role repo config item
+                                  review-mode/design role
+                                  (clone detail))
+          (fn (started) (design-gate/started started))))
+
+(defn stop-raised (repo config detail stop latest)
+  (map-ok (raise-stop repo (:roadmap config) stop latest)
+    (fn (decision)
+      (design-gate/raised (->raised-stop :decision decision
+                                         :stop (clone stop)
+                                         :latest (clone latest)
+                                         :detail (clone detail))))))
 
 (defn show-item (repo mode item)
   (let (command (show-command item))
     (let (outcome (execute repo command))
       (if (successful? outcome)
         (parse-item-output mode item command (:stdout outcome))
-        (err (command-failure mode item command outcome))))))
+        (err (command-failure mode item command outcome
+                              command-effect/no-ledger-change))))))
 
 (defn parse-item-output (mode item command text)
   (match (parse-json (as-str text))
@@ -210,7 +291,8 @@
         (start-reviewer repo runner item mode role
                         (clone detail)
                         session prompt)
-        (err (command-failure mode item start outcome))))))
+        (err (command-failure mode item start outcome
+                              command-effect/ledger-change))))))
 
 (type start-reviewer
   (fn ((ref str)
@@ -245,7 +327,8 @@
 (defn start-failure (mode item session start outcome end-outcome)
   (controller-error/start-failed
     (->session-start-failure
-      :failure (->action-failure :action (review-mode->text mode)
+      :failure (->action-failure :effect command-effect/no-ledger-change
+                                 :action (review-mode->text mode)
                                  :item (clone item)
                                  :command (clone (:label start))
                                  :code (:code outcome)
@@ -253,8 +336,9 @@
                                                               end-outcome))
       :session (clone session))))
 
-(defn command-failure (mode item command outcome)
+(defn command-failure (mode item command outcome effect)
   (controller-error/command-failed (->action-failure
+                                     :effect effect
                                      :action (review-mode->text mode)
                                      :item (clone item)
                                      :command (clone (:label command))
@@ -263,7 +347,8 @@
 
 (defn invalid-item-output (mode item command reason)
   (controller-error/command-failed
-    (->action-failure :action (review-mode->text mode)
+    (->action-failure :effect command-effect/no-ledger-change
+                      :action (review-mode->text mode)
                       :item (clone item)
                       :command (clone (:label command))
                       :code 0
