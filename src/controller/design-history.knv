@@ -1,0 +1,230 @@
+(module
+  "Gathers the findings file of a design review and, for a repeat design review, the last design-reviewed head, the earlier design findings and the item rulings.")
+
+(use controller/failure ->action-failure controller-error)
+
+(use controller/fields field-error field-error->message
+                       required-text)
+
+(use controller/item item-detail)
+
+(use controller/json json json-array json-error->message
+                     json-field parse-json)
+
+(use controller/process ->command command-detail execute
+                        join-path read-text-file
+                        successful?)
+
+(export ->design-history ->design-scope design-history
+        design-round design-scope design-scope-for)
+
+(def review-action (str "review"))
+
+(def no-findings-text
+  (str "No design problem was recorded for this head."))
+
+(def no-rulings-text (str "No ruling on this item."))
+
+(defstruct design-scope
+  :findings-file string
+  :round design-round)
+
+(defenum design-round
+  first
+  (repeat design-history))
+
+(defstruct design-history
+  :last-head string
+  :findings string
+  :rulings string)
+
+(defstruct ruling
+  :id string
+  :question string
+  :choice string
+  :reason string)
+
+(defenum rulings-error
+  (field field-error)
+  (non-array-rulings string))
+
+(type design-scope-for
+  (fn ((ref str)
+       (ref string)
+       (ref item-detail))
+    (result design-scope controller-error)))
+
+(defn design-scope-for (repo item detail)
+  (let-try (directory (findings-directory repo item)
+            round (design-round-for repo item detail directory))
+    (ok (->design-scope :findings-file (findings-file directory (:head detail))
+                        :round round))))
+
+(defn findings-directory (repo item)
+  (let (command (common-dir-command))
+    (let (outcome (execute repo command))
+      (if (successful? outcome)
+        (ok (join-path (trim (as-str (:stdout outcome)))
+                       (as-str (str "kogworks/design-findings/" item))))
+        (err (command-failure item command outcome))))))
+
+(defn design-round-for (repo item detail directory)
+  (match (last (:design-reviews detail))
+    (none (ok design-round/first))
+    ((some latest)
+     (repeat-round repo item detail directory
+                   (clone (:head latest))))))
+
+(defn repeat-round (repo item detail directory last-head)
+  (let-try (rulings (item-rulings repo item))
+    (ok (design-round/repeat (->design-history
+                               :last-head last-head
+                               :findings (earlier-findings directory detail)
+                               :rulings rulings)))))
+
+(defn earlier-findings (directory detail)
+  (-> (:design-reviews detail)
+      (map (fn (review)
+             (review-findings directory
+                              (:reviewer review)
+                              (:head review))))
+      collect
+      (join "\n\n")))
+
+(defn review-findings (directory reviewer head)
+  (str "#### Design review `" reviewer "` at `" head "`\n\n"
+       (recorded-findings (findings-file directory head))))
+
+(defn recorded-findings (path)
+  (match (read-text-file (as-str path))
+    ((ok text) (str (trim (as-str text))))
+    ((err _) (clone no-findings-text))))
+
+(defn findings-file (directory head)
+  (join-path (as-str directory)
+             (as-str (str head ".md"))))
+
+(defn item-rulings (repo item)
+  (let (command (rulings-command item))
+    (let (outcome (execute repo command))
+      (if (successful? outcome)
+        (rulings-from-output item command (:stdout outcome))
+        (err (command-failure item command outcome))))))
+
+(defn rulings-from-output (item command text)
+  (match (parse-json (as-str text))
+    ((err failure)
+     (err (invalid-rulings item command (json-error->message failure))))
+    ((ok document)
+     (rulings-from-document item command document))))
+
+(defn rulings-from-document (item command document)
+  (match (parse-rulings document)
+    ((ok rulings) (ok (rulings->text rulings)))
+    ((err failure)
+     (err (invalid-rulings item command
+                           (rulings-error->message failure))))))
+
+(type parse-rulings
+  (fn ((ref json))
+    (result (vec ruling) rulings-error)))
+
+(defn parse-rulings (document)
+  (match (json-field document "rulings")
+    (none (err (rulings-error/non-array-rulings (str "rulings"))))
+    ((some found) (rulings-array found))))
+
+(defn rulings-array (found)
+  (match (json-array found)
+    (none (err (rulings-error/non-array-rulings (str "rulings"))))
+    ((some entries) (parsed-rulings entries 0 (vec)))))
+
+(type parsed-rulings
+  (fn ((ref (vec json)) int (vec ruling))
+    (result (vec ruling) rulings-error)))
+
+(defn parsed-rulings (entries index rulings)
+  (if (>= index (len entries))
+    (ok rulings)
+    (let-try (found (parse-ruling (at entries index) index))
+      (parsed-rulings entries
+                      (inc index)
+                      (with-ruling! rulings found)))))
+
+(type parse-ruling
+  (fn ((ref json) int)
+    (result ruling rulings-error)))
+
+(defn parse-ruling (entry index)
+  (let (path (str "rulings[" index "]"))
+    (let-try (id (required-text entry "id" (as-str (str path ".id")))
+              question (required-text entry "question"
+                                      (as-str (str path ".question")))
+              choice (required-text entry "choice"
+                                    (as-str (str path ".choice")))
+              reason (required-text entry "reason"
+                                    (as-str (str path ".reason"))))
+      (ok (->ruling :id id
+                    :question question
+                    :choice choice
+                    :reason reason)))))
+
+(defn with-ruling! (rulings found)
+  (do (push! rulings found) rulings))
+
+(type rulings->text
+  (fn ((ref (vec ruling))) string))
+
+(defn rulings->text (rulings)
+  (if (empty? rulings)
+    (clone no-rulings-text)
+    (join (collect (map rulings ruling->line)) "\n")))
+
+(defn ruling->line (found)
+  (str "- `"
+       (:id found)
+       "`: "
+       (:question found)
+       " Choice: "
+       (:choice found)
+       " Reason: "
+       (:reason found)))
+
+(defn rulings-error->message (failure)
+  (match failure
+    ((field cause) (field-error->message cause))
+    ((non-array-rulings path)
+     (str "`" path "` is not an array"))))
+
+(defn invalid-rulings (item command reason)
+  (controller-error/command-failed
+    (->action-failure :action (clone review-action)
+                      :item (clone item)
+                      :command (clone (:label command))
+                      :code 0
+                      :detail (str "invalid rulings JSON: " reason))))
+
+(defn command-failure (item command outcome)
+  (controller-error/command-failed (->action-failure
+                                     :action (clone review-action)
+                                     :item (clone item)
+                                     :command (clone (:label command))
+                                     :code (:code outcome)
+                                     :detail (command-detail outcome))))
+
+(defn common-dir-command ()
+  (->command :program (str "git")
+             :args (vec (str "rev-parse")
+                        (str "--path-format=absolute")
+                        (str "--git-common-dir"))
+             :label (str "git rev-parse --path-format=absolute "
+                         "--git-common-dir")))
+
+(defn rulings-command (item)
+  (->command :program (str "rmap")
+             :args (vec (str "ruling")
+                        (str "list")
+                        (str "--item")
+                        (clone item)
+                        (str "--json"))
+             :label (str "rmap ruling list --item " item " --json")))
