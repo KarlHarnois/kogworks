@@ -1,5 +1,5 @@
 (module
-  "Builds the waiting line for an item whose next action waits on the manager or the user.")
+  "Builds the waiting line for an item or a decision whose next action waits on the manager or the user.")
 
 (use controller/log ->item-line item-line log-status
                     send-outcome stage-state sub-line track)
@@ -10,31 +10,57 @@
 (use controller/rules action-kind action-kind->text
                       item-kind line-detail)
 
-(export ->item-notice item-notice notice-line)
+(export ->waiting-notice notice-line notice-subject
+        waiting-notice)
 
-(defstruct item-notice
-  :id string
-  :detail line-detail
+(defstruct waiting-notice
+  :subject notice-subject
   :kind action-kind
   :owner owner
   :manager string
   :send send-outcome)
 
+(defenum notice-subject
+  (item string line-detail)
+  (decision string string))
+
 (type notice-line
-  (fn (string (ref item-notice)) item-line))
+  (fn (string (ref waiting-notice)) item-line))
 
 (defn notice-line (time notice)
   (->item-line :time (str time)
-               :id (clone (:id notice))
+               :id (subject-id (:subject notice))
                :track (notice-track notice)
                :status log-status/waiting
-               :title (clone (:title (:detail notice)))
+               :title (subject-title (:subject notice))
                :sub-lines (vec (owner-sub-line notice))))
 
+(defn subject-id (subject)
+  (match subject
+    ((item id _) (clone id))
+    ((decision id _) (clone id))))
+
+(defn subject-title (subject)
+  (match subject
+    ((item _ detail) (clone (:title detail)))
+    ((decision _ title) (clone title))))
+
 (defn notice-track (notice)
-  (let (status (:status (:detail notice)))
-    (match (:kind (:detail notice))
-      (build (build-track status (:kind notice)))
+  (match (:subject notice)
+    ((item _ detail) (item-track detail (:kind notice)))
+    ((decision _ _) (raise-decide-track (:owner notice)))))
+
+(defn raise-decide-track (owner)
+  (match owner
+    (manager (track/raise-decide-track stage-state/active
+                                       stage-state/waiting))
+    (user (track/raise-decide-track stage-state/done
+                                    stage-state/active))))
+
+(defn item-track (detail kind)
+  (let (status (:status detail))
+    (match (:kind detail)
+      (build (build-track status kind))
       (_ (write-track status)))))
 
 (defn build-track (status kind)
@@ -67,14 +93,24 @@
     (_ (track/write-track stage-state/waiting stage-state/waiting))))
 
 (type owner-sub-line
-  (fn ((ref item-notice)) sub-line))
+  (fn ((ref waiting-notice)) sub-line))
 
 (defn owner-sub-line (notice)
   (match (:owner notice)
-    (manager (sub-line/asked-manager (action-words (:kind notice))
+    (manager (sub-line/asked-manager (manager-words notice)
                                      (clone (:manager notice))
                                      (clone (:send notice))))
-    (user (sub-line/asked-user (str "rmap item show " (:id notice))))))
+    (user (sub-line/asked-user (show-command (:subject notice))))))
+
+(defn manager-words (notice)
+  (match (:subject notice)
+    ((item _ _) (action-words (:kind notice)))
+    ((decision _ _) (str "raise"))))
+
+(defn show-command (subject)
+  (match subject
+    ((item id _) (str "rmap item show " id))
+    ((decision id _) (str "rmap decision show " id))))
 
 (defn action-words (kind)
   (join (collect (map (split (as-str (action-kind->text kind)) "-")
