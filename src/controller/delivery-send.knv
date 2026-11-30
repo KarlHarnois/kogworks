@@ -1,0 +1,151 @@
+(module
+  "Sends each due delivery notice to the manager session, records it with rmap notify, and prints its waiting line.")
+
+(use controller/delivery delivery delivery-id
+                         delivery-message notify-command
+                         read-command)
+
+(use controller/json json-field json-text parse-json)
+(use controller/log sub-line)
+(use controller/log-report print-delivery)
+
+(use controller/process command-detail execute outcome
+                        successful?)
+
+(use controller/runner ->send-request)
+(use controller/runner-adapter runner send-command-for)
+
+(export ->delivery-route deliver-notices delivery-route)
+
+(def no-longer-listed-code "delivery-not-listed")
+
+(defstruct delivery-route
+  :repo string
+  :runner runner
+  :remote (option string))
+
+(defenum delivery-outcome
+  recorded
+  already-read
+  unsent
+  (unrecorded string))
+
+(defenum delivery-run
+  sending
+  halted)
+
+(type deliver-notices
+  (fn ((ref delivery-route)
+       (ref (vec delivery)))
+    unit))
+
+(defn deliver-notices (route deliveries)
+  (do
+    (reduce deliveries delivery-run/sending
+      (fn (run delivery) (next-run route run delivery)))
+    (do)))
+
+(defn next-run (route run delivery)
+  (match run
+    (sending (run-after (deliver route delivery)))
+    (halted delivery-run/halted)))
+
+(defn run-after (outcome)
+  (match outcome
+    (unsent delivery-run/halted)
+    (_ delivery-run/sending)))
+
+(type deliver
+  (fn ((ref delivery-route) (ref delivery))
+    delivery-outcome))
+
+(defn deliver (route delivery)
+  (let (outcome (sent-outcome route delivery))
+    (print-outcome route delivery (ref outcome))
+    outcome))
+
+(type sent-outcome
+  (fn ((ref delivery-route) (ref delivery))
+    delivery-outcome))
+
+(defn sent-outcome (route delivery)
+  (if (successful? (send-notice route delivery))
+    (record-notice route delivery)
+    delivery-outcome/unsent))
+
+(type send-notice
+  (fn ((ref delivery-route) (ref delivery))
+    outcome))
+
+(defn send-notice (route delivery)
+  (let (request (->send-request :session (clone (:manager delivery))
+                                :message (delivery-message delivery)))
+    (execute (as-str (:repo route))
+             (send-command-for (:runner route) request))))
+
+(type record-notice
+  (fn ((ref delivery-route) (ref delivery))
+    delivery-outcome))
+
+(defn record-notice (route delivery)
+  (let (command (notify-command delivery)
+        outcome (execute (as-str (:repo route)) command))
+    (recorded-outcome command outcome)))
+
+(defn recorded-outcome (command outcome)
+  (cond
+    ((successful? outcome) delivery-outcome/recorded)
+    ((no-longer-listed? outcome) delivery-outcome/already-read)
+    (else (delivery-outcome/unrecorded (failure-text command outcome)))))
+
+(defn no-longer-listed? (outcome)
+  (= (refusal-code (:stdout outcome))
+     (some (str no-longer-listed-code))))
+
+(defn refusal-code (text)
+  (match (parse-json (as-str text))
+    ((ok document) (error-code document))
+    ((err _) none)))
+
+(defn error-code (document)
+  (-> (json-field document "error")
+      (then-some (fn (error) (json-field error "code")))
+      (then-some json-text)))
+
+(defn failure-text (command outcome)
+  (str "`"
+       (:label command)
+       "` exited "
+       (:code outcome)
+       ": "
+       (command-detail outcome)))
+
+(type print-outcome
+  (fn ((ref delivery-route)
+       (ref delivery)
+       (ref delivery-outcome))
+    unit))
+
+(defn print-outcome (route delivery outcome)
+  (print-delivery (:remote route)
+                  (delivery-id delivery)
+                  (unwrap-or (clone (:title delivery))
+                             (str))
+                  (outcome-sub-lines delivery outcome)))
+
+(type outcome-sub-lines
+  (fn ((ref delivery) (ref delivery-outcome))
+    (vec sub-line)))
+
+(defn outcome-sub-lines (delivery outcome)
+  (let (read (sub-line/next (read-command delivery))
+        manager (clone (:manager delivery)))
+    (match outcome
+      (recorded (vec read (sub-line/manager manager)))
+      (already-read (vec read (sub-line/manager manager)))
+      (unsent (vec read
+                   (sub-line/error (str "message to " manager " failed"))))
+      ((unrecorded failure)
+       (vec read
+            (sub-line/manager manager)
+            (sub-line/error (clone failure)))))))
