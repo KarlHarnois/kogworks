@@ -9,10 +9,9 @@
 (use controller/failure ->action-failure controller-error)
 (use controller/json json json-field json-text parse-json)
 
-(use controller/lifecycle advance-progress event-item-id
-                          event-line fixing-round-for
-                          last-review-of log-progress
-                          starting-progress)
+(use controller/lifecycle ->item-event event-item-id
+                          item-event log-progress
+                          report-events starting-progress)
 
 (use controller/log ->log-settings ->pr-summary
                     output-target render-controller-failure
@@ -159,64 +158,51 @@
   (match (parse-event-log text)
     ((err failure) (err (invalid-log command failure)))
     ((ok log)
-     (print-log-entries repo remote progress items log))))
+     (let (entries (wanted-entries progress log)
+           events (read-item-events repo items entries)
+           time (time-text)
+           report (report-events progress events (as-str time)))
+       (do
+         (print-item-lines remote (:lines report))
+         (ok (assoc (:progress report)
+                    :event-id (max (:event-id (:progress report))
+                                   (latest-id log)))))))))
 
-(type print-log-entries
-  (fn ((ref str)
-       (option string)
-       log-progress
-       (ref (vec log-item))
-       (ref event-log))
-    (result log-progress controller-error)))
+(type wanted-entries
+  (fn ((ref log-progress) (ref event-log))
+    (vec event-entry)))
 
-(defn print-log-entries (repo remote progress items log)
-  (let (entries (:entries log))
-    (loop (index 0
-           current progress)
-      (if (>= index (len entries))
-        (ok (assoc current
-                   :event-id (max (:event-id current) (latest-id log))))
-        (recur (inc index)
-               (process-entry repo
-                              (clone remote)
-                              current items
-                              (at entries index)))))))
-
-(defn process-entry (repo remote progress items entry)
-  (if (entry-wanted? progress entry)
-    (print-wanted-entry repo remote progress items entry)
-    progress))
+(defn wanted-entries (progress log)
+  (collect (map (filter (:entries log)
+                  (fn (entry) (entry-wanted? progress entry)))
+                (fn (entry) (clone entry)))))
 
 (defn entry-wanted? (progress entry)
   (and (> (:id entry) (:event-id progress))
        (= (:roadmap-id entry) (:roadmap-id progress))))
 
-(type print-wanted-entry
+(type read-item-events
   (fn ((ref str)
-       (option string)
-       log-progress
        (ref (vec log-item))
-       (ref event-entry))
-    log-progress))
+       (ref (vec event-entry)))
+    (vec item-event)))
 
-(defn print-wanted-entry (repo remote progress items entry)
-  (let (item (event-item-id (:change entry))
-        log-item (log-item-for repo items item)
-        last-review (last-review-of progress item)
-        fixing-round (fixing-round-for progress (:change entry))
-        line (event-line (time-text)
-                         last-review fixing-round
-                         (:change entry)
-                         log-item))
-    (do
-      (print-event-line remote line)
-      (advance-progress progress (:change entry) line))))
+(defn read-item-events (repo items entries)
+  (collect (map entries
+             (fn (entry)
+               (->item-event :change (clone (:change entry))
+                             :item (log-item-for repo items
+                                                 (event-item-id (:change
+                                                                  entry))))))))
 
-(defn print-event-line (remote line)
-  (match line
-    (none (do))
-    ((some item-line)
-     (print-lines (render-item (settings-for remote) item-line)))))
+(defn print-item-lines (remote lines)
+  (let (settings (settings-for remote))
+    (loop (index 0)
+      (if (>= index (len lines))
+        (do)
+        (do
+          (print-lines (render-item settings (clone (at lines index))))
+          (recur (inc index)))))))
 
 (defn log-item-for (repo items item)
   (match (find-item items item)
