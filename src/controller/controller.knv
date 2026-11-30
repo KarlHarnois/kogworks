@@ -7,11 +7,12 @@
 (use controller/dispatch dispatch)
 
 (use controller/failure ->action-failure ->failure-report
-                        controller-error error->message
-                        failure-report manager-message?)
+                        ->manager-contact controller-error
+                        error->message failure-report
+                        manager-contact manager-message?)
 
 (use controller/factory factory-config read-factory
-                        read-manager)
+                        read-manager read-runner)
 
 (use controller/json json-error->message parse-json)
 (use controller/log-lines log-action)
@@ -141,7 +142,8 @@
 (defn run-controller (repo settings mode)
   (match (read-factory repo)
     ((err failure)
-     (err (->failed-run :report (->failure-report :manager (read-manager repo)
+     (err (->failed-run :report (->failure-report :manager (read-manager-contact
+                                                             repo)
                                                   :error (controller-error/factory-failed
                                                            failure))
                         :merged 0)))
@@ -171,7 +173,7 @@
 (defn set-start-cap (repo config)
   (match (read-cap repo)
     ((err failure)
-     (err (->failure-report :manager (some (clone (:manager config)))
+     (err (->failure-report :manager (configured-manager config)
                             :error (controller-error/factory-failed failure))))
     ((ok cap) (run-set-cap repo config cap))))
 
@@ -180,7 +182,7 @@
         outcome (execute repo command))
     (if (successful? outcome)
       (ok (do))
-      (err (->failure-report :manager (some (clone (:manager config)))
+      (err (->failure-report :manager (configured-manager config)
                              :error (cap-command-failed command outcome))))))
 
 (defn cap-command-failed (command outcome)
@@ -206,7 +208,7 @@
        (do
          (print-start remote
                       (:roadmap config)
-                      (configured-manager config)
+                      (some (clone (:manager config)))
                       running)
          (run-controller-loop repo config settings mode
                               (->run-state :notices (vec) :merged 0))))
@@ -280,7 +282,7 @@
 (defn run-pass (repo settings notices)
   (match (read-factory repo)
     ((err failure)
-     (err (->failure-report :manager (read-manager repo)
+     (err (->failure-report :manager (read-manager-contact repo)
                             :error (controller-error/factory-failed failure))))
     ((ok config) (run-pass-with repo config settings notices))))
 
@@ -313,6 +315,7 @@
 (defn notice-route-of (repo config settings)
   (->notice-route :repo (str repo)
                   :manager (clone (:manager config))
+                  :runner (:runner config)
                   :clock (->notice-clock :now (whole-seconds (elapsed (:started settings)))
                                          :stall (:stall-seconds settings))))
 
@@ -331,7 +334,7 @@
 (type take-controller-action
   (fn ((ref str)
        (ref factory-config)
-       (option string)
+       (option manager-contact)
        (ref controller-settings)
        (ref item-action))
     (result pass-outcome failure-report)))
@@ -563,22 +566,35 @@
                     :error failure))
 
 (defn configured-manager (config)
-  (some (clone (:manager config))))
+  (some (->manager-contact :session (clone (:manager config))
+                           :runner (:runner config))))
+
+(defn read-manager-contact (repo)
+  (map-some (read-manager repo)
+    (fn (session)
+      (->manager-contact :session session
+                         :runner (read-runner repo)))))
 
 (defn messaged-manager (report)
   (if (manager-message? (:error report))
-    (clone (:manager report))
+    (manager-session (:manager report))
     none))
+
+(defn manager-session (manager)
+  (map-some (clone manager)
+    (fn (contact)
+      (clone (:session contact)))))
 
 (defn send-to-manager (repo manager message)
   (match manager
-    ((some name) (send-to-session repo name message))
+    ((some contact) (send-to-session repo contact message))
     (none (do))))
 
-(defn send-to-session (repo name message)
-  (let (request (->send-request :session (clone name)
+(defn send-to-session (repo contact message)
+  (let (request (->send-request :session (clone (:session contact))
                                 :message (clone message)))
-    (match (command-for (runner-request/send request))
+    (match (command-for (:runner contact)
+                        (runner-request/send request))
       ((err _) (do))
       ((ok command) (execute-ignoring-outcome repo command)))))
 
