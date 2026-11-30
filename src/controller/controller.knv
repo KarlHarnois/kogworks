@@ -67,20 +67,21 @@
                              merge-target)
 
 (use controller/merge-time read-clock)
+(use controller/notice ->notice-clock notice)
 
-(use controller/notice ->notice-clock notice
-                       waiting-actions)
-
-(use controller/notice-delivery ->notice-route send-notices)
+(use controller/notice-delivery ->notice-route notice-route
+                                send-notices)
 
 (use controller/process ->command canonical-path command
                         command-detail execute successful?)
 
 (use controller/remote read-remote)
+(use controller/approval-carry carry-approval carry-outcome)
 
 (use controller/review design-gate design-review-gate
-                       review-approval review-mode
-                       start-review)
+                       review-approval review-mode show-item
+                       start-review
+                       start-review-with-detail)
 
 (use controller/session-restart ->session-route
                                 read-session-view
@@ -741,9 +742,8 @@
 
 (defn run-pass-from (repo config settings notices lines merged checked)
   (let-try (now (pass-clock config))
-    (let (waiting (waiting-actions lines)
-          sent (send-notices (notice-route-of repo config settings)
-                             notices waiting)
+    (let (sent (send-notices (notice-route-of repo config settings)
+                             notices lines)
           manager (configured-manager config)
           delivered (deliver-due-notices repo config settings lines now))
       (with-notices (with-earlier-items
@@ -783,10 +783,17 @@
   (->held-output :items (collect (map (:sent-back merged) sent-back-log-item))
                  :last-line last-line/silent))
 
+(type notice-route-of
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings))
+    notice-route))
+
 (defn notice-route-of (repo config settings)
   (->notice-route :repo (str repo)
                   :manager (clone (:manager config))
                   :runner (:runner config)
+                  :remote (clone (:remote settings))
                   :clock (->notice-clock :now (elapsed-seconds settings)
                                          :stall (:stall-seconds settings))))
 
@@ -953,8 +960,7 @@
 
 (defn take-controller-action (repo config manager settings action)
   (match (:kind action)
-    (review (start-review-report repo config manager action
-                                 review-mode/review))
+    (review (carry-or-review repo config manager action))
     (verify (start-review-report repo config manager action
                                  review-mode/verify))
     (merge (start-merge-report repo config manager settings action))
@@ -1043,8 +1049,36 @@
     (conflict-resolution/updated none)
     ((handed-back back) (some (clone back)))))
 
+(defn carry-or-review (repo config manager action)
+  (match (show-item repo review-mode/review (:item action))
+    ((ok detail)
+     (carry-or-review-detail repo config manager action detail))
+    ((err failure)
+     (err (->failure-report :manager manager :error failure)))))
+
+(defn carry-or-review-detail (repo config manager action detail)
+  (match (carry-approval repo (:item action) (ref detail))
+    (carry-outcome/carried (ok (carried-progress)))
+    (carry-outcome/not-carried (review-report manager action
+                                              (start-review-with-detail
+                                                repo config
+                                                (:item action)
+                                                review-mode/review
+                                                detail)
+                                              review-mode/review))))
+
+(defn carried-progress ()
+  (->action-progress :outcome pass-outcome/dispatched
+                     :items (vec)
+                     :last-line last-line/silent))
+
 (defn start-review-report (repo config manager action mode)
-  (match (start-review repo config (:item action) mode)
+  (review-report manager action
+                 (start-review repo config (:item action) mode)
+                 mode))
+
+(defn review-report (manager action started mode)
+  (match started
     ((ok result)
      (started-review-progress (:item action) result mode))
     ((err failure)

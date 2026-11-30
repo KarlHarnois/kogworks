@@ -108,7 +108,7 @@ Below 110 columns the track shows only the glyphs, for example `✓▸○`, padd
 
 ### Status
 
-The status is at most 11 characters. It carries no SHA and no duration.
+The status is at most 11 characters, except `approval carried`. It carries no SHA and no duration.
 
 | Status | Kind | When | Style |
 |---|---|---|---|
@@ -121,9 +121,11 @@ The status is at most 11 characters. It carries no SHA and no duration.
 | `changes` | build | a review records the verdict `changes` | yellow |
 | `fixing (n)` | build | the item moves to `fixing`; `n` is the round that follows | gray |
 | `new head` | build | a new head is recorded during a review | yellow |
+| `approval carried` | build | rmap carries the approved head's verdicts to a new head that only merges the base cleanly | green |
 | `abandoned` | build | a review session ends with no verdict | yellow |
 | `waiting` | build | the build reaches the design-review limit and the controller raises a decision for the owner | yellow |
 | `waiting` | any | the controller starts a worker or reviewer session that ringleader does not list | yellow |
+| `waiting` | any | an action of the item first waits on the manager or the user | yellow |
 | `merging` | build | the item moves to `merging` | gray |
 | `merged #n` | build | the item closes as `merged`; `#n` is the pull request | `merged` green |
 | `reported` | research, design | the item moves to `reported` | gray |
@@ -161,6 +163,24 @@ A check run fails when it completes with the conclusion `FAILURE`, `TIMED_OUT`, 
 
 A hand back does not stop the controller, and the controller takes the next action of another item. An item with no worker session to message fails as `refused`. The mergeable state `UNKNOWN` is not a conflict: the build waits for the next pass.
 
+### Approval carry
+
+When `rmap next` asks for a review of a build, the controller first checks the new head. The check passes when the new head only merges the base branch cleanly into the approved head. The approved head is the head of the pull request's latest review, when that review approves. The controller runs `git fetch origin <base> <new head>` and then checks, with git, that:
+
+1. the new head has exactly two parents,
+2. one parent is the approved head,
+3. the other parent is on `origin/<base>`,
+4. `git merge-tree --write-tree` of the two parents gives the new head's tree.
+
+If every check holds, the controller runs `rmap pr carry` and starts no review. The carry's reason reads `the head only merges <base> cleanly into the approved head`. rmap records the carry, and the log prints `approval carried` from that rmap event. On the next pass, the approved build moves on to the merge.
+
+If the check fails, the controller starts the review as before and prints nothing for the carry. A failed git command or an rmap refusal of the carry counts as a failed check.
+
+```
+16:04:11  rm-35cb  build ✓ review ✓ merge ○  approval carried  Add kogworks check and remove the module and format commands
+          ╰─ carried      9f1c2ab to 4f5a6b7
+```
+
 ### Title
 
 The title is last on the line. It uses the default text color. It is cut with `…` to fit the terminal width, and never for any other reason.
@@ -189,14 +209,48 @@ Under `changes`:
 | Label | Value |
 |---|---|
 | `criterion <n>` | the reviewer's note, for each criterion with the verdict `failed` |
-| `criteria` | `all <n> met on this head`, when no criterion failed |
+| `criteria` | when no criterion failed: `all <n> met on this head` when every criterion has a met verdict on the reviewed head, otherwise `<m> of <n> met on this head, <k> without a verdict` |
 | `reviewer` | the review session and the review kind |
 
 Under `verifying`: one `criterion <n>` line reading `no verdict on this head` for each criterion without a verdict, then `reviewer`.
 
 Under `abandoned`: `session`, with the session that ended.
 
-Under `waiting`:
+Under `approval carried`: `carried`, reading `<approved head> to <new head>` with each head cut to 7 characters.
+
+Under `waiting` for an item whose action waits on the manager or the user, one sub-line names who must act:
+
+| Label | Value |
+|---|---|
+| `manager` | the action in words, then `· message sent to <manager session>` when the send succeeded, or `· message to <manager session> failed: <reason>` when it failed |
+| `user` | `rmap item show <id>`, the command the person runs next |
+
+```
+04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
+          ╰─ manager      send fixes · message sent to kw-manager
+```
+
+The controller sends the notice to the manager first, then prints this `waiting` line once with the result of the send, and prints no other text for that notice. `<reason>` is the last line of the error from the runner's send command, or `exit code <n>` when the command failed without printing anything. When an earlier send in the same pass failed, the controller does not try this one, and `<reason>` reads `an earlier message in this pass failed, so this one was not sent`.
+
+```
+04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
+          ╰─ manager      send fixes · message to kw-manager failed: the manager is not at its prompt
+```
+
+The `user` sub-line does not say whether the send succeeded. The text sent to the manager is unchanged. The line prints even when a `changes` line for the same item printed just before. A stall repeat, an undelivered message and a notice for a decision still print the bare notice text.
+
+The track follows the item's status in `rmap`:
+
+| Status in `rmap` | Track |
+|---|---|
+| `open` | every stage not reached |
+| `dispatched` | build active, or write active |
+| `in_review` | build done and review active; review sent back when the action is `send-fixes` |
+| `fixing` | build active and review sent back |
+| `merging` | build and review done, merge active |
+| `reported` | write done and accept active |
+
+Under `waiting` for a build that reaches the design-review limit:
 
 | Label | Value |
 |---|---|
@@ -403,6 +457,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 | Title, kind, criteria, verdicts, reviews | `rmap item show <id> --json`, fields `item`, `criterion_verdicts`, `pull_request.reviews` |
 | `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status, read at start and again at stop |
 | `<max>` in `<n>/<max> active` | `rmap list --json`, field `max_active` of the roadmap |
+| Status, kind and title on a `waiting` line for a notice | `rmap next --roadmap <name> --json`, fields `status`, `kind` and `title` of the item's line |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
 | Minutes of a running item in the alive line and the stop block | the `at` time of the event that set its status, against the wall clock |
 | The decision under `waiting` | `rmap decision propose --roadmap <roadmap> --item <build> --file - --json`, field `decision.id` |

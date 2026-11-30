@@ -18,11 +18,10 @@ The `controller` command runs `rmap`, `ringleader`, `gh` and `git` from the `PAT
 
 ## Factory
 
-A repository describes its factory in `.kogworks/factory.knv`. Each clause of the `roles` form names a role and its agent, and may name a skill and a brief:
+A repository describes its factory in `.kogworks/factory.knv`. Each clause of the `roles` form names a role and its agent, and may name a brief. The brief names the skills of the role:
 
 ```clojure
-(roles (worker :agent "opencode"
-               :skill "writing-knave")
+(roles (worker :agent "opencode")
        (reviewer :agent "opencode"
                  :brief "docs/reviewer-brief.md"))
 ```
@@ -55,6 +54,8 @@ Before a build moves to `merging`, the controller checks that the base branch ha
 You can stop the controller with Ctrl-C or SIGTERM at any moment. The controller prints the stop line alone and exits with 130 for SIGINT or 143 for SIGTERM. The next start reads each build in `merging` and continues from what GitHub and rmap show.
 
 On each pass, the controller reads every build in `merging` once. When GitHub reports a pull request ready, the controller runs `gh pr merge <n> --merge --match-head-commit <approved head>`. The controller merges at most one pull request in a pass. A pull request that is not ready waits for the next pass, up to `--merge-timeout`.
+
+If an approved build's new head only merges the base branch cleanly, the controller carries the approval to that head. The controller runs `rmap pr carry` and starts no review. A merge that resolves a conflict, or any other change, gets a review as before.
 
 [`docs/controller-log.md`](docs/controller-log.md) lists what the log prints for each merge state.
 
