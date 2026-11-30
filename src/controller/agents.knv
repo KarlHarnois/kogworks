@@ -21,9 +21,8 @@
   :role (option role))
 
 (defn check-agents (repo config)
-  (match (agents-command config)
-    ((err failure) (err failure))
-    ((ok command) (run-agent-check repo config command))))
+  (let-try (command (agents-command config))
+    (run-agent-check repo config command)))
 
 (defn agents-command (config)
   (map-err (command-for (:runner config) runner-request/list-agents)
@@ -48,8 +47,10 @@
     (check-roles config agents)))
 
 (defn check-roles (config agents)
-  (reduce (configured-roles config) (ok (do))
-    (fn (checked entry) (check-next checked entry agents))))
+  (match (first-unknown-agent (configured-roles config) agents 0)
+    (none (ok (do)))
+    ((some failure)
+     (err (controller-error/unknown-agent failure)))))
 
 (defn configured-roles (config)
   (vec (->configured-role :name role-name/manager
@@ -61,26 +62,30 @@
        (->configured-role :name role-name/design-reviewer
                           :role (clone (:design-reviewer config)))))
 
-(defn check-next (checked entry agents)
-  (match checked
-    ((err failure) (err failure))
-    ((ok _) (check-entry entry agents))))
+(defn first-unknown-agent (roles agents index)
+  (if (>= index (len roles))
+    none
+    (unknown-agent-or-next roles agents index)))
 
-(defn check-entry (entry agents)
+(defn unknown-agent-or-next (roles agents index)
+  (match (unknown-agent-of (at roles index) agents)
+    (none (first-unknown-agent roles agents (inc index)))
+    ((some failure) (some failure))))
+
+(defn unknown-agent-of (entry agents)
   (match (:role entry)
-    (none (ok (do)))
+    (none none)
     ((some role)
-     (check-role (:name entry)
-                 (as-str (:agent role))
-                 agents))))
+     (unknown-role-agent (:name entry)
+                         (as-str (:agent role))
+                         agents))))
 
-(defn check-role (name agent agents)
+(defn unknown-role-agent (name agent agents)
   (if (agent-known? agent agents)
-    (ok (do))
-    (err (controller-error/unknown-agent (->unknown-agent-failure :role (clone
-                                                                          name)
-                                                                  :agent (str agent)
-                                                                  :known (clone agents))))))
+    none
+    (some (->unknown-agent-failure :role (clone name)
+                                   :agent (str agent)
+                                   :known (clone agents)))))
 
 (type agent-known?
   (fn ((ref str) (ref (vec string))) bool))
