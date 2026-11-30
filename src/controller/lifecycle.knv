@@ -13,6 +13,13 @@
 (use controller/log-lines log-item)
 (use controller/merge-target merge-approval)
 (use controller/review review-mode)
+(use controller/review-evidence review-evidence)
+
+(use controller/review-reasons abandoned-reasons
+                               changes-reasons
+                               fixing-reasons
+                               verifying-reasons)
+
 (use controller/rules item-kind)
 
 (export ->item-event ->item-review ->log-progress
@@ -29,7 +36,8 @@
 (defstruct item-event
   :change lifecycle-change
   :item log-item
-  :read-error (option string))
+  :read-error (option string)
+  :evidence (result review-evidence string))
 
 (defstruct event-report
   :lines (vec item-line)
@@ -163,8 +171,39 @@
                          (:item event)))
     (->event-report
       :lines (add-line (clone (:lines report))
-                       (with-read-error (clone line) (:read-error event)))
+                       (with-read-error (with-reasons line event)
+                                        (:read-error event)))
       :progress (advance-progress (clone progress) change (:item event)))))
+
+(type with-reasons
+  (fn ((option item-line) (ref item-event))
+    (option item-line)))
+
+(defn with-reasons (line event)
+  (match line
+    (none none)
+    ((some found)
+     (some (assoc found
+                  :sub-lines (line-reasons (:status found) event))))))
+
+(defn line-reasons (status event)
+  (match status
+    (log-status/changes (evidence-reasons event changes-reasons))
+    (verifying (evidence-reasons event verifying-reasons))
+    ((fixing _) (evidence-reasons event fixing-reasons))
+    (abandoned (change-reasons (:change event)))
+    (_ (vec))))
+
+(defn evidence-reasons (event reasons)
+  (match (:evidence event)
+    ((ok evidence) (reasons evidence))
+    ((err message) (vec (sub-line/error (clone message))))))
+
+(defn change-reasons (change)
+  (match change
+    ((lifecycle-change/abandoned _ session)
+     (abandoned-reasons session))
+    (_ (vec))))
 
 (type with-read-error
   (fn ((option item-line)
@@ -348,6 +387,9 @@
                                                                               progress))
                                                                      item)))
     (merging progress)))
+
+(type advance-review
+  (fn (log-progress (ref lifecycle-change)) log-progress))
 
 (defn advance-review (progress change)
   (match change

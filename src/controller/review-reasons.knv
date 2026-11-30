@@ -1,0 +1,168 @@
+(module
+  "Builds the sub-lines that say why a review outcome happened.")
+
+(use controller/item pull-review review-kind review-verdict)
+(use controller/log sub-line)
+
+(use controller/review-evidence criterion-verdict
+                                review-evidence
+                                verdict-state)
+
+(export abandoned-reasons changes-reasons fixing-reasons
+        verifying-reasons)
+
+(def moved-without-verdict
+  (str "in_review to fixing with no review verdict"))
+
+(def note-missing (str "failed with no note"))
+
+(type changes-reasons
+  (fn ((ref review-evidence))
+    (vec sub-line)))
+
+(defn changes-reasons (evidence)
+  (match (latest-changes-review evidence)
+    (none (vec))
+    ((some review) (reviewed-head-reasons evidence review))))
+
+(type verifying-reasons
+  (fn ((ref review-evidence))
+    (vec sub-line)))
+
+(defn verifying-reasons (evidence)
+  (match (:head evidence)
+    (none (vec))
+    ((some head) (unverified-reasons evidence head))))
+
+(defn abandoned-reasons (session)
+  (vec (sub-line/session (str session " ended with no verdict"))))
+
+(type fixing-reasons
+  (fn ((ref review-evidence))
+    (vec sub-line)))
+
+(defn fixing-reasons (evidence)
+  (if (reviewed-on-current-head? evidence)
+    (vec)
+    (vec (sub-line/moved (clone moved-without-verdict)))))
+
+(type reviewed-head-reasons
+  (fn ((ref review-evidence) (ref pull-review))
+    (vec sub-line)))
+
+(defn reviewed-head-reasons (evidence review)
+  (let (failed (failed-verdicts evidence (:head review)))
+    (-> (criteria-lines evidence failed)
+        (with-line! (sub-line/reviewer (review-text review))))))
+
+(type criteria-lines
+  (fn ((ref review-evidence)
+       (ref (vec criterion-verdict)))
+    (vec sub-line)))
+
+(defn criteria-lines (evidence failed)
+  (if (empty? failed)
+    (vec (sub-line/criteria
+           (str "all " (:criteria-count evidence) " met on this head")))
+    (collect (map failed
+               (fn (verdict) (failed-line verdict))))))
+
+(defn failed-line (verdict)
+  (sub-line/criterion (:position verdict)
+                      (unwrap-or (clone (:note verdict))
+                                 (clone note-missing))))
+
+(defn review-text (review)
+  (str (:reviewer review)
+       ", "
+       (review-kind->text (:kind review))))
+
+(defn review-kind->text (kind)
+  (match kind
+    (behavior (str "behavior review"))
+    (design (str "design review"))))
+
+(type unverified-reasons
+  (fn ((ref review-evidence) (ref string))
+    (vec sub-line)))
+
+(defn unverified-reasons (evidence head)
+  (let (lines (collect (map (unverified-positions evidence head)
+                            unverified-line)))
+    (match (latest-approval evidence head)
+      (none lines)
+      ((some review)
+       (with-line! lines
+                   (sub-line/reviewer (approval-text review)))))))
+
+(defn unverified-line (position)
+  (sub-line/criterion position
+                      (str "no verdict on this head")))
+
+(defn approval-text (review)
+  (str (:reviewer review) " approved, verify starts"))
+
+(type unverified-positions
+  (fn ((ref review-evidence) (ref string))
+    (vec int)))
+
+(defn unverified-positions (evidence head)
+  (collect (filter (range 1 (inc (:criteria-count evidence)))
+             (fn (position)
+               (not (verdict-on-head? evidence (deref position) head))))))
+
+(defn verdict-on-head? (evidence position head)
+  (any? (:verdicts evidence)
+    (fn (verdict)
+      (and (= (:position verdict) position)
+           (= (:head verdict) (clone head))))))
+
+(type failed-verdicts
+  (fn ((ref review-evidence) (ref string))
+    (vec criterion-verdict)))
+
+(defn failed-verdicts (evidence head)
+  (collect (map (filter (:verdicts evidence)
+                  (fn (verdict) (failed-on-head? verdict head)))
+                (fn (verdict) (clone verdict)))))
+
+(defn failed-on-head? (verdict head)
+  (and (= (:head verdict) (clone head))
+       (failed? (:state verdict))))
+
+(defn failed? (state)
+  (match state (verdict-state/failed true) (met false)))
+
+(type latest-changes-review
+  (fn ((ref review-evidence))
+    (option (ref pull-review))))
+
+(defn latest-changes-review (evidence)
+  (find (reverse (:reviews evidence))
+    (fn (review)
+      (asks-for-changes? (:verdict review)))))
+
+(type latest-approval
+  (fn ((ref review-evidence) (ref string))
+    (option (ref pull-review))))
+
+(defn latest-approval (evidence head)
+  (find (reverse (:reviews evidence))
+    (fn (review)
+      (and (= (:head review) (clone head))
+           (not (asks-for-changes? (:verdict review)))))))
+
+(defn asks-for-changes? (verdict)
+  (match verdict
+    (review-verdict/changes true)
+    (approve false)))
+
+(defn reviewed-on-current-head? (evidence)
+  (match (:head evidence)
+    (none false)
+    ((some head)
+     (any? (:reviews evidence)
+       (fn (review) (= (:head review) head))))))
+
+(defn with-line! (lines line)
+  (do (push! lines line) lines))
