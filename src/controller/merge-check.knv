@@ -38,6 +38,7 @@
                            merge-timed-out? read-clock)
 
 (use controller/process successful?)
+(use controller/refusal ledger-refusal?)
 
 (export check-merges merge-pass)
 
@@ -58,7 +59,13 @@
 
 (defstruct merge-pass
   :skip-ids (vec string)
-  :merged int)
+  :merged int
+  :refused (vec controller-error))
+
+(defstruct watched-check
+  :merged int
+  :failure (option controller-error)
+  :refused (vec controller-error))
 
 (defn check-merges (repo config settings roadmap)
   (match (read-clock)
@@ -78,41 +85,57 @@
                             (watched-ids items)
                             now)
     ((err failure) (err failure))
-    ((ok count)
-     (ok (->merge-pass :skip-ids (skip-ids items) :merged count)))))
+    ((ok checked)
+     (ok (->merge-pass :skip-ids (skip-ids items)
+                       :merged (:merged checked)
+                       :refused (clone (:refused checked)))))))
 
 (defn check-watched-ids (repo config settings ids now)
   (loop (index 0
-         merged 0
-         failure none)
+         checked (->watched-check :merged 0 :failure none :refused (vec)))
     (if (>= index (len ids))
-      (checked-count merged failure)
+      (checked-result checked)
       (let (outcome (check-merging-item repo config settings
                                         (at ids index)
                                         now))
-        (recur (inc index)
-               (+ merged (merged-count outcome))
-               (first-failure failure outcome))))))
+        (recur (inc index) (with-outcome checked outcome))))))
 
-(defn checked-count (merged failure)
-  (match failure
-    ((some found) (err found))
-    (none (ok merged))))
+(defn checked-result (checked)
+  (match (:failure checked)
+    ((some found) (err (clone found)))
+    (none (ok checked))))
 
-(defn merged-count (outcome)
+(type with-outcome
+  (fn (watched-check (result merge-outcome controller-error))
+    watched-check))
+
+(defn with-outcome (checked outcome)
   (match outcome
-    ((ok merge-outcome/merged) 1)
-    (_ 0)))
+    ((ok merge-outcome/merged)
+     (assoc checked :merged (inc (:merged checked))))
+    ((ok _) checked)
+    ((err found) (with-failure checked found))))
 
-(defn first-failure (failure outcome)
-  (match failure
-    ((some _) failure)
-    (none (outcome-failure outcome))))
+(defn with-failure (checked failure)
+  (if (ledger-refusal? failure)
+    (with-refusal checked failure)
+    (with-first-failure checked failure)))
 
-(defn outcome-failure (outcome)
-  (match outcome
-    ((err found) (some found))
-    ((ok _) none)))
+(type with-refusal
+  (fn (watched-check controller-error) watched-check))
+
+(defn with-refusal (checked failure)
+  (let (refused (clone (:refused checked)))
+    (push! refused failure)
+    (assoc checked :refused refused)))
+
+(type with-first-failure
+  (fn (watched-check controller-error) watched-check))
+
+(defn with-first-failure (checked failure)
+  (match (:failure checked)
+    ((some _) checked)
+    (none (assoc checked :failure (some failure)))))
 
 (defn check-merging-item (repo config settings item now)
   (match (read-merge-target repo item)

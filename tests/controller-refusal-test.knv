@@ -1,0 +1,168 @@
+(use fixtures/controller-fixture default-settings exit-code
+                                 prepare-repo read-text
+                                 run-controller stderr-text
+                                 stdout-text write-fakes)
+
+(def refusal-exit 1)
+
+(def database-exit 3)
+
+(def merged-view
+  (str "{\"state\":\"MERGED\","
+       "\"headRefOid\":\"0123456789abcdef0123456789abcdef01234567\","
+       "\"autoMergeRequest\":null}"))
+
+(defn item-id (scenario) (fixture-line scenario "id"))
+
+(defn unchanged-merge-settings ()
+  (assoc (merge-settings)
+         :later-next-json (fixture "merge" "next-before.json")))
+
+(defn merge-settings ()
+  (assoc (scenario-settings "merge")
+         :item-json (fixture "merge" "item.json")
+         :advance-exit refusal-exit
+         :advance-error (fixture-line "merge" "refusal.err")))
+
+(defn scenario-settings (scenario)
+  (assoc (default-settings (fixture scenario "next-before.json")
+                           (fixture scenario "ready-before.json"))
+         :later-next-json (fixture scenario "next-after.json")))
+
+(defn close-settings (next-file)
+  (assoc (default-settings (fixture "close" next-file)
+                           (fixture "close" "ready-before.json"))
+         :items-json (fixture "close" "items.json")
+         :item-json (fixture "close" "item.json")
+         :view-json (clone merged-view)
+         :close-exit refusal-exit
+         :close-error (fixture-line "close" "refusal.err")))
+
+(defn fixture-line (scenario name)
+  (str (trim (as-str (fixture scenario name)))))
+
+(defn fixture (scenario name)
+  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/refusal/"
+                                 scenario "/" name)))))
+
+(defn setup (name settings)
+  (let (root (str "target/knave/controller-tests/refusal-" name))
+    (let-try (_ (prepare-repo (as-str root))
+              _ (write-fakes (as-str root) settings))
+      (ok root))))
+
+(defn run (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--once")
+                       (str "--merge-retry-delay")
+                       (str "0"))))
+
+(defn next-reads (root)
+  (occurrences (sequence-text root)
+               "rmap next --roadmap fake-roadmap --json\n"))
+
+(defn sequence-text (root)
+  (unwrap-ok (read-text (as-str (str root "/sequence")))))
+
+(defn occurrences (text needle)
+  (dec (len (collect (split (as-str text) needle)))))
+
+(defn manager-told? (root)
+  (contains? (sequence-text root)
+             "ringleader send fake-manager"))
+
+(defn logged? (output text)
+  (or (contains? (stdout-text output) (as-str text))
+      (contains? (stderr-text output) (as-str text))))
+
+(deftest drops-a-merge-when-the-build-moved-to-fixing
+  (let (root (unwrap-ok (setup "merge-stale" (merge-settings)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains?
+              (sequence-text root)
+              (as-str (str "rmap item advance " (item-id "merge") " merging"))))
+    (assert (= (next-reads root) 2))
+    (assert (contains? (sequence-text root)
+                       "rmap ready --roadmap fake-roadmap --json"))
+    (assert (not (contains? (sequence-text root) "gh pr merge")))
+    (assert (not (manager-told? root)))))
+
+(deftest prints-no-log-line-for-a-dropped-merge
+  (let (root (unwrap-ok (setup "merge-quiet" (merge-settings)))
+        output (unwrap-ok (run root)))
+    (assert (not (logged? output (item-id "merge"))))
+    (assert (not (logged? output (str "invalid-transition"))))))
+
+(deftest drops-a-review-start-when-the-build-moved-to-fixing
+  (let (root (unwrap-ok (setup "review-stale"
+                               (assoc (scenario-settings "review")
+                                      :item-json (fixture "review" "item.json")
+                                      :review-exit refusal-exit
+                                      :review-error (fixture-line
+                                                      "review"
+                                                      "refusal.err"))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root) "rmap review start"))
+    (assert (= (next-reads root) 2))
+    (assert (not (contains? (sequence-text root) "ringleader new")))
+    (assert (not (manager-told? root)))))
+
+(deftest drops-a-claim-when-another-actor-claimed-the-item
+  (let (root (unwrap-ok (setup "claim-stale"
+                               (assoc (scenario-settings "claim")
+                                      :claim-exit refusal-exit
+                                      :claim-error (fixture-line
+                                                     "claim"
+                                                     "refusal.err"))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (= (occurrences (sequence-text root) "rmap item claim") 1))
+    (assert (= (next-reads root) 2))
+    (assert (not (contains? (sequence-text root) "ringleader new")))
+    (assert (not (manager-told? root)))))
+
+(deftest stops-when-rmap-still-lists-the-refused-merge
+  (let (root (unwrap-ok (setup "merge-real" (unchanged-merge-settings)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 1))
+    (assert (= (next-reads root) 2))
+    (assert (manager-told? root))
+    (assert (logged? output (str "invalid-transition")))))
+
+(deftest stops-when-the-second-read-fails
+  (let (root (unwrap-ok (setup "merge-reread-fails"
+                               (assoc (merge-settings) :stop-after 2)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 1))
+    (assert (= (next-reads root) 2))
+    (assert (logged? output (str "poll limit")))))
+
+(deftest stops-without-a-second-read-when-rmap-cannot-open-its-ledger
+  (let (root (unwrap-ok (setup "merge-database"
+                               (assoc (merge-settings)
+                                      :advance-exit database-exit
+                                      :advance-error (fixture-line "broken"
+                                                                   "database-failure.err"))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 1))
+    (assert (= (next-reads root) 1))
+    (assert (logged? output (str "file is not a database")))))
+
+(deftest drops-a-close-when-the-merging-build-moved-to-fixing
+  (let (root (unwrap-ok (setup "close-stale"
+                               (close-settings "next-after.json")))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root)
+                       (as-str (str "rmap item close " (item-id "close")))))
+    (assert (not (manager-told? root)))))
+
+(deftest stops-when-rmap-still-lists-the-merge-of-a-refused-close
+  (let (root (unwrap-ok (setup "close-real"
+                               (close-settings "next-before.json")))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 1))
+    (assert (manager-told? root))))
