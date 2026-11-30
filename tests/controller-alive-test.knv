@@ -1,0 +1,200 @@
+(use controller/events lifecycle-change)
+
+(use controller/lifecycle ->item-event ->log-progress
+                          advance-progress running-items-at)
+
+(use controller/log ->log-settings color-mode output-target
+                    render-alive)
+
+(use controller/log-lines ->log-item alive-of)
+(use controller/merge-target merge-approval)
+(use controller/review-evidence review-evidence-read)
+(use controller/log-mark ->pass-marks last-line later-line)
+
+(use controller/quiet-clock ->quiet-clock heard-at line-age
+                            poll-wait poll-wait-of
+                            quiet-after-line
+                            quiet-after-pass quiet-check
+                            quiet-check-of)
+
+(use controller/rules item-kind)
+
+(def five-minutes 300)
+
+(def poll-millis 30000)
+
+(def pass-end 400)
+
+(def fake-line-age 30)
+
+(def moved-clock (->quiet-clock :since 370))
+
+(def claim-seconds 1000)
+
+(defn alive-text (width)
+  (let (progress (running-progress)
+        line (alive-of "14:14:40"
+                       (running-items-at progress
+                                         (+ claim-seconds (* 12 60) 30))
+                       (:merged progress)
+                       (:accepted progress)))
+    (render-alive (log-settings-at width) line)))
+
+(defn log-settings-at (width)
+  (->log-settings :colors color-mode/no-color
+                  :width (some width)
+                  :target output-target/terminal
+                  :remote none))
+
+(defn running-progress ()
+  (-> (->log-progress :event-id 0
+                      :roadmap-id none
+                      :fixing-counts (vec)
+                      :merged 2
+                      :accepted 1
+                      :running (vec)
+                      :reviews (vec)
+                      :open-reviews (vec))
+      (advance-progress (claim-event "rm-35cb" item-kind/build))
+      (advance-progress (claim-event "rm-c41e" item-kind/research))))
+
+(defn claim-event (id kind)
+  (->item-event :change (lifecycle-change/claimed (str id))
+                :at (some claim-seconds)
+                :item (->log-item :id (str id)
+                                  :kind kind
+                                  :title (str "A title")
+                                  :branch none
+                                  :approval merge-approval/not-approved
+                                  :pull-request none
+                                  :hand-back none)
+                :read-error none
+                :evidence review-evidence-read/not-read))
+
+(defn pass-quiet (marks)
+  (quiet-after-pass (heard-at 120)
+                    (ref marks)
+                    fake-age pass-end))
+
+(defn silent-marks ()
+  (->pass-marks :session-line last-line/silent
+                :notice-line last-line/silent
+                :action-line last-line/silent
+                :event-line last-line/silent))
+
+(defn printed-mark ()
+  (last-line/printed (now)))
+
+(defn fake-age (mark)
+  (match mark
+    (silent line-age/silent)
+    ((printed _) (line-age/printed-ago fake-line-age))))
+
+(defn same-line? (actual expected) (= actual expected))
+
+(deftest the-log-stays-quiet-before-five-quiet-minutes
+  (assert (= (quiet-check-of (heard-at 0) (- five-minutes 1))
+             quiet-check/quiet)))
+
+(deftest the-alive-line-is-due-after-five-quiet-minutes
+  (assert (= (quiet-check-of (heard-at 0) five-minutes)
+             quiet-check/alive)))
+
+(deftest the-poll-wait-sleeps-the-whole-poll-while-the-log-is-recently-heard
+  (assert (= (poll-wait-of (heard-at 0) 100 poll-millis)
+             (poll-wait/wait-for poll-millis))))
+
+(deftest the-poll-wait-wakes-when-the-five-quiet-minutes-end
+  (assert (= (poll-wait-of (heard-at 0) 290 poll-millis)
+             (poll-wait/wait-for 10000))))
+
+(deftest the-poll-wait-prints-the-alive-line-once-the-quiet-time-is-over
+  (assert (= (poll-wait-of (heard-at 0) five-minutes poll-millis)
+             poll-wait/alive-line)))
+
+(deftest the-poll-wait-ends-when-the-poll-time-is-spent
+  (assert (= (poll-wait-of (heard-at 0) five-minutes 0)
+             poll-wait/poll-over)))
+
+(deftest the-poll-wait-prints-alive-again-after-five-further-quiet-minutes
+  (let (after-first (heard-at five-minutes)
+        second (* 2 five-minutes))
+    (assert (= (poll-wait-of after-first (- second 1) poll-millis)
+               (poll-wait/wait-for 1000)))
+    (assert (= (poll-wait-of after-first second poll-millis)
+               poll-wait/alive-line))))
+
+(deftest the-poll-wait-steps-through-an-alive-line-with-a-fake-clock
+  (let (first-step (poll-wait-of (heard-at 0) 290 poll-millis)
+        at-alive (poll-wait-of (heard-at 0) five-minutes 20000)
+        after-alive (poll-wait-of (heard-at five-minutes) five-minutes 20000)
+        at-end (poll-wait-of (heard-at five-minutes) 320 0))
+    (assert (= (vec first-step at-alive after-alive at-end)
+               (vec (poll-wait/wait-for 10000)
+                    poll-wait/alive-line
+                    (poll-wait/wait-for 20000)
+                    poll-wait/poll-over)))))
+
+(deftest the-alive-line-names-each-running-item-when-it-fits
+  (assert (= (alive-text 118)
+             (vec (str "14:14:40  · running rm-35cb building 12m, rm-c41e researching 12m · 2 merged")))))
+
+(deftest the-alive-line-shows-the-counts-when-the-names-do-not-fit
+  (assert (= (alive-text 60)
+             (vec (str "14:14:40  · 2 running · 2 merged · 1 accepted")))))
+
+(deftest a-silent-line-keeps-the-quiet-clock
+  (assert (= (quiet-after-line (heard-at 120) line-age/silent 400)
+             (->quiet-clock :since 120))))
+
+(deftest a-printed-line-moves-the-quiet-clock-to-its-own-time
+  (let (clock (quiet-after-line (heard-at 0)
+                                (line-age/printed-ago 40)
+                                240))
+    (assert (= clock (->quiet-clock :since 200)))
+    (assert (= (quiet-check-of clock five-minutes) quiet-check/quiet))
+    (assert (= (quiet-check-of clock (+ 200 five-minutes))
+               quiet-check/alive))))
+
+(deftest an-older-line-does-not-move-the-quiet-clock-back
+  (assert (= (quiet-after-line (heard-at 120)
+                               (line-age/printed-ago 100)
+                               160)
+             (->quiet-clock :since 120))))
+
+(deftest a-silent-later-line-keeps-the-earlier-line
+  (let (earlier (last-line/printed (now)))
+    (assert (same-line? (later-line (clone earlier) last-line/silent)
+                        earlier))))
+
+(deftest a-printed-later-line-replaces-a-silent-one
+  (let (later (last-line/printed (now)))
+    (assert (same-line? (later-line last-line/silent (clone later))
+                        later))))
+
+(deftest the-later-of-two-printed-lines-wins
+  (let (earlier (last-line/printed (now))
+        later (last-line/printed (now)))
+    (assert (same-line? (later-line earlier (clone later)) later))))
+
+(deftest a-silent-pass-keeps-the-quiet-clock
+  (assert (= (quiet-after-pass (heard-at 120)
+                               (ref (silent-marks))
+                               fake-age pass-end)
+             (->quiet-clock :since 120))))
+
+(deftest a-session-line-moves-the-quiet-clock
+  (assert (= (pass-quiet (assoc (silent-marks) :session-line (printed-mark)))
+             moved-clock)))
+
+(deftest a-notice-line-moves-the-quiet-clock
+  (assert (= (pass-quiet (assoc (silent-marks) :notice-line (printed-mark)))
+             moved-clock)))
+
+(deftest an-action-line-moves-the-quiet-clock
+  (assert (= (pass-quiet (assoc (silent-marks) :action-line (printed-mark)))
+             moved-clock)))
+
+(deftest an-event-line-moves-the-quiet-clock
+  (assert (= (pass-quiet (assoc (silent-marks) :event-line (printed-mark)))
+             moved-clock)))

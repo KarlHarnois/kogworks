@@ -18,11 +18,10 @@ The `controller` command runs `rmap`, `ringleader`, `gh` and `git` from the `PAT
 
 ## Factory
 
-A repository describes its factory in `.kogworks/factory.knv`. Each clause of the `roles` form names a role and its agent, and may name a skill and a brief:
+A repository describes its factory in `.kogworks/factory.knv`. Each clause of the `roles` form names a role and its agent, and may name a brief. The brief names the skills of the role:
 
 ```clojure
-(roles (worker :agent "opencode"
-               :skill "writing-knave")
+(roles (worker :agent "opencode")
        (reviewer :agent "opencode"
                  :brief "docs/reviewer-brief.md"))
 ```
@@ -55,6 +54,8 @@ Before a build moves to `merging`, the controller checks that the base branch ha
 You can stop the controller with Ctrl-C or SIGTERM at any moment. The controller prints the stop line alone and exits with 130 for SIGINT or 143 for SIGTERM. The next start reads each build in `merging` and continues from what GitHub and rmap show.
 
 On each pass, the controller reads every build in `merging` once. When GitHub reports a pull request ready, the controller runs `gh pr merge <n> --merge --match-head-commit <approved head>`. The controller merges at most one pull request in a pass. A pull request that is not ready waits for the next pass, up to `--merge-timeout`.
+
+If an approved build's new head only merges the base branch cleanly, the controller carries the approval to that head. The controller runs `rmap pr carry` and starts no review. A merge that resolves a conflict, or any other change, gets a review as before.
 
 [`docs/controller-log.md`](docs/controller-log.md) lists what the log prints for each merge state.
 
@@ -89,6 +90,20 @@ The factory's design-review limit caps the design reviews of a build that ask fo
 3. Drop the build.
 
 Until the owner accepts option 1 or 2, the controller holds the build and never merges it.
+
+## Decision deliveries
+
+The controller tells the manager session about each settled decision and each superseding ruling that the manager has not read. `rmap next` lists each one as a `deliver-decision` or `deliver-ruling` action with the manager session. The controller sends that session one notice:
+
+```text
+Decision <id> was settled. Run `rmap decision read <id> --session <manager>` and apply it to work in flight.
+```
+
+A ruling notice names `rmap ruling read` instead. After each sent notice, the controller records it with `rmap decision notify` or `rmap ruling notify`. Each notice prints a `waiting` item line for the manager.
+
+The controller sends the notice again once `--stall` seconds have passed since the last notice time that `rmap next` shows. The controller stops once `rmap next` no longer lists the delivery, which happens after the manager reads it. rmap holds every notice time, so a restart neither sends a notice early nor skips one.
+
+If a notice fails to send, the controller sends no further notice in that pass and sends it again in the next pass. If `notify` refuses because rmap no longer lists the delivery, the manager read it in the meantime, and the controller counts it as delivered. If `notify` fails for another reason, the controller prints the failure and sends the notice again in the next pass. A failed notice does not stop the controller.
 
 ## Stuck sessions
 

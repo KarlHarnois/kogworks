@@ -1,0 +1,120 @@
+(module
+  "Checks whether a session worktree holds work that deleting it would lose: an uncommitted change outside the ignored files, or a commit on no remote.")
+
+(use controller/process ->command command-detail execute
+                        successful?)
+
+(export ->worktree-work check-worktree worktree-check
+        worktree-check->text worktree-work)
+
+(defenum worktree-check
+  clean
+  (holds-work string worktree-work)
+  (unchecked worktree-error))
+
+(defstruct worktree-work
+  :uncommitted int
+  :unpushed int)
+
+(defenum worktree-error
+  unlisted
+  (git-failed string string)
+  (invalid-count string))
+
+(type check-worktree
+  (fn ((ref str) (option string))
+    worktree-check))
+
+(defn check-worktree (repo worktree)
+  (match worktree
+    ((some path) (checked-worktree repo path))
+    (none (worktree-check/unchecked worktree-error/unlisted))))
+
+(defn worktree-check->text (check)
+  (match check
+    (clean (str "its worktree holds no work"))
+    ((holds-work path work)
+     (str "its worktree `" path "` has " (work->text work)))
+    ((unchecked reason)
+     (str "could not check its worktree: "
+          (worktree-error->message reason)))))
+
+(defn checked-worktree (repo path)
+  (match (worktree-work-of repo path)
+    ((ok work) (check-of path work))
+    ((err reason) (worktree-check/unchecked reason))))
+
+(defn worktree-work-of (repo path)
+  (let-try (status (git-output repo (status-command path))
+            missing (git-output repo (unpushed-command path))
+            unpushed (unpushed-count (as-str missing)))
+    (ok (->worktree-work :uncommitted (len (collect (lines (as-str status))))
+                         :unpushed unpushed))))
+
+(type unpushed-count
+  (fn ((ref str))
+    (result int worktree-error)))
+
+(defn unpushed-count (text)
+  (map-err (parse (trim text))
+    (fn (_)
+      (worktree-error/invalid-count (str (trim text))))))
+
+(defn check-of (path work)
+  (if (and (= (:uncommitted work) 0)
+           (= (:unpushed work) 0))
+    worktree-check/clean
+    (worktree-check/holds-work path work)))
+
+(defn git-output (repo command)
+  (let (outcome (execute repo command))
+    (if (successful? outcome)
+      (ok (clone (:stdout outcome)))
+      (err (worktree-error/git-failed (clone (:label command))
+                                      (command-detail outcome))))))
+
+(defn status-command (path)
+  (git-command path
+               (vec (str "status") (str "--porcelain"))))
+
+(defn unpushed-command (path)
+  (git-command path
+               (vec (str "rev-list")
+                    (str "--count")
+                    (str "HEAD")
+                    (str "--not")
+                    (str "--remotes"))))
+
+(defn git-command (path args)
+  (let (all (vec (str "-C") (clone path)))
+    (for-each (iter args)
+      (fn (arg) (push! all (clone arg))))
+    (->command :program (str "git")
+               :args (clone all)
+               :label (str "git " (join all " ")))))
+
+(defn work->text (work)
+  (-> (vec (counted (:uncommitted work)
+                    "uncommitted change"
+                    "uncommitted changes")
+           (counted (:unpushed work)
+                    "commit missing from the remote"
+                    "commits missing from the remote"))
+      (filter (fn (part) (not (empty? part))))
+      (map (fn (part) (clone part)))
+      collect
+      (join " and ")))
+
+(defn counted (count one many)
+  (cond
+    ((= count 0) (str))
+    ((= count 1) (str "1 " one))
+    (else (str count " " many))))
+
+(defn worktree-error->message (failure)
+  (match failure
+    (unlisted (str "the runner lists no worktree for it"))
+    ((git-failed command detail)
+     (str "`" command "` failed: " detail))
+    ((invalid-count text)
+     (str "`git rev-list --count` printed no count: " text))))

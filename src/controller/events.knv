@@ -5,14 +5,18 @@
                      json-error->message json-field
                      json-object? json-text parse-json)
 
-(export ->event-log ->item-count advanced-status
-        bump-fixing-count closed-status event-entry
-        event-error event-error->message event-log
-        field-error fixing-baselines fixing-count-of
+(use controller/timestamp timestamp-seconds)
+
+(export ->event-log ->head-carry ->item-count ->review-mark
+        advanced-status bump-fixing-count changes-verdict?
+        closed-status event-entry event-error
+        event-error->message event-log field-error
+        fixing-baselines fixing-count-of head-carry
         item-count latest-id lifecycle-change
-        parse-event-log reported-status review-verdict
-        roadmap-id-of roadmap-link roadmap-lookup
-        skipped-after skipped-event skipped-event->message)
+        parse-event-log reported-status review-mark
+        review-verdict roadmap-id-of roadmap-link
+        roadmap-lookup skipped-after skipped-event
+        skipped-event->message)
 
 (defstruct event-log
   :entries (vec event-entry)
@@ -39,17 +43,27 @@
 (defstruct event-entry
   :id int
   :roadmap-id string
+  :at (option int)
   :change lifecycle-change)
 
 (defenum lifecycle-change
   (claimed string)
   (reported string reported-status)
   (review-started string string)
-  (reviewed string review-verdict)
+  (reviewed string review-verdict review-mark)
   (advanced string advanced-status)
   (head-recorded string)
+  (approval-carried string head-carry)
   (abandoned string string)
   (closed string closed-status))
+
+(defstruct head-carry
+  :from string
+  :to string)
+
+(defstruct review-mark
+  :head string
+  :session-id int)
 
 (defenum reported-status
   reported
@@ -86,6 +100,11 @@
   :id int
   :entry (option event-entry)
   :roadmap (option roadmap-link))
+
+(defn changes-verdict? (verdict)
+  (match verdict
+    (review-verdict/changes true)
+    (approve false)))
 
 (defn parse-event-log (text)
   (match (parse-json (as-str text))
@@ -293,7 +312,24 @@
             roadmap (text-field record "roadmap_id")
             payload (object-field record "payload")
             changes (object-field payload "changes"))
-    (parse-change id type roadmap record changes)))
+    (map-ok (parse-change id type roadmap record changes)
+      (fn (parsed) (with-event-time parsed record)))))
+
+(defn with-event-time (parsed record)
+  (assoc parsed
+         :entry (map-some (clone (:entry parsed))
+                  (fn (entry)
+                    (assoc entry :at (event-time record))))))
+
+(defn event-time (record)
+  (match (json-field record "at")
+    (none none)
+    ((some found) (text-seconds (json-text found)))))
+
+(defn text-seconds (text)
+  (match text
+    (none none)
+    ((some at) (timestamp-seconds (as-str at)))))
 
 (type parse-change
   (fn (int string string (ref json) (ref json))
@@ -313,6 +349,8 @@
      (advanced-change id roadmap record changes))
     ((= (as-str type) (str "head-recorded"))
      (head-recorded-change id roadmap record changes))
+    ((= (as-str type) (str "verdicts-carried"))
+     (carried-change id roadmap record changes))
     ((= (as-str type) (str "session-ended"))
      (session-ended-change id roadmap record changes))
     ((= (as-str type) (str "item-closed"))
@@ -356,11 +394,20 @@
 
 (defn reviewed-change (id roadmap record changes)
   (let-try (item (item-field record)
-            verdict (change-new changes "verdict"))
-    (ok (known-change id roadmap
-                      (map-some (parsed-text verdict review-verdict-of)
-                        (fn (known)
-                          (lifecycle-change/reviewed (clone item) known)))))))
+            verdict (change-new changes "verdict")
+            mark (review-mark-of changes))
+    (ok (known-change
+          id roadmap
+          (map-some (parsed-text verdict review-verdict-of)
+            (fn (known)
+              (lifecycle-change/reviewed (clone item) known (clone mark))))))))
+
+(defn review-mark-of (changes)
+  (let-try (head-change (object-field changes "head_sha")
+            head (text-field head-change "new")
+            session-change (object-field changes "session_id")
+            session-id (int-field session-change "new"))
+    (ok (->review-mark :head head :session-id session-id))))
 
 (defn review-verdict-of (text)
   (cond
@@ -393,6 +440,23 @@
                       (map-some head
                         (fn (_)
                           (lifecycle-change/head-recorded (clone item))))))))
+
+(defn carried-change (id roadmap record changes)
+  (let-try (item (item-field record)
+            from (change-new changes "from_head")
+            to (change-new changes "to_head"))
+    (ok (known-change id roadmap
+                      (map-some (head-carry-of from to)
+                        (fn (carry)
+                          (lifecycle-change/approval-carried (clone item)
+                                                             carry)))))))
+
+(defn head-carry-of (from to)
+  (then-some from
+    (fn (old)
+      (map-some to
+        (fn (new)
+          (->head-carry :from (clone old) :to new))))))
 
 (defn session-ended-change (id roadmap record changes)
   (let-try (item (item-field record)
@@ -447,6 +511,7 @@
   (->parsed-event :id id
                   :entry (some (->event-entry :id id
                                               :roadmap-id (str roadmap)
+                                              :at none
                                               :change change))
                   :roadmap none))
 
