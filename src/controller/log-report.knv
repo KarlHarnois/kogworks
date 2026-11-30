@@ -1,12 +1,12 @@
 (module
   "Prints the controller log lines to standard error.")
 
-(use controller/events event-entry event-error
-                       event-error->message event-log
-                       fixing-baselines latest-id
-                       parse-event-log roadmap-id-of
-                       roadmap-lookup skipped-after
-                       skipped-event->message)
+(use controller/events advanced-status event-entry
+                       event-error event-error->message
+                       event-log fixing-baselines latest-id
+                       lifecycle-change parse-event-log
+                       roadmap-id-of roadmap-lookup
+                       skipped-after skipped-event->message)
 
 (use controller/failure ->action-failure command-effect
                         controller-error)
@@ -31,7 +31,8 @@
                           short-head start-of stop-of
                           waiting-line)
 
-(use controller/merge-target merge-approval merge-target)
+(use controller/merge-target hand-back merge-approval
+                             merge-target sent-back)
 
 (use controller/process ->command command command-detail
                         execute successful?)
@@ -49,7 +50,8 @@
 (export merge-log-item print-events print-failure
         print-session print-signal-stop print-start
         print-stop print-stop-raised read-log-item
-        readable-log-items review-log-item start-progress)
+        readable-log-items review-log-item
+        sent-back-log-item start-progress)
 
 (defenum log-read-error
   (malformed event-error)
@@ -125,6 +127,7 @@
 
 (defn review-log-item (id title kind branch pull-request head approval)
   (->log-item :id (str id)
+              :hand-back none
               :kind (item-kind-of kind)
               :title (str title)
               :branch (some (str branch))
@@ -150,11 +153,20 @@
     ((ok log-item) log-item)
     ((err _) (fallback-log-item (str item)))))
 
+(type sent-back-log-item
+  (fn ((ref sent-back)) log-item))
+
+(defn sent-back-log-item (back)
+  (let (target (:target back))
+    (assoc (merge-log-item (clone (:id target)) target)
+           :hand-back (some (clone (:hand-back back))))))
+
 (type merge-log-item
   (fn (string (ref merge-target)) log-item))
 
 (defn merge-log-item (item target)
   (->log-item :id (str item)
+              :hand-back none
               :kind (item-kind-of (clone (:kind target)))
               :title (str (:title target))
               :branch (clone (:branch target))
@@ -291,8 +303,7 @@
 
 (defn read-item-events (repo items entries)
   (collect (map entries
-             (fn (entry)
-               (item-event-for repo items (:change entry))))))
+             (fn (entry) (item-event-for repo items entries entry)))))
 
 (defn print-skipped-lines (remote skipped-events time)
   (let (settings (settings-for remote))
@@ -318,14 +329,68 @@
         (print-lines (render (at values index)))
         (recur (inc index))))))
 
-(defn item-event-for (repo items change)
-  (let (item (event-item-id change))
+(type item-event-for
+  (fn ((ref str)
+       (ref (vec log-item))
+       (ref (vec event-entry))
+       (ref event-entry))
+    item-event))
+
+(defn item-event-for (repo items entries entry)
+  (let (change (:change entry)
+        item (event-item-id change))
     (match (find-item items item)
       ((some found)
        (->item-event :change (clone change)
-                     :item (clone found)
+                     :item (entry-log-item found entries entry)
                      :read-error none))
       (none (shown-item-event repo item change)))))
+
+(type entry-log-item
+  (fn ((ref log-item)
+       (ref (vec event-entry))
+       (ref event-entry))
+    log-item))
+
+(defn entry-log-item (found entries entry)
+  (assoc (clone found)
+         :hand-back (hand-back-for-event (:hand-back found)
+                                         (:id found)
+                                         entries entry)))
+
+(type hand-back-for-event
+  (fn ((ref (option hand-back))
+       (ref string)
+       (ref (vec event-entry))
+       (ref event-entry))
+    (option hand-back)))
+
+(defn hand-back-for-event (back item entries entry)
+  (match back
+    ((some found) (matching-hand-back found item entries entry))
+    (none none)))
+
+(defn matching-hand-back (back item entries entry)
+  (if (= (some (:id entry))
+         (first-fixing-after entries item (:after back)))
+    (some (clone back))
+    none))
+
+(type first-fixing-after
+  (fn ((ref (vec event-entry))
+       (ref string)
+       int)
+    (option int)))
+
+(defn first-fixing-after (entries item after)
+  (let (move (lifecycle-change/advanced (clone item)
+                                        advanced-status/fixing))
+    (-> entries
+        (filter (fn (entry)
+                  (and (> (:id entry) after)
+                       (= (:change entry) move))))
+        (map (fn (entry) (:id entry)))
+        min)))
 
 (defn shown-item-event (repo item change)
   (match (show-log-item repo item)
@@ -429,6 +494,7 @@
 
 (defn log-item-of-record (item record document)
   (->log-item :id (str item)
+              :hand-back none
               :kind (item-kind-of (optional-text record "kind" "build"))
               :title (optional-text record "title" item)
               :branch (session-branch record)
@@ -437,6 +503,7 @@
 
 (defn fallback-log-item (item)
   (->log-item :id (str item)
+              :hand-back none
               :kind item-kind/unknown
               :title (str item)
               :branch none

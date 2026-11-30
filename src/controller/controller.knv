@@ -29,7 +29,9 @@
                            print-start print-stop
                            print-stop-raised
                            readable-log-items
-                           review-log-item start-progress)
+                           review-log-item
+                           sent-back-log-item
+                           start-progress)
 
 (use controller/merge ->merge-settings merge-settings
                       start-merge)
@@ -37,8 +39,9 @@
 (use controller/merge-check check-merges merge-pass)
 (use controller/merge-commands next-command)
 
-(use controller/merge-target merge-event merge-outcome
-                             merge-report merge-target)
+(use controller/merge-target conflict-resolution merge-event
+                             merge-outcome merge-report
+                             merge-target)
 
 (use controller/notice ->notice-clock notice
                        waiting-actions)
@@ -81,7 +84,7 @@
 
 (use controller/runner ->send-request)
 (use controller/stop-wait ->stop-wait wait-unless-stopped)
-(use controller/runner-adapter send-command-for)
+(use controller/runner-adapter runner send-command-for)
 
 (export controller-and-exit)
 
@@ -638,10 +641,15 @@
         sent (send-notices (notice-route-of repo config settings)
                            notices waiting)
         manager (configured-manager config))
-    (with-notices (continue-from-next repo config manager
-                                      settings lines
-                                      (clone (:skip-ids merged)))
+    (with-notices (with-earlier-items (sent-back-items merged)
+                                      (continue-from-next
+                                        repo config manager
+                                        settings lines
+                                        (clone (:skip-ids merged))))
                   sent watch)))
+
+(defn sent-back-items (merged)
+  (collect (map (:sent-back merged) sent-back-log-item)))
 
 (defn notice-route-of (repo config settings)
   (->notice-route :repo (str repo)
@@ -671,7 +679,8 @@
 (defn continue-from-next (repo config manager settings lines skipped)
   (let (actions (controller-actions-skipping lines skipped))
     (loop (index 0
-           passed skipped)
+           passed skipped
+           held-items (vec))
       (let (outcome (action-outcome-at repo config
                                        (clone manager)
                                        settings
@@ -679,8 +688,36 @@
                                        actions index))
         (if (held-outcome? (ref outcome))
           (recur (inc index)
-                 (with-unique-id passed (:item (at actions index))))
-          (finish-actions repo config manager settings passed outcome))))))
+                 (with-unique-id passed (:item (at actions index)))
+                 (with-held-items held-items (ref outcome)))
+          (with-earlier-items
+            held-items
+            (finish-actions repo config manager settings passed outcome)))))))
+
+(defn with-held-items (items outcome)
+  (match outcome
+    ((some (ok progress))
+     (joined-items items (:items progress)))
+    (_ items)))
+
+(type with-earlier-items
+  (fn ((vec log-item) (result action-progress failure-report))
+    (result action-progress failure-report)))
+
+(defn with-earlier-items (items result)
+  (map-ok result
+    (fn (progress)
+      (assoc progress
+             :items (joined-items (clone items) (:items progress))))))
+
+(type joined-items
+  (fn ((vec log-item) (ref (vec log-item)))
+    (vec log-item)))
+
+(defn joined-items (earlier later)
+  (reduce later earlier
+    (fn (items item)
+      (do (push! items (clone item)) items))))
 
 (defn action-outcome-at (repo config manager settings skipped actions index)
   (if (>= index (len actions))
@@ -778,7 +815,7 @@
 
 (defn start-merge-report (repo config manager settings action)
   (match (:design-reviewer config)
-    (none (merge-report repo manager settings action))
+    (none (merge-report repo (:runner config) manager settings action))
     ((some role)
      (design-gated-merge repo config manager settings action
                          role))))
@@ -797,19 +834,22 @@
     ((err failure)
      (err (->failure-report :manager manager :error failure)))
     ((ok gate)
-     (design-gate-outcome repo manager settings action gate))))
+     (design-gate-outcome repo
+                          (:runner config)
+                          manager settings action gate))))
 
 (type design-gate-outcome
   (fn ((ref str)
+       runner
        (option manager-contact)
        (ref controller-settings)
        (ref item-action)
        design-gate)
     (result action-progress failure-report)))
 
-(defn design-gate-outcome (repo manager settings action gate)
+(defn design-gate-outcome (repo runner manager settings action gate)
   (match gate
-    (merge (merge-report repo manager settings action))
+    (merge (merge-report repo runner manager settings action))
     ((started started)
      (started-review-progress (:item action)
                               started review-mode/design))
@@ -822,19 +862,36 @@
 (defn held-progress ()
   (->action-progress :outcome pass-outcome/held :items (vec)))
 
-(defn merge-report (repo manager settings action)
-  (match (start-merge repo (:merge-wait settings) (:item action))
+(defn merge-report (repo runner manager settings action)
+  (match (start-merge repo runner
+                      (:merge-wait settings)
+                      (:item action))
     ((ok started)
      (ok (->action-progress :outcome (started-outcome (:outcome started))
-                            :items (vec (merge-log-item (clone (:item action))
-                                                        (:target started))))))
+                            :items (vec (assoc (merge-log-item
+                                                 (clone (:item action))
+                                                 (:target started))
+                                               :hand-back (started-hand-back (:outcome
+                                                                               started)))))))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))))
 
 (defn started-outcome (outcome)
   (match outcome
     (merge-outcome/started pass-outcome/merge-started)
-    (merge-outcome/waiting pass-outcome/idle)))
+    (merge-outcome/waiting pass-outcome/idle)
+    ((merge-outcome/conflicted _) pass-outcome/held)))
+
+(defn started-hand-back (outcome)
+  (match outcome
+    ((merge-outcome/conflicted resolution)
+     (resolution-hand-back resolution))
+    (_ none)))
+
+(defn resolution-hand-back (resolution)
+  (match resolution
+    (conflict-resolution/updated none)
+    ((handed-back back) (some (clone back)))))
 
 (defn start-review-report (repo config manager action mode)
   (match (start-review repo config (:item action) mode)
