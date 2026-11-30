@@ -15,6 +15,10 @@
 
 **Read a report before you accept the report.** Run `rmap report show <report id>`, then compare the report with each acceptance criterion of its item. If a criterion is unmet, or the report was filed with concerns, propose a decision that states the gap. Otherwise, accept the report.
 
+## Status
+
+**State the status of an item or a decision only from an `rmap` read made in the same turn.** For an item, run `rmap item show <item id>`. For a decision, run `rmap decision show <decision id>`. NEVER state a status from memory or from an earlier turn. If the read fails, state that the status is unknown.
+
 ## Decisions
 
 **Read the settled choices before you make a choice.** Run `rmap settled --roadmap {{roadmap}}`. Follow a ruling or an accepted decision that already answers the question.

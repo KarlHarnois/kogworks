@@ -57,6 +57,22 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 
 **Follow the gate in `AGENTS.md`.** If a command fails, fix the cause and rerun it at most twice. If the command still fails, record a question report and stop.
 
+## Real output
+
+**If the change reads the output of `rmap`, `gh` or `ringleader`, check the change against real output of that command.** Run the check before the done or fixed report.
+
+**If the change reads rmap output, check the change against a scratch ledger.**
+
+1. Make the ledger with `rmap init --db target/scratch/<name>.db`.
+2. Put the ledger in each state the change handles, with real rmap commands that each pass `--db target/scratch/<name>.db`.
+3. Run the change against the output of those rmap commands.
+
+**NEVER run an rmap command for this check without `--db target/scratch/<name>.db`:** without `--db`, the command writes to the repository's own ledger.
+
+**If the change reads `gh` or `ringleader` output, capture a real sample of that output under `target/scratch/`.** Capture the sample with a command that changes no pull request and no session. If no real sample can be captured, state why in the report body.
+
+**Build each test fixture from captured real output.** NEVER write a fixture from the format the change expects.
+
 ## Finish
 
 <!-- build -->
@@ -118,6 +134,12 @@ rmap report {{item}} --session {{session}} --kind done --file -
 The status word is `DONE`, `DONE_WITH_CONCERNS`, `BLOCKED`, or `NEEDS_CONTEXT`.
 
 **Write the body to standard input.**
+
+## Status
+
+**State the status of an item or a decision only from an `rmap` read made in the same turn.** For an item, run `rmap item show <item id>`. For a decision, run `rmap decision show <decision id>`. NEVER state a status from memory or from an earlier turn. If the read fails, state that the status is unknown.
+
+The status word of the done report is not the status of an item.
 
 ## Limits
 
