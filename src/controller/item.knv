@@ -55,7 +55,8 @@
             head (required-text pull "head" "pull_request.head")
             session (required-object item "session" "item.session")
             branch (required-text session "branch" "item.session.branch")
-            criteria (required-criteria item))
+            criteria (required-criteria item)
+            design-reviews (earlier-design-reviews pull head))
     (ok (->item-detail :pr pr
                        :head (clone head)
                        :branch branch
@@ -63,7 +64,7 @@
                        :title (optional-text item "title" "")
                        :kind (optional-text item "kind" "build")
                        :design-approval (design-approval-of pull head)
-                       :design-reviews (earlier-design-reviews pull head)))))
+                       :design-reviews design-reviews))))
 
 (type criteria->text
   (fn ((ref (vec string))) string))
@@ -144,29 +145,40 @@
     (none false)))
 
 (defn earlier-design-reviews (pull head)
-  (-> (review-list pull)
-      (filter (fn (review) (earlier-design-review? review head)))
-      (map review->design-review)
-      collect))
+  (let-try (reviews (parsed-design-reviews (review-list pull) 0 (vec)))
+    (ok (-> reviews
+            (filter (fn (review) (not= (:head review) head)))
+            (map clone)
+            collect))))
 
 (defn review-list (pull)
   (match (json-field pull "reviews")
     (none (vec))
     ((some value) (unwrap-or (json-array value) (vec)))))
 
-(defn earlier-design-review? (review head)
-  (and (review-field-is? review "kind" (str "design"))
-       (some? (review-text review "head"))
-       (not (review-field-is? review "head" head))))
+(defn parsed-design-reviews (reviews index parsed)
+  (cond
+    ((>= index (len reviews)) (ok parsed))
+    ((design-review? (at reviews index))
+     (let-try (found (parse-design-review (at reviews index) index))
+       (parsed-design-reviews reviews
+                              (inc index)
+                              (with-design-review! parsed found))))
+    (else (parsed-design-reviews reviews (inc index) parsed))))
 
-(defn review->design-review (review)
-  (->design-review :head (review-text-or-empty review "head")
-                   :reviewer (review-text-or-empty review "reviewer")))
+(defn design-review? (review)
+  (review-field-is? review "kind" (str "design")))
 
-(defn review-text-or-empty (review key)
-  (unwrap-or (review-text review key) (str)))
+(type parse-design-review
+  (fn ((ref json) int)
+    (result design-review item-error)))
 
-(defn review-text (review key)
-  (match (json-field review key)
-    (none none)
-    ((some value) (json-text value))))
+(defn parse-design-review (review index)
+  (let (path (str "pull_request.reviews[" index "]"))
+    (let-try (head (required-text review "head" (as-str (str path ".head")))
+              reviewer (required-text review "reviewer"
+                                      (as-str (str path ".reviewer"))))
+      (ok (->design-review :head head :reviewer reviewer)))))
+
+(defn with-design-review! (parsed found)
+  (do (push! parsed found) parsed))
