@@ -19,6 +19,7 @@
                                send-command-for)
 
 (use controller/session-watch repo-sessions session-view)
+(use controller/signal read-stop-signal)
 
 (export ->cleanup-route clean-sessions cleanup-route)
 
@@ -35,7 +36,8 @@
 
 (defenum delete-outcome
   deleted
-  refused)
+  refused
+  stopped)
 
 (type clean-sessions
   (fn ((ref cleanup-route)
@@ -100,11 +102,17 @@
 (defn with-refused (refused request outcome)
   (match outcome
     (deleted refused)
+    (stopped refused)
     (refused (do
                (push! refused (clone (:session request)))
                refused))))
 
 (defn failed-cleanup (route memory failure)
+  (if (stop-pending?)
+    (clone memory)
+    (reported-cleanup-failure route memory failure)))
+
+(defn reported-cleanup-failure (route memory failure)
   (match (:failure-notice memory)
     (unsent (tell-manager route (cleanup-error->message failure)))
     (sent (do)))
@@ -112,6 +120,11 @@
                     :failure-notice failure-notice/sent))
 
 (defn delete-session (route request)
+  (if (stop-pending?)
+    delete-outcome/stopped
+    (delete-listed-session route request)))
+
+(defn delete-listed-session (route request)
   (match (command-for (:runner route)
                       (runner-request/delete-session (clone request)))
     ((ok command) (run-delete route request command))
@@ -133,9 +146,14 @@
     delete-outcome))
 
 (defn refuse (route request detail)
-  (do
-    (tell-manager route (refused-message request detail))
-    delete-outcome/refused))
+  (if (stop-pending?)
+    delete-outcome/stopped
+    (do
+      (tell-manager route (refused-message request detail))
+      delete-outcome/refused)))
+
+(defn stop-pending? ()
+  (some? (read-stop-signal)))
 
 (defn refused-message (request detail)
   (str "kogworks controller could not delete session `"
