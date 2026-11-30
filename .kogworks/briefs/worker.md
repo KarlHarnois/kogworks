@@ -63,9 +63,10 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 
 **If the change reads rmap output, check the change against a scratch ledger.**
 
-1. Make the ledger with `rmap init --db target/scratch/<name>.db`.
-2. Put the ledger in each state the change handles, with real rmap commands that each pass `--db target/scratch/<name>.db`.
-3. Run the change against the output of those rmap commands.
+1. Make the scratch directory with `mkdir -p target/scratch`.
+2. Make the ledger with `rmap init --db target/scratch/<name>.db`.
+3. Put the ledger in each state the change handles, with real rmap commands that each pass `--db target/scratch/<name>.db`.
+4. Run the change against the output of those rmap commands.
 
 **NEVER run an rmap command for this check without `--db target/scratch/<name>.db`:** without `--db`, the command writes to the repository's own ledger.
 
