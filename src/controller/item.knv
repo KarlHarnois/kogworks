@@ -26,10 +26,18 @@
   :head string)
 
 (defstruct pull-review
-  :kind string
-  :verdict string
+  :kind review-kind
+  :verdict review-verdict
   :reviewer string
   :head string)
+
+(defenum review-kind
+  behavior
+  design)
+
+(defenum review-verdict
+  approve
+  changes)
 
 (defenum design-approval
   design-approved
@@ -41,7 +49,9 @@
   (empty-criteria string)
   (non-text-criterion int)
   (non-array-reviews string)
-  (invalid-review int field-error))
+  (invalid-review int field-error)
+  (unknown-review-kind int string)
+  (unknown-review-verdict int string))
 
 (defn item-error->message (failure)
   (match failure
@@ -55,7 +65,13 @@
      (str "`" path "` is not an array"))
     ((invalid-review index cause)
      (str "`pull_request.reviews[" index "]`: "
-          (field-error->message cause)))))
+          (field-error->message cause)))
+    ((unknown-review-kind index kind)
+     (str "`pull_request.reviews[" index "].kind` is `" kind
+          "`, not `behavior` or `design`"))
+    ((unknown-review-verdict index verdict)
+     (str "`pull_request.reviews[" index "].verdict` is `"
+          verdict "`, not `approve` or `changes`"))))
 
 (type parse-item-detail
   (fn ((ref json))
@@ -144,18 +160,32 @@
     (result pull-review item-error)))
 
 (defn review-record (value index)
-  (map-err (review-fields value)
-    (fn (cause) (item-error/invalid-review index cause))))
-
-(defn review-fields (value)
-  (let-try (kind (required-text value "kind" "kind")
-            verdict (required-text value "verdict" "verdict")
-            reviewer (required-text value "reviewer" "reviewer")
-            head (required-text value "head" "head"))
+  (let-try (kind-text (review-text value "kind" index)
+            verdict-text (review-text value "verdict" index)
+            kind (text->review-kind kind-text index)
+            verdict (text->review-verdict verdict-text index)
+            reviewer (review-text value "reviewer" index)
+            head (review-text value "head" index))
     (ok (->pull-review :kind kind
                        :verdict verdict
                        :reviewer reviewer
                        :head head))))
+
+(defn review-text (value key index)
+  (map-err (required-text value key key)
+    (fn (cause) (item-error/invalid-review index cause))))
+
+(defn text->review-kind (text index)
+  (cond
+    ((= text (str "behavior")) (ok review-kind/behavior))
+    ((= text (str "design")) (ok review-kind/design))
+    (else (err (item-error/unknown-review-kind index (clone text))))))
+
+(defn text->review-verdict (text index)
+  (cond
+    ((= text (str "approve")) (ok review-verdict/approve))
+    ((= text (str "changes")) (ok review-verdict/changes))
+    (else (err (item-error/unknown-review-verdict index (clone text))))))
 
 (defn with-review! (reviews review)
   (do (push! reviews review) reviews))
@@ -186,16 +216,30 @@
     bool))
 
 (defn approving-design-review? (review head)
-  (and (= (:kind review) (str "design"))
-       (= (:verdict review) (str "approve"))
+  (and (design-review? review)
+       (approving? review)
        (= (:head review) (clone head))))
 
 (type design-changes-review?
   (fn ((ref pull-review)) bool))
 
 (defn design-changes-review? (review)
-  (and (= (:kind review) (str "design"))
-       (= (:verdict review) (str "changes"))))
+  (and (design-review? review) (asks-for-changes? review)))
+
+(defn design-review? (review)
+  (match (:kind review)
+    (design true)
+    (behavior false)))
+
+(defn approving? (review)
+  (match (:verdict review)
+    (approve true)
+    (changes false)))
+
+(defn asks-for-changes? (review)
+  (match (:verdict review)
+    (approve false)
+    (changes true)))
 
 (defn design-review-of (review)
   (->design-review :reviewer (clone (:reviewer review))
