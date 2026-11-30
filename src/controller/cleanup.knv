@@ -1,0 +1,129 @@
+(module
+  "Deletes the runner sessions of the roadmap's finished items once their grace time is over, and tells the manager of each one it cannot delete.")
+
+(use controller/cleanup-plan ->cleanup-scope
+                             any-session-due? cleanup-ledger
+                             cleanup-requests cleanup-scope
+                             parse-cleanup-ledger)
+
+(use controller/factory factory-config)
+(use controller/merge-time read-clock)
+
+(use controller/process ->command command-detail execute
+                        successful?)
+
+(use controller/runner ->send-request delete-request
+                       runner-request)
+
+(use controller/runner-adapter command-for
+                               runner-error->message
+                               send-command-for
+                               sessions-from-output)
+
+(export clean-finished-sessions)
+
+(defenum cleanup-error
+  clock-unreadable
+  (read-failed string string))
+
+(defn clean-finished-sessions (repo config keep-seconds)
+  (match (planned-deletes repo config keep-seconds)
+    ((ok requests)
+     (for-each (iter requests)
+       (fn (request) (delete-session repo config request))))
+    ((err failure)
+     (tell-manager repo config (cleanup-error->message failure)))))
+
+(type planned-deletes
+  (fn ((ref str) (ref factory-config) int)
+    (result (vec delete-request) cleanup-error)))
+
+(defn planned-deletes (repo config keep-seconds)
+  (let-try (now (map-err (read-clock)
+                  (fn (_) cleanup-error/clock-unreadable))
+            ledger (read-ledger repo (:roadmap config)))
+    (let (scope (->cleanup-scope :manager (clone (:manager config))
+                                 :now now
+                                 :keep-seconds keep-seconds))
+      (if (any-session-due? ledger scope)
+        (listed-deletes repo config ledger scope)
+        (ok (vec))))))
+
+(type listed-deletes
+  (fn ((ref str)
+       (ref factory-config)
+       (ref cleanup-ledger)
+       (ref cleanup-scope))
+    (result (vec delete-request) cleanup-error)))
+
+(defn listed-deletes (repo config ledger scope)
+  (let-try (listed (read-listed-sessions repo config))
+    (ok (cleanup-requests ledger listed scope))))
+
+(defn read-ledger (repo roadmap)
+  (let (command (export-command))
+    (then-ok (read-output repo command)
+      (fn (text)
+        (map-err (parse-cleanup-ledger text roadmap)
+          (fn (reason)
+            (cleanup-error/read-failed (clone (:label command)) reason)))))))
+
+(defn read-listed-sessions (repo config)
+  (let-try (command (map-err (command-for (:runner config)
+                                          runner-request/list-sessions)
+                             (fn (failure)
+                               (cleanup-error/read-failed (str "session list")
+                                                          (runner-error->message
+                                                            failure))))
+            text (read-output repo command))
+    (map-err (sessions-from-output (as-str text))
+      (fn (failure)
+        (cleanup-error/read-failed (clone (:label command))
+                                   (runner-error->message failure))))))
+
+(defn read-output (repo command)
+  (let (outcome (execute repo command))
+    (if (successful? outcome)
+      (ok (clone (:stdout outcome)))
+      (err (cleanup-error/read-failed (clone (:label command))
+                                      (command-detail outcome))))))
+
+(defn export-command ()
+  (->command :program (str "rmap")
+             :args (vec (str "export"))
+             :label (str "rmap export")))
+
+(defn delete-session (repo config request)
+  (match (command-for (:runner config)
+                      (runner-request/delete-session (clone request)))
+    ((ok command) (run-delete repo config request command))
+    ((err failure)
+     (tell-manager repo config
+                   (refused-message request (runner-error->message failure))))))
+
+(defn run-delete (repo config request command)
+  (let (outcome (execute repo command))
+    (if (successful? outcome)
+      (do)
+      (tell-manager repo config
+                    (refused-message request (command-detail outcome))))))
+
+(defn refused-message (request detail)
+  (str "kogworks controller could not delete session `"
+       (:session request)
+       "`: " detail "; it keeps the session."))
+
+(defn cleanup-error->message (failure)
+  (match failure
+    (clock-unreadable (str "kogworks controller could not clean up finished sessions: the clock is unreadable."))
+    ((read-failed command detail)
+     (str "kogworks controller could not clean up finished sessions: `"
+          command "` failed: " detail))))
+
+(defn tell-manager (repo config message)
+  (let (command (send-command-for (:runner config)
+                                  (->send-request :session (clone (:manager
+                                                                    config))
+                                                  :message message)))
+    (execute repo command)
+    (do)))

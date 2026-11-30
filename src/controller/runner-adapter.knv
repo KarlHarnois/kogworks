@@ -8,12 +8,17 @@
 
 (use controller/process ->command command)
 
-(use controller/runner runner-error runner-request
-                       send-request start-request)
+(use controller/runner ->runner-repo ->runner-session
+                       delete-force delete-request
+                       runner-error runner-repo
+                       runner-request runner-session
+                       send-request session-state
+                       start-request)
 
 (export agents-from-output command-for known-runner-name?
-        known-runners-text message-command runner
-        runner->text runner-error->message runner-program
+        known-runners-text message-command repos-from-output
+        runner runner->text runner-error->message
+        runner-program runner-sessions-from-output
         send-command-for sessions-from-output text->runner)
 
 (defrunners runner-names known-runners-text runner
@@ -62,7 +67,27 @@
     ((invalid-agents-output reason)
      (str "cannot read the agent list: " reason))
     ((invalid-sessions-output reason)
-     (str "invalid JSON: " reason))))
+     (str "invalid JSON: " reason))
+    ((invalid-repos-output reason)
+     (str "cannot read the repo list: " reason))))
+
+(type runner-sessions-from-output
+  (fn ((ref str))
+    (result (vec runner-session) runner-error)))
+
+(defn runner-sessions-from-output (text)
+  (map-err (then-ok (map-err (parse-json text) json-error->message)
+             (fn (document) (parsed-sessions document)))
+           (fn (reason) (runner-error/invalid-sessions-output reason))))
+
+(type repos-from-output
+  (fn ((ref str))
+    (result (vec runner-repo) runner-error)))
+
+(defn repos-from-output (text)
+  (map-err (then-ok (map-err (parse-json text) json-error->message)
+             (fn (document) (parsed-repos document)))
+           (fn (reason) (runner-error/invalid-repos-output reason))))
 
 (defn builder-for (runner)
   (match runner
@@ -86,8 +111,12 @@
                               (clone (:agent start))
                               (vec (str "--main-checkout"))
                               (clone (:prompt start)))))
+    ((delete-session delete)
+     (ok (delete-command program delete)))
     (list-agents (ok (agents-command program)))
-    (list-sessions (ok (sessions-command program)))))
+    (list-sessions (ok (sessions-command program)))
+    (list-repos (ok (repos-command program)))
+    ((restart session) (ok (restart-command program session)))))
 
 (type send-command
   (fn ((ref string) (ref send-request))
@@ -150,6 +179,34 @@
   (if (= (len flags) 0)
     (str)
     (str " " (join flags " "))))
+
+(type delete-command
+  (fn ((ref string) (ref delete-request))
+    command))
+
+(defn delete-command (program request)
+  (let (args (delete-args (clone (:session request))
+                          (:force request)))
+    (->command :program (str program)
+               :args (clone args)
+               :label (str program " " (join args " ")))))
+
+(defn delete-args (session force)
+  (match force
+    (delete-force/forced (vec (str "delete") session (str "--force")))
+    (delete-force/unforced (vec (str "delete") session))))
+
+(defn repos-command (program)
+  (->command :program (str program)
+             :args (vec (str "repo")
+                        (str "list")
+                        (str "--json"))
+             :label (str program " repo list --json")))
+
+(defn restart-command (program session)
+  (->command :program (str program)
+             :args (vec (str "restart") (clone session))
+             :label (str program " restart " session)))
 
 (defn agents-command (program)
   (->command :program (str program)
@@ -224,3 +281,61 @@
 (defn session-name (session)
   (then-some (json-field session "name")
     (fn (name) (json-text name))))
+
+(defn parsed-sessions (document)
+  (let-try (items (result-items document "sessions"))
+    (ok (reduce items (vec)
+          (fn (parsed item)
+            (with-listed-session parsed (parse-runner-session item)))))))
+
+(defn with-listed-session (parsed item)
+  (match item
+    ((ok session) (with-item! parsed session))
+    ((err _) parsed)))
+
+(defn parsed-repos (document)
+  (let-try (items (result-items document "repos"))
+    (reduce items (ok (vec))
+      (fn (parsed item)
+        (with-parsed parsed (parse-runner-repo item))))))
+
+(defn with-parsed (parsed item)
+  (then-ok parsed
+    (fn (found)
+      (map-ok item
+        (fn (one) (with-item! found one))))))
+
+(defn result-items (document key)
+  (ok-or (-> (json-field document "result")
+             (then-some (fn (result) (json-field result key)))
+             (then-some (fn (items) (json-array items))))
+         (str "the output has no `result." key "` array")))
+
+(defn parse-runner-session (value)
+  (let-try (name (required-text value "name")
+            repo (required-text value "repo")
+            state (required-text value "state"))
+    (ok (->runner-session :name name
+                          :repo repo
+                          :state (session-state-of state)))))
+
+(defn parse-runner-repo (value)
+  (let-try (name (required-text value "name")
+            path (required-text value "path"))
+    (ok (->runner-repo :name name :path path))))
+
+(defn required-text (value key)
+  (ok-or (then-some (json-field value key)
+           (fn (found) (json-text found)))
+         (str "an entry has no `" key "` text")))
+
+(defn session-state-of (text)
+  (cond
+    ((= text (str "working")) session-state/working)
+    ((= text (str "waiting")) session-state/waiting)
+    ((= text (str "exited")) session-state/exited)
+    ((= text (str "stopped")) session-state/stopped)
+    (else (session-state/other text))))
+
+(defn with-item! (parsed found)
+  (do (push! parsed found) parsed))

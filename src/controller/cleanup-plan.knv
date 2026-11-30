@@ -1,0 +1,221 @@
+(module
+  "Reads the closed items and the recorded sessions from `rmap export`, and picks the sessions the controller deletes.")
+
+(use controller/json json json-array json-error->message
+                     json-field json-text parse-json)
+
+(use controller/fields field-error field-error->message
+                       required-text)
+
+(use controller/runner ->delete-request delete-force)
+(use controller/timestamp timestamp-seconds)
+
+(export ->cleanup-scope any-session-due? cleanup-ledger
+        cleanup-requests cleanup-scope parse-cleanup-ledger)
+
+(def closed-statuses (vec "merged" "accepted" "dropped"))
+
+(defstruct closed-item
+  :id string
+  :closed-at int)
+
+(defstruct recorded-session
+  :name string
+  :item string
+  :kind session-kind)
+
+(defenum session-kind
+  work
+  review)
+
+(defstruct cleanup-ledger
+  :closed (vec closed-item)
+  :sessions (vec recorded-session))
+
+(defenum ledger-error
+  (missing-field field-error)
+  (unreadable-time string string))
+
+(defstruct cleanup-scope
+  :manager string
+  :now int
+  :keep-seconds int)
+
+(defn parse-cleanup-ledger (text roadmap)
+  (match (parse-json (as-str text))
+    ((ok document)
+     (map-err (ledger-of document roadmap) ledger-error->message))
+    ((err failure)
+     (err (str "invalid JSON: " (json-error->message failure))))))
+
+(defn cleanup-requests (ledger listed scope)
+  (requests-from! ledger listed scope 0 (vec)))
+
+(defn any-session-due? (ledger scope)
+  (any? (iter (:sessions ledger))
+    (fn (session)
+      (grace-over? ledger scope (:item session)))))
+
+(type ledger-of
+  (fn ((ref json) (ref string))
+    (result cleanup-ledger ledger-error)))
+
+(defn ledger-of (document roadmap)
+  (let-try (closed (roadmap-closed-items! (array-at document "items")
+                                          roadmap 0
+                                          (vec))
+            sessions (recorded-sessions! (array-at document "sessions")
+                                         0
+                                         (vec)))
+    (ok (->cleanup-ledger :closed closed :sessions sessions))))
+
+(type roadmap-closed-items!
+  (fn ((ref (vec json))
+       (ref string)
+       int
+       (vec closed-item))
+    (result (vec closed-item) ledger-error)))
+
+(defn roadmap-closed-items! (items roadmap index closed)
+  (if (>= index (len items))
+    (ok closed)
+    (let-try (found (closed-item-of (at items index) roadmap index))
+      (push-some! closed found)
+      (recur items roadmap (inc index) closed))))
+
+(type recorded-sessions!
+  (fn ((ref (vec json))
+       int
+       (vec recorded-session))
+    (result (vec recorded-session) ledger-error)))
+
+(defn recorded-sessions! (sessions index recorded)
+  (if (>= index (len sessions))
+    (ok recorded)
+    (let-try (found (recorded-session-of (at sessions index) index))
+      (push! recorded found)
+      (recur sessions (inc index) recorded))))
+
+(defn push-some! (items found)
+  (match found
+    ((some item) (push! items item))
+    (none (do))))
+
+(type array-at
+  (fn ((ref json) (ref str)) (vec json)))
+
+(defn array-at (document key)
+  (-> (json-field document key)
+      (then-some (fn (value) (json-array value)))
+      (unwrap-or (vec))))
+
+(defn closed-item-of (item roadmap index)
+  (if (and (= (text-at item "roadmap")
+              (some (clone roadmap)))
+           (closed-status? (text-at item "status")))
+    (map-ok (closed-item-at item index) some)
+    (ok none)))
+
+(defn closed-status? (status)
+  (match status
+    ((some text) (contains? closed-statuses (as-str text)))
+    (none false)))
+
+(type closed-item-at
+  (fn ((ref json) int)
+    (result closed-item ledger-error)))
+
+(defn closed-item-at (item index)
+  (let-try (id (required-text item "id"
+                              (as-str (record-path "items" index "id")))
+            closed-at (required-text item "closed_at"
+                                     (as-str
+                                       (record-path "items" index "closed_at")))
+            seconds (time-seconds (record-path "items" index "closed_at")
+                                  closed-at))
+    (ok (->closed-item :id id :closed-at seconds))))
+
+(defn time-seconds (path text)
+  (ok-or (timestamp-seconds (as-str text))
+         (ledger-error/unreadable-time path (clone text))))
+
+(type recorded-session-of
+  (fn ((ref json) int)
+    (result recorded-session ledger-error)))
+
+(defn recorded-session-of (session index)
+  (let-try (name (required-text session "name"
+                                (as-str (record-path "sessions" index "name")))
+            item (required-text session "item_id"
+                                (as-str
+                                  (record-path "sessions" index "item_id")))
+            kind (required-text session "kind"
+                                (as-str (record-path "sessions" index "kind"))))
+    (ok (->recorded-session :name name
+                            :item item
+                            :kind (text->session-kind (as-str kind))))))
+
+(defn record-path (array index field)
+  (str array "[" index "]." field))
+
+(defn ledger-error->message (failure)
+  (match failure
+    ((missing-field cause) (field-error->message cause))
+    ((unreadable-time path text)
+     (str "`" path "` is not an RFC 3339 time: `" text "`"))))
+
+(type text-at
+  (fn ((ref json) (ref str))
+    (option string)))
+
+(defn text-at (value key)
+  (then-some (json-field value key)
+    (fn (found) (json-text found))))
+
+(defn text->session-kind (text)
+  (if (= text "review") session-kind/review session-kind/work))
+
+(defn requests-from! (ledger listed scope index requests)
+  (if (>= index (len (:sessions ledger)))
+    requests
+    (requests-from! ledger listed scope
+                    (inc index)
+                    (with-request! ledger listed scope
+                                   requests
+                                   (at (:sessions ledger) index)))))
+
+(defn with-request! (ledger listed scope requests session)
+  (if (deletable? ledger listed scope requests session)
+    (do (push! requests (delete-request-for session)) requests)
+    requests))
+
+(defn deletable? (ledger listed scope requests session)
+  (and (not (manager-session? scope session))
+       (contains? listed (clone (:name session)))
+       (not (requested? requests session))
+       (grace-over? ledger scope (:item session))))
+
+(defn manager-session? (scope session)
+  (= (as-str (:name session))
+     (as-str (:manager scope))))
+
+(defn requested? (requests session)
+  (any? (iter requests)
+    (fn (request)
+      (= (:session request) (:name session)))))
+
+(defn grace-over? (ledger scope item)
+  (any? (iter (:closed ledger))
+    (fn (closed)
+      (and (= (:id closed) item)
+           (>= (- (:now scope) (:closed-at closed))
+               (:keep-seconds scope))))))
+
+(defn delete-request-for (session)
+  (->delete-request :session (clone (:name session))
+                    :force (session-force (:kind session))))
+
+(defn session-force (kind)
+  (match kind
+    (review delete-force/forced)
+    (work delete-force/unforced)))
