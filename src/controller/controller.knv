@@ -31,7 +31,10 @@
                         read-manager read-runner role)
 
 (use controller/fields field-error->message)
-(use controller/item-list active-count read-item-list)
+
+(use controller/item-list active-count active-ids
+                          read-item-list)
+
 (use controller/json json-error->message parse-json)
 (use controller/lifecycle empty-progress log-progress)
 (use controller/log ->stop-load active-reading)
@@ -41,9 +44,10 @@
 (use controller/log-mark ->pass-marks last-line later-line
                          pass-marks)
 
-(use controller/log-report ->alive-clock merge-log-item
-                           print-alive print-events
-                           print-failure print-signal-stop
+(use controller/log-report ->alive-clock log-opening
+                           merge-log-item print-alive
+                           print-events print-failure
+                           print-replay print-signal-stop
                            print-start print-stop
                            print-stop-raised
                            printed-progress
@@ -212,6 +216,10 @@
   :halt pass-halt
   :kept-failures int)
 
+(defstruct roadmap-start
+  :active (vec string)
+  :max-active (option int))
+
 (defenum pass-halt
   (failed failure-report)
   (signalled stop-signal))
@@ -360,59 +368,78 @@
     run-end))
 
 (defn run-controller-from (repo config settings mode)
-  (let (remote (clone (:remote settings)))
-    (match (poll-roadmap-load repo config)
-      ((ok load)
-       (let (start-line (print-start remote
-                                     (:roadmap config)
-                                     (some (clone (:manager config)))
-                                     load))
-         (start-controller-with repo config settings mode
-                                (->roadmap-scope :roadmap (clone (:roadmap
-                                                                   config))
-                                                 :max-active (:max-active load))
-                                (quiet-after-line (heard-at 0)
-                                                  (line-age-of start-line)
-                                                  (elapsed-seconds settings)))))
-      ((err failure) (start-end failure (named-roadmap config))))))
+  (match (read-roadmap-start repo config)
+    ((ok start)
+     (open-controller repo config settings mode start))
+    ((err failure) (start-end failure (named-roadmap config)))))
 
-(type poll-roadmap-load
+(type read-roadmap-start
   (fn ((ref str) (ref factory-config))
-    (result roadmap-load failure-report)))
+    (result roadmap-start failure-report)))
 
-(defn poll-roadmap-load (repo config)
-  (let-try (active (map-err (poll-active-count repo (:roadmap config))
-                     (fn (failure) (item-list-start-failure config failure)))
+(defn read-roadmap-start (repo config)
+  (let-try (items (map-err (read-item-list repo (:roadmap config))
+                    (fn (failure) (item-list-start-failure config failure)))
             max-active (map-err (poll-max-active repo config)
                          (fn (failure) (start-failure config failure))))
-    (ok (->roadmap-load :active active :max-active max-active))))
+    (ok (->roadmap-start :active (active-ids items)
+                         :max-active max-active))))
 
 (defn item-list-start-failure (config failure)
   (start-failure config
                  (controller-error/item-list-failed failure)))
 
-(type start-controller-with
+(type open-controller
   (fn ((ref str)
        (ref factory-config)
        (ref controller-settings)
-       run-mode roadmap-scope quiet-clock)
+       run-mode roadmap-start)
     run-end))
 
-(defn start-controller-with (repo config settings mode scope quiet)
-  (match (start-progress repo (:roadmap config))
-    ((err failure)
-     (start-end (->failure-report :manager (configured-manager config)
-                                  :error failure)
-                (stopped-roadmap/scoped scope)))
-    ((ok progress)
-     (run-controller-loop repo config settings mode
-                          (->run-state :notices (vec)
-                                       :watch (->session-watch :checked-at none
-                                                               :watched (vec)
-                                                               :cleanup (fresh-cleanup-memory))
-                                       :progress progress
-                                       :roadmap-scope scope
-                                       :quiet quiet)))))
+(defn open-controller (repo config settings mode start)
+  (let (scope (->roadmap-scope :roadmap (clone (:roadmap config))
+                               :max-active (:max-active start)))
+    (match (start-progress repo (:roadmap config) (:active start))
+      ((err failure)
+       (start-end (->failure-report :manager (configured-manager config)
+                                    :error failure)
+                  (stopped-roadmap/scoped scope)))
+      ((ok opening)
+       (run-opened repo config settings mode
+                   (start-load start)
+                   opening scope)))))
+
+(defn start-load (start)
+  (->roadmap-load :active (len (:active start))
+                  :max-active (:max-active start)))
+
+(type run-opened
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       run-mode roadmap-load log-opening roadmap-scope)
+    run-end))
+
+(defn run-opened (repo config settings mode load opening scope)
+  (let (remote (clone (:remote settings)))
+    (do
+      (print-replay remote (:replay opening))
+      (let (start-line (print-start remote
+                                    (:roadmap config)
+                                    (some (clone (:manager config)))
+                                    load))
+        (run-controller-loop repo config settings mode
+                             (->run-state
+                               :notices (vec)
+                               :watch (->session-watch :checked-at none
+                                                       :watched (vec)
+                                                       :cleanup (fresh-cleanup-memory))
+                               :progress (clone (:progress opening))
+                               :roadmap-scope scope
+                               :quiet (quiet-after-line (heard-at 0)
+                                                        (line-age-of start-line)
+                                                        (elapsed-seconds
+                                                          settings))))))))
 
 (type run-controller-loop
   (fn ((ref str)
@@ -1351,10 +1378,6 @@
              :args (vec (str "list") (str "--json"))
              :label (str "rmap list --json")))
 
-(defn poll-active-count (repo roadmap)
-  (map-ok (read-item-list repo roadmap)
-    (fn (items) (active-count items))))
-
 (defn parse-document (action command text)
   (match (parse-json (as-str text))
     ((ok document) (ok document))
@@ -1431,6 +1454,10 @@
   (match (poll-active-count repo roadmap)
     ((ok active) (active-reading/counted active))
     ((err _) active-reading/unread)))
+
+(defn poll-active-count (repo roadmap)
+  (map-ok (read-item-list repo roadmap)
+    (fn (items) (active-count items))))
 
 (defn start-failure (config failure)
   (->failure-report :manager (configured-manager config)
