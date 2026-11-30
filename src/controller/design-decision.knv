@@ -1,24 +1,40 @@
 (module
-  "Reads the owner's answer to a build's design stop decision from rmap, and raises that decision through rmap.")
+  "Reads the owner's answer to a build's design stop decision from rmap's decision list, and writes and raises that decision through rmap.")
 
 (use controller/design-stop design-stop stop-answer
-                            stop-answer-in stop-document
-                            stop-title)
+                            stop-choice)
 
 (use controller/failure ->action-failure controller-error)
 
-(use controller/fields field-error->message required-object
-                       required-text)
+(use controller/fields field-error field-error->message
+                       required-field required-number
+                       required-object required-text)
 
-(use controller/json json-error->message parse-json)
+(use controller/item design-review)
+
+(use controller/json json json-array json-error->message
+                     parse-json)
 
 (use controller/process ->command command command-detail
                         execute execute-with-input
                         successful?)
 
-(export raise-stop read-stop-answer)
+(use factory/json text->json)
+
+(export decision-error raise-stop read-stop-answer
+        stop-answer-in stop-title)
 
 (def stop-action (str "review"))
+
+(def stop-choices
+  (vec stop-choice/merge stop-choice/another-round
+       stop-choice/drop))
+
+(defenum decision-error
+  (field field-error)
+  (non-array-decisions string)
+  (non-whole-option string (parse-error int))
+  (unknown-option int))
 
 (type read-stop-answer
   (fn ((ref str) (ref design-stop))
@@ -34,26 +50,153 @@
 (type raise-stop
   (fn ((ref str)
        (ref string)
-       (ref design-stop))
+       (ref design-stop)
+       (ref design-review))
     (result string controller-error)))
 
-(defn raise-stop (repo roadmap stop)
+(defn raise-stop (repo roadmap stop latest)
   (let (command (propose-command roadmap (:item stop))
         outcome (execute-with-input repo command
-                                    (as-str (stop-document stop))))
+                                    (as-str (stop-document stop latest))))
     (if (successful? outcome)
       (decision-id-from-output stop command (:stdout outcome))
       (err (command-failure (:item stop) command outcome)))))
 
+(type stop-answer-in
+  (fn ((ref json) (ref string))
+    (result (option stop-answer) decision-error)))
+
+(defn stop-answer-in (document title)
+  (let-try (decisions (listed-decisions document)
+            titled (titled-decisions decisions title 0 (vec)))
+    (newest-answer titled)))
+
+(defn stop-title (stop)
+  (str "Choose how "
+       (:item stop)
+       " finishes after "
+       (len (:changes stop))
+       " design reviews asked for changes"))
+
 (defn answer-from-output (stop command text)
   (match (parse-json (as-str text))
-    ((ok document)
-     (ok (stop-answer-in document (stop-title stop))))
+    ((ok document) (answer-in-document stop command document))
     ((err failure)
      (err (invalid-output (:item stop)
                           command
                           (str "invalid JSON: "
                                (json-error->message failure)))))))
+
+(defn answer-in-document (stop command document)
+  (match (stop-answer-in document (stop-title stop))
+    ((ok answer) (ok answer))
+    ((err failure)
+     (err (invalid-output (:item stop)
+                          command
+                          (decision-error->message failure))))))
+
+(defn decision-error->message (failure)
+  (match failure
+    ((field cause) (field-error->message cause))
+    ((non-array-decisions path)
+     (str "`" path "` is not an array"))
+    ((non-whole-option path cause)
+     (str "`" path "` is not a whole number: " cause))
+    ((unknown-option option)
+     (str "the decision option " option
+          " is not one of the "
+          (len stop-choices)
+          " options the controller offers"))))
+
+(type listed-decisions
+  (fn ((ref json))
+    (result (vec json) decision-error)))
+
+(defn listed-decisions (document)
+  (let-try (found (required-field document "decisions" "decisions"))
+    (decisions-array found)))
+
+(defn decisions-array (found)
+  (match (json-array found)
+    ((some decisions) (ok decisions))
+    (none (err (decision-error/non-array-decisions (str "decisions"))))))
+
+(type titled-decisions
+  (fn ((ref (vec json))
+       (ref string)
+       int
+       (vec json))
+    (result (vec json) decision-error)))
+
+(defn titled-decisions (decisions title index found)
+  (if (>= index (len decisions))
+    (ok found)
+    (let-try (decision-title (required-text (at decisions index)
+                                            "title"
+                                            "decisions[].title"))
+      (titled-decisions decisions title
+                        (inc index)
+                        (with-titled! found
+                                      (at decisions index)
+                                      decision-title
+                                      title)))))
+
+(defn with-titled! (found decision decision-title title)
+  (if (= decision-title (clone title))
+    (do (push! found (clone decision)) found)
+    found))
+
+(defn newest-answer (titled)
+  (match (last titled)
+    (none (ok none))
+    ((some decision) (map-ok (decision-answer decision) some))))
+
+(type decision-answer
+  (fn ((ref json))
+    (result stop-answer decision-error)))
+
+(defn decision-answer (decision)
+  (let-try (status (required-text decision "status" "decisions[].status"))
+    (status-answer decision status)))
+
+(defn status-answer (decision status)
+  (cond
+    ((= status (str "proposed")) (ok stop-answer/open))
+    ((= status (str "accepted")) (accepted-answer decision))
+    (else (ok stop-answer/closed))))
+
+(type accepted-answer
+  (fn ((ref json))
+    (result stop-answer decision-error)))
+
+(defn accepted-answer (decision)
+  (let-try (outcome (required-object decision "outcome" "decisions[].outcome")
+            option-text (required-number outcome "option"
+                                         "decisions[].outcome.option")
+            option (whole-option option-text)
+            choice (option->choice option))
+    (ok (stop-answer/accepted choice))))
+
+(type whole-option
+  (fn (string) (result int decision-error)))
+
+(defn whole-option (text)
+  (match (parse (as-str text))
+    ((ok option) (ok option))
+    ((err cause)
+     (err (decision-error/non-whole-option (str "decisions[].outcome.option")
+                                           cause)))))
+
+(defn option->choice (option)
+  (match (number->choice option)
+    ((some choice) (ok choice))
+    (none (err (decision-error/unknown-option option)))))
+
+(defn number->choice (number)
+  (if (and (>= number 1)
+           (<= number (len stop-choices)))
+    (some (clone (at stop-choices (dec number))))
+    none))
 
 (defn decision-id-from-output (stop command text)
   (match (parse-json (as-str text))
@@ -75,6 +218,74 @@
 (defn decision-id (document)
   (let-try (decision (required-object document "decision" "decision"))
     (required-text decision "id" "decision.id")))
+
+(defn stop-document (stop latest)
+  (str "{\"title\":"
+       (text->json (stop-title stop))
+       ",\"context\":"
+       (text->json (stop-context stop latest))
+       ",\"options\":["
+       (-> stop-choices
+           (map (fn (choice) (choice->json stop choice)))
+           collect
+           (join ","))
+       "],\"recommendation\":{\"option\":"
+       (choice->number stop-choice/merge)
+       ",\"reason\":"
+       (text->json (recommendation-reason))
+       "}}"))
+
+(defn choice->number (choice)
+  (match (find (collect (range 1 (inc (len stop-choices))))
+           (fn (number)
+             (= (number->choice (deref number))
+                (some (clone choice)))))
+    ((some number) (deref number))
+    (none 0)))
+
+(defn stop-context (stop latest)
+  (str (:item stop)
+       " has had "
+       (len (:changes stop))
+       " design reviews that asked for changes, which reaches the factory's design-review limit of "
+       (:rounds (:limit stop))
+       ". The controller starts no further design reviewer for it and does not merge it until you decide. "
+       "The behavior review approved head "
+       (:head stop)
+       " and every acceptance criterion is met on it. "
+       "The findings left are in the latest design review that asked for changes, by "
+       (:reviewer latest)
+       " at head "
+       (:head latest)
+       ", which sent them to the manager."))
+
+(defn choice->json (stop choice)
+  (str "{\"title\":"
+       (text->json (choice-title stop choice))
+       ",\"description\":"
+       (text->json (choice-description stop choice))
+       "}"))
+
+(defn choice-title (stop choice)
+  (match choice
+    (merge (str "Accept the remaining findings as follow-ups and merge on the next approvals"))
+    (another-round (str "Run one more design round"))
+    (drop (str "Drop " (:item stop)))))
+
+(defn choice-description (stop choice)
+  (match choice
+    (merge (str "The manager turns the findings left into follow-up items, and the controller merges "
+                (:item stop)
+                " on its next merge action without another design review."))
+    (another-round (str "The controller starts one more design reviewer on the current head. "
+                        "If that review asks for changes, the controller raises a new decision."))
+    (drop (str "The owner or the manager drops "
+               (:item stop)
+               " with `rmap item drop`, and the controller holds it until then."))))
+
+(defn recommendation-reason ()
+  (str "The behavior review approved the head and every acceptance criterion is met, "
+       "so the findings left can ship as follow-ups."))
 
 (defn list-command (item)
   (->command :program (str "rmap")

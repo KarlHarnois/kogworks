@@ -1,8 +1,12 @@
+(use controller/design-decision decision-error
+                                stop-answer-in stop-title)
+
 (use controller/design-stop ->design-stop design-step
                             design-step-for stop-answer
-                            stop-answer-in stop-title)
+                            stop-choice)
 
 (use controller/factory ->design-review-limit)
+(use controller/fields field-error)
 (use controller/item ->design-review)
 (use controller/json parse-json)
 (use fixtures/controller-fixture read-text)
@@ -17,52 +21,84 @@
                  :changes (changes count)))
 
 (defn changes (count)
-  (collect (map (range 0 count)
-             (fn (round)
-               (->design-review :reviewer (str "design-rm-2f77-" round)
-                                :head (str round))))))
+  (collect (map (range 0 count) review-of-round)))
+
+(defn review-of-round (round)
+  (->design-review :reviewer (str "design-rm-2f77-" round)
+                   :head (str round)))
 
 (defn listed-answer (name)
-  (let (text (unwrap-ok (read-text
-                          (as-str (str "tests/fixtures/rmap/" name ".json"))))
-        document (unwrap-ok (parse-json (as-str text))))
-    (stop-answer-in document stop-title-text)))
+  (answer-in-text
+    (unwrap-ok (read-text (as-str (str "tests/fixtures/rmap/" name ".json"))))))
+
+(defn answer-in-text (text)
+  (stop-answer-in (unwrap-ok (parse-json (as-str text)))
+                  stop-title-text))
+
+(defn decision-text (status outcome)
+  (str "{\"decisions\":[{\"title\":\"" stop-title-text
+       "\",\"status\":\"" status "\",\"outcome\":" outcome
+       "}]}"))
 
 (deftest starts-a-design-review-below-the-limit
   (assert (= (design-step-for (stop-with 2) none) design-step/review)))
 
-(deftest raises-a-decision-at-the-limit
-  (assert (= (design-step-for (stop-with 3) none) design-step/raise)))
+(deftest raises-a-decision-at-the-limit-with-the-latest-changes-review
+  (assert (= (design-step-for (stop-with 3) none)
+             (design-step/raise (review-of-round 2)))))
 
 (deftest holds-while-the-decision-is-open
   (assert (= (design-step-for (stop-with 3) (some stop-answer/open))
              design-step/hold)))
 
-(deftest merges-on-the-accepted-follow-up-option
+(deftest merges-on-the-accepted-merge-choice
   (assert (= (design-step-for (stop-with 3)
-                              (some (stop-answer/accepted 1)))
+                              (some (stop-answer/accepted stop-choice/merge)))
              design-step/merge)))
 
-(deftest reviews-once-more-on-the-accepted-round-option
+(deftest reviews-once-more-on-the-accepted-another-round-choice
   (assert (= (design-step-for (stop-with 3)
-                              (some (stop-answer/accepted 2)))
+                              (some (stop-answer/accepted
+                                      stop-choice/another-round)))
              design-step/review)))
 
-(deftest holds-on-the-accepted-drop-option
+(deftest holds-on-the-accepted-drop-choice
   (assert (= (design-step-for (stop-with 3)
-                              (some (stop-answer/accepted 3)))
+                              (some (stop-answer/accepted stop-choice/drop)))
              design-step/hold)))
 
 (deftest titles-the-decision-with-the-build-and-the-rounds
   (assert (= (stop-title (stop-with 3)) stop-title-text)))
 
 (deftest reads-no-answer-from-an-empty-decision-list
-  (assert (= (listed-answer "decision-list-none") none)))
+  (assert (= (listed-answer "decision-list-none") (ok none))))
 
 (deftest reads-an-open-decision
   (assert (= (listed-answer "decision-list-open")
-             (some stop-answer/open))))
+             (ok (some stop-answer/open)))))
 
-(deftest reads-the-accepted-option
+(deftest reads-the-accepted-choice
   (assert (= (listed-answer "decision-list-merge")
-             (some (stop-answer/accepted 1)))))
+             (ok (some (stop-answer/accepted stop-choice/merge))))))
+
+(deftest reads-the-newest-decision-with-the-stop-title
+  (assert (= (listed-answer "decision-list-reproposed")
+             (ok (some (stop-answer/accepted stop-choice/merge))))))
+
+(deftest rejects-a-list-without-decisions
+  (assert (= (answer-in-text (str "{\"schema_version\":4}"))
+             (err (decision-error/field (field-error/missing-field (str "decisions")))))))
+
+(deftest rejects-decisions-that-are-not-an-array
+  (assert (= (answer-in-text (str "{\"decisions\":{}}"))
+             (err (decision-error/non-array-decisions (str "decisions"))))))
+
+(deftest rejects-a-decision-without-a-status
+  (assert (= (answer-in-text (str "{\"decisions\":[{\"title\":\""
+                                  stop-title-text "\"}]}"))
+             (err (decision-error/field (field-error/missing-field (str "decisions[].status")))))))
+
+(deftest rejects-an-option-the-controller-does-not-offer
+  (assert (= (answer-in-text (decision-text (str "accepted")
+                                            (str "{\"option\":4}")))
+             (err (decision-error/unknown-option 4)))))
