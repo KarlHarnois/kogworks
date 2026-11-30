@@ -1,69 +1,24 @@
 (module
-  "Parses the rmap and gh output that the status command reads.")
+  "Parses the rmap and gh output that the status command reads, beyond the item list.")
 
-(use controller/fields field-error->message required-number
-                       required-object required-text)
+(use controller/fields field-error required-array
+                       required-number required-object
+                       required-text)
 
-(use controller/json json json-array json-error->message
-                     json-field parse-json)
+(use controller/item-list item-status output-error
+                          parse-document required-status)
 
-(export ->blocked-item ->proposed-decision ->roadmap-item
-        ->status-name blocked-item item-kind item-status
+(use controller/json json json-field)
+
+(export ->blocked-item ->proposed-decision blocked-item
         mergeable-state parse-blocked-item
-        parse-decision-list parse-item-list
-        parse-mergeable-state parse-pull-request
-        proposed-decision roadmap-item status->text
-        status-names)
-
-(def status-names
-  (vec (->status-name :status item-status/open :text (str "open"))
-       (->status-name :status item-status/dispatched
-                      :text (str "dispatched"))
-       (->status-name :status item-status/reported
-                      :text (str "reported"))
-       (->status-name :status item-status/in-review
-                      :text (str "in_review"))
-       (->status-name :status item-status/fixing
-                      :text (str "fixing"))
-       (->status-name :status item-status/merging
-                      :text (str "merging"))
-       (->status-name :status item-status/merged
-                      :text (str "merged"))
-       (->status-name :status item-status/accepted
-                      :text (str "accepted"))
-       (->status-name :status item-status/dropped
-                      :text (str "dropped"))))
-
-(defstruct roadmap-item
-  :id string
-  :status item-status
-  :kind item-kind
-  :title string
-  :priority int)
+        parse-decision-list parse-mergeable-state
+        parse-pull-request proposed-decision)
 
 (defstruct blocked-item
   :id string
   :status item-status
   :blockers (vec string))
-
-(defstruct status-name
-  :status item-status
-  :text string)
-
-(defenum item-status
-  open
-  dispatched
-  reported
-  in-review
-  fixing
-  merging
-  merged
-  accepted
-  dropped)
-
-(defenum item-kind
-  build
-  other)
 
 (defstruct proposed-decision
   :id string
@@ -72,71 +27,65 @@
 (defstruct dependency
   :item string
   :on string
-  :kind string)
+  :kind dependency-kind)
+
+(defenum dependency-kind
+  blocks
+  other)
 
 (defenum mergeable-state
   mergeable
   conflicting
   unknown)
 
-(defn status->text (status)
-  (match (find (iter status-names)
-           (fn (name) (= (:status name) status)))
-    ((some name) (clone (:text name)))
-    (none (str))))
-
-(defn parse-item-list (text)
-  (let-try (document (document-of text)
-            values (array-field document "items"))
-    (parse-each values 0 (vec) roadmap-item-of)))
+(type parse-decision-list
+  (fn ((ref str))
+    (result (vec proposed-decision) output-error)))
 
 (defn parse-decision-list (text)
-  (let-try (document (document-of text)
-            values (array-field document "decisions"))
-    (parse-each values 0 (vec) decision-of)))
+  (let-try (document (parse-document text)
+            values (required-array (ref document) "decisions" "decisions"))
+    (parse-each (ref values) 0 (vec) decision-of)))
 
 (type parse-pull-request
   (fn ((ref str))
-    (result (option int) string)))
+    (result (option int) output-error)))
 
 (defn parse-pull-request (text)
-  (let-try (document (document-of text))
-    (match (json-field document "pull_request")
-      ((some value) (pull-request-number value))
+  (let-try (document (parse-document text))
+    (match (json-field (ref document) "pull_request")
+      ((some value) (pull-request-number (ref value)))
       (none (ok none)))))
 
+(type parse-blocked-item
+  (fn ((ref str))
+    (result blocked-item output-error)))
+
 (defn parse-blocked-item (text)
-  (let-try (document (document-of text)
-            item (fields (required-object document "item" "item"))
-            id (fields (required-text item "id" "item.id"))
-            status (status-of item "item.status")
-            deps (array-field document "deps")
-            blockers (parse-each deps 0 (vec) blocker-of))
+  (let-try (document (parse-document text)
+            item (required-object (ref document) "item" "item")
+            id (required-text (ref item) "id" "item.id")
+            status (required-status (ref item) "item.status")
+            deps (required-array (ref document) "deps" "deps")
+            dependencies (parse-each (ref deps) 0 (vec) dependency-of))
     (ok (->blocked-item :id (clone id)
                         :status status
-                        :blockers (blockers-of (ref blockers) (as-str id))))))
+                        :blockers (blockers-of (ref dependencies)
+                                               (as-str id))))))
 
 (defn parse-mergeable-state (text)
-  (match (document-of text)
+  (match (parse-document text)
     ((ok document) (mergeable-of document))
     ((err _) mergeable-state/unknown)))
-
-(defn document-of (text)
-  (map-err (parse-json (trim text)) json-error->message))
-
-(defn array-field (document key)
-  (match (json-field document key)
-    ((some value)
-     (ok-or (json-array value) (str "`" key "` is not an array")))
-    (none (err (str "`" key "` is missing")))))
 
 (type parse-each
   (where (a)
     (fn ((ref (vec json))
          int
          (vec a)
-         (fn ((ref json)) (result a string)))
-      (result (vec a) string))))
+         (fn ((ref json))
+           (result a output-error)))
+      (result (vec a) output-error))))
 
 (defn parse-each (values index parsed parse-one)
   (if (>= index (len values))
@@ -147,71 +96,65 @@
                   (do (push! parsed value) parsed)
                   parse-one))))
 
-(defn roadmap-item-of (value)
-  (let-try (id (fields (required-text value "id" "items[].id"))
-            status (status-of value "items[].status")
-            kind (fields (required-text value "kind" "items[].kind"))
-            title (fields (required-text value "title" "items[].title"))
-            priority (priority-of value))
-    (ok (->roadmap-item :id id
-                        :status status
-                        :kind (text->item-kind (as-str kind))
-                        :title title
-                        :priority priority))))
+(type decision-of
+  (fn ((ref json))
+    (result proposed-decision output-error)))
 
 (defn decision-of (value)
-  (let-try (id (fields (required-text value "id" "decisions[].id"))
-            title (fields (required-text value "title" "decisions[].title")))
+  (let-try (id (required-text value "id" "decisions[].id")
+            title (required-text value "title" "decisions[].title"))
     (ok (->proposed-decision :id id :title title))))
 
-(defn blocker-of (value)
-  (let-try (item (fields (required-text value "item" "deps[].item"))
-            on (fields (required-text value "on" "deps[].on"))
-            kind (fields (required-text value "type" "deps[].type")))
-    (ok (->dependency :item item :on on :kind kind))))
+(type dependency-of
+  (fn ((ref json))
+    (result dependency output-error)))
 
-(defn blockers-of (deps id)
-  (collect (map (filter (iter deps)
-                  (fn (dep) (blocking-dep? dep id)))
-                (fn (dep) (clone (:on dep))))))
+(defn dependency-of (value)
+  (let-try (item (required-text value "item" "deps[].item")
+            on (required-text value "on" "deps[].on")
+            kind (required-text value "type" "deps[].type"))
+    (ok (->dependency :item item
+                      :on on
+                      :kind (text->dependency-kind (as-str kind))))))
 
-(defn blocking-dep? (dep id)
-  (and (= (as-str (:item dep)) id)
-       (= (as-str (:kind dep)) "blocks")))
+(defn blockers-of (dependencies id)
+  (collect (map (filter (iter dependencies)
+                  (fn (dependency) (blocking? dependency id)))
+                (fn (dependency)
+                  (clone (:on dependency))))))
 
-(defn status-of (value path)
-  (let-try (text (fields (required-text value "status" path)))
-    (ok-or (text->item-status (as-str text))
-           (str "`" path "` is the unknown status `" text "`"))))
+(defn blocking? (dependency id)
+  (and (= (as-str (:item dependency)) id)
+       (match (:kind dependency)
+         (blocks true)
+         (other false))))
 
-(defn text->item-status (text)
-  (map-some (find (iter status-names)
-              (fn (name)
-                (= (as-str (:text name)) text)))
-            (fn (name) (clone (:status name)))))
+(defn text->dependency-kind (text)
+  (if (= text "blocks")
+    dependency-kind/blocks dependency-kind/other))
 
-(defn text->item-kind (text)
-  (if (= text "build") item-kind/build item-kind/other))
-
-(defn priority-of (value)
-  (let-try (text (fields (required-number value "priority" "items[].priority")))
-    (map-err (parse (as-str text))
-      (fn (_) (str "`items[].priority` is not a whole number")))))
+(type pull-request-number
+  (fn ((ref json))
+    (result (option int) output-error)))
 
 (defn pull-request-number (value)
   (match value
     (null (ok none))
-    (_ (map-ok (number-field value)
-         (fn (number) (some number))))))
+    (_ (ok (some (try (whole-number value)))))))
 
-(defn number-field (value)
-  (let-try (text (fields (required-number value "number"
-                                          "pull_request.number")))
+(type whole-number
+  (fn ((ref json))
+    (result int field-error)))
+
+(defn whole-number (value)
+  (let-try (text (required-number value "number" "pull_request.number"))
     (map-err (parse (as-str text))
-      (fn (_) (str "`pull_request.number` is not a whole number")))))
+      (fn (cause)
+        (field-error/non-whole-number-field (str "pull_request.number")
+                                            cause)))))
 
 (defn mergeable-of (document)
-  (match (json-field document "mergeable")
+  (match (json-field (ref document) "mergeable")
     ((some value) (text-mergeable value))
     (none mergeable-state/unknown)))
 
@@ -225,5 +168,3 @@
     ((= text "MERGEABLE") mergeable-state/mergeable)
     ((= text "CONFLICTING") mergeable-state/conflicting)
     (else mergeable-state/unknown)))
-
-(defn fields (found) (map-err found field-error->message))
