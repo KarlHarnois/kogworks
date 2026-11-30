@@ -1,0 +1,202 @@
+(module
+  "Prints the roadmap's progress on one screen. Reads rmap and gh and writes nothing.")
+
+(use controller/factory read-factory-document)
+
+(use controller/failure factory-error
+                        factory-error->message)
+
+(use controller/fields required-text)
+(use controller/merge-commands list-command show-command)
+
+(use controller/process ->command canonical-path
+                        command-detail execute successful?)
+
+(use status/report ->active-item ->roadmap-status
+                   ->target-wait active? build-progress
+                   chain-of done? report-lines waiting-ids)
+
+(use status/rmap-output item-kind mergeable-state
+                        parse-blocked-item
+                        parse-decision-list parse-item-list
+                        parse-mergeable-state
+                        parse-pull-request)
+
+(export ->status-request status-and-exit status-error
+        status-error->message status-request)
+
+(defenum status-error
+  (factory factory-error)
+  (unreadable-repo string string)
+  (command-failed string string)
+  (invalid-output string string))
+
+(defstruct status-request
+  :repo string
+  :target (option string))
+
+(defn status-and-exit (request)
+  (match (read-status request)
+    ((ok status)
+     (for-each (iter (report-lines (ref status)))
+       (fn (line) (println line))))
+    ((err failure)
+     (eprintln (status-error->message failure))
+     (exit 1))))
+
+(defn status-error->message (failure)
+  (match failure
+    ((factory cause) (factory-error->message cause))
+    ((unreadable-repo path reason)
+     (str "cannot resolve the repository " path ": " reason))
+    ((command-failed label detail)
+     (str "`" label "` failed: " detail))
+    ((invalid-output label reason)
+     (str "`" label "` printed invalid output: " reason))))
+
+(defn read-status (request)
+  (let-try (dir (absolute-repo (:repo request))
+            roadmap (read-roadmap (as-str dir))
+            items (read-rmap (as-str dir)
+                             (list-command roadmap)
+                             parse-item-list)
+            active (read-active (as-str dir)
+                                (ref items)
+                                0
+                                (vec))
+            decisions (read-rmap (as-str dir)
+                                 (decision-list-command (ref roadmap))
+                                 parse-decision-list)
+            target (read-target (as-str dir)
+                                (ref (:target request))))
+    (ok (->roadmap-status :roadmap roadmap
+                          :items items
+                          :active active
+                          :decisions decisions
+                          :target target))))
+
+(defn absolute-repo (repo)
+  (map-err (canonical-path (as-str repo))
+    (fn (reason)
+      (status-error/unreadable-repo (clone repo) reason))))
+
+(defn read-roadmap (dir)
+  (let-try (document (map-err (read-factory-document dir)
+                       (fn (cause) (status-error/factory cause))))
+    (map-err (required-text document "roadmap" "roadmap")
+      (fn (cause)
+        (status-error/factory (factory-error/field cause))))))
+
+(defn decision-list-command (roadmap)
+  (->command :program (str "rmap")
+             :args (vec (str "decision")
+                        (str "list")
+                        (str "--roadmap")
+                        (clone roadmap)
+                        (str "--status")
+                        (str "proposed")
+                        (str "--json"))
+             :label (str "rmap decision list --roadmap "
+                         roadmap
+                         " --status proposed --json")))
+
+(defn read-rmap (dir command parse-output)
+  (let (outcome (execute dir (ref command)))
+    (if (successful? outcome)
+      (map-err (parse-output (as-str (:stdout outcome)))
+        (fn (reason)
+          (status-error/invalid-output (clone (:label command))
+                                       reason)))
+      (err (status-error/command-failed (clone (:label command))
+                                        (command-detail outcome))))))
+
+(defn read-active (dir items index active)
+  (if (>= index (len items))
+    (ok active)
+    (read-next-active dir items index active)))
+
+(defn read-next-active (dir items index active)
+  (let (item (at items index))
+    (if (active? (:status item))
+      (let-try (progress (read-progress dir item))
+        (read-active dir items
+                     (inc index)
+                     (pushed active
+                             (->active-item :item (clone item)
+                                            :progress progress))))
+      (read-active dir items (inc index) active))))
+
+(defn read-progress (dir item)
+  (match (:kind item)
+    (build (read-build-progress dir item))
+    (other (ok build-progress/not-a-build))))
+
+(defn read-build-progress (dir item)
+  (let-try (number (read-rmap dir (show-command (:id item)) parse-pull-request))
+    (ok (progress-of dir number))))
+
+(defn progress-of (dir number)
+  (match number
+    ((some found)
+     (build-progress/pull-request found
+                                  (read-mergeable dir found)))
+    (none build-progress/no-pull-request)))
+
+(defn read-mergeable (dir number)
+  (let (outcome (execute dir (ref (mergeable-command number))))
+    (if (successful? outcome)
+      (parse-mergeable-state (as-str (:stdout outcome)))
+      mergeable-state/unknown)))
+
+(defn mergeable-command (number)
+  (->command :program (str "gh")
+             :args (vec (str "pr")
+                        (str "view")
+                        (str number)
+                        (str "--json")
+                        (str "mergeable"))
+             :label (str "gh pr view " number " --json mergeable")))
+
+(defn read-target (dir target)
+  (match target
+    ((some id)
+     (map-ok (read-wait dir id)
+       (fn (wait) (some wait))))
+    (none (ok none))))
+
+(defn read-wait (dir id)
+  (let-try (graph (walk dir (vec (clone id)) 0 (vec)))
+    (ok (->target-wait :target (clone id)
+                       :waiting (waiting-ids (ref graph) (as-str id))
+                       :chain (chain-of (ref graph) (as-str id))))))
+
+(defn walk (dir ids index graph)
+  (if (>= index (len ids))
+    (ok graph)
+    (walk-next dir ids index graph)))
+
+(defn walk-next (dir ids index graph)
+  (let-try (node (read-rmap dir
+                            (show-command (at ids index))
+                            parse-blocked-item))
+    (walk dir
+          (with-blockers ids (ref node))
+          (inc index)
+          (pushed graph node))))
+
+(defn with-blockers (ids node)
+  (if (done? (:status node))
+    ids
+    (-> ids
+        (with-new-ids (ref (:blockers node))))))
+
+(defn with-new-ids (ids more)
+  (do
+    (for-each (iter more)
+      (fn (id)
+        (unless (contains? ids (clone id))
+          (push! ids (clone id)))))
+    ids))
+
+(defn pushed (values value)
+  (do (push! values value) values))
