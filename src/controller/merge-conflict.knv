@@ -3,8 +3,7 @@
 
 (use controller/failure controller-error merge-error)
 
-(use controller/events advanced-status event-error->message
-                       event-log lifecycle-change
+(use controller/events event-error->message latest-id
                        parse-event-log)
 
 (use controller/merge-commands fixing-command log-command
@@ -100,7 +99,8 @@
      (send-back repo runner item target conflict worker))))
 
 (defn send-back (repo runner item target conflict worker)
-  (let-try (_ (run-merge-step repo item
+  (let-try (after (read-latest-event repo item)
+            _ (run-merge-step repo item
                               (send-command-for runner
                                                 (->send-request :session (clone worker)
                                                                 :message (rebase-message
@@ -110,44 +110,26 @@
                               merge-command-failure)
             _ (run-merge-step repo item
                               (fixing-command item)
-                              ledger-change-failure)
-            event (read-fixing-event repo item))
+                              ledger-change-failure))
     (ok (conflict-resolution/handed-back (->hand-back :base (clone (:base
                                                                      conflict))
                                                       :session worker
-                                                      :event event)))))
+                                                      :after after)))))
 
-(defn read-fixing-event (repo item)
+(defn read-latest-event (repo item)
   (let (command (log-command item)
         outcome (execute repo command))
     (if (successful? outcome)
-      (fixing-event-of item command (:stdout outcome))
+      (latest-event-of item command (:stdout outcome))
       (err (merge-command-failure item command outcome)))))
 
-(defn fixing-event-of (item command text)
+(defn latest-event-of (item command text)
   (match (parse-event-log text)
-    ((ok log)
-     (ok-or (last-fixing-id log item)
-            (invalid-output item command
-                            (str "invalid event log")
-                            (str "no move to fixing"))))
+    ((ok log) (ok (latest-id log)))
     ((err failure)
      (err (invalid-output item command
                           (str "invalid event log JSON")
                           (event-error->message failure))))))
-
-(type last-fixing-id
-  (fn ((ref event-log) (ref string))
-    (option int)))
-
-(defn last-fixing-id (log item)
-  (let (move (lifecycle-change/advanced (clone item)
-                                        advanced-status/fixing))
-    (reduce (:entries log) none
-      (fn (found entry)
-        (if (= (:change entry) move)
-          (some (:id entry))
-          found)))))
 
 (defn rebase-message (item target conflict)
   (str "rebase: " item ": PR "

@@ -127,9 +127,9 @@
 (defn position (text needle)
   (len (unwrap (first (collect (split (as-str text) (as-str needle)))))))
 
-(defn earlier-fixing-event (item)
-  (str "{\"id\":1,\"type\":\"item-advanced\",\"item_id\":\""
-       item
+(defn fixing-event (item id)
+  (str "{\"id\":" id
+       ",\"type\":\"item-advanced\",\"item_id\":\"" item
        "\",\"roadmap_id\":\"rm-fake\",\"payload\":{\"changes\":"
        "{\"status\":{\"old\":\"in_review\",\"new\":\"fixing\"}}}}\n"))
 
@@ -363,7 +363,7 @@
   (let (files (merging-files)
         _seeded (push! files
                        (->value-file :name (str "events.log")
-                                     :text (earlier-fixing-event merging-item)))
+                                     :text (fixing-event merging-item 1)))
         _counter (push! files
                         (->value-file :name (str "event-id") :text (str "1")))
         root (unwrap-ok
@@ -376,3 +376,42 @@
     (assert (contains? (at parts 2) "conflicts with main"))
     (assert (contains? (at parts 2)
                        (as-str (str "message sent to " merging-worker))))))
+
+(deftest stops-before-the-message-when-the-event-log-read-fails
+  (let (root (unwrap-ok (setup "conflict-log-read-fails"
+                               (assoc (merging-settings)
+                                      :log-exit 9
+                                      :log-error (str "database is locked"))
+                               (merging-files)))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 1))
+    (assert (contains? (as-str (stderr-text output))
+                       "database is locked"))
+    (assert (contains? (as-str sequence)
+                       (as-str (update-line "92"))))
+    (assert (not (contains? (as-str sequence)
+                            (as-str (str "ringleader send " merging-worker)))))
+    (assert (not (contains? (as-str sequence)
+                            (as-str (fixing-line merging-item)))))))
+
+(deftest attaches-the-hand-back-to-the-first-fixing-move-after-the-stored-id
+  (let (files (merging-files)
+        _seeded (push! files
+                       (->value-file :name (str "events.log")
+                                     :text (fixing-event merging-item 1)))
+        _later (push! files
+                      (->value-file :name (str "events-later.log")
+                                    :text (fixing-event merging-item 3)))
+        _counter (push! files
+                        (->value-file :name (str "event-id") :text (str "1")))
+        root (unwrap-ok (setup "conflict-three-fixing-moves"
+                               (merging-settings)
+                               files))
+        output (unwrap-ok (run root))
+        parts (collect (split (as-str (stderr-text output)) "fixing (")))
+    (assert (= (exit-code output) 0))
+    (assert (= (len parts) 4))
+    (assert (not (contains? (at parts 1) "conflicts with main")))
+    (assert (contains? (at parts 2) "conflicts with main"))
+    (assert (not (contains? (at parts 3) "conflicts with main")))))
