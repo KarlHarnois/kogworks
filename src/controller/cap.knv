@@ -1,20 +1,37 @@
 (module
-  "Reads the factory's max active and builds the command that sets it on the roadmap.")
+  "Reads the factory's max active, design-review gate and design round limit, and builds the commands that set them on the roadmap.")
 
 (use controller/failure factory-error)
 (use controller/factory read-factory-document)
 
 (use controller/fields field-error required-number
-                       required-text)
+                       required-object required-text)
 
+(use controller/json json-field)
 (use controller/process ->command command)
 
-(export ->roadmap-cap cap-from-document read-cap roadmap-cap
-        set-command)
+(export ->roadmap-cap ->roadmap-settings cap-from-document
+        design-review-gate design-round-limit read-cap
+        read-settings roadmap-cap roadmap-settings
+        set-command settings-command settings-from-document)
 
 (defstruct roadmap-cap
   :roadmap string
   :max-active int)
+
+(defstruct roadmap-settings
+  :cap roadmap-cap
+  :design-review design-review-gate)
+
+(defenum design-review-gate
+  off
+  (required design-round-limit))
+
+(defenum design-round-limit
+  unlimited
+  (limited int))
+
+(def max-rounds-path "roles.design_reviewer.max_rounds")
 
 (defn read-cap (repo)
   (let-try (document (read-factory-document repo))
@@ -27,6 +44,67 @@
                                                             "max_active"))
             max-active (whole-number max-active-text "max_active"))
     (ok (->roadmap-cap :roadmap roadmap :max-active max-active))))
+
+(defn read-settings (repo)
+  (let-try (document (read-factory-document repo))
+    (settings-from-document document)))
+
+(defn settings-from-document (document)
+  (let-try (cap (cap-from-document document)
+            roles (factory-field (required-object document "roles" "roles"))
+            design-review (design-review-from-roles roles))
+    (ok (->roadmap-settings :cap cap :design-review design-review))))
+
+(defn design-review-from-roles (roles)
+  (match (json-field roles "design_reviewer")
+    (none (ok design-review-gate/off))
+    ((some role)
+     (map-ok (round-limit-from-role role)
+       (fn (limit) (design-review-gate/required limit))))))
+
+(defn round-limit-from-role (role)
+  (match (json-field role "max_rounds")
+    (none (ok design-round-limit/unlimited))
+    ((some _) (present-round-limit role))))
+
+(defn present-round-limit (role)
+  (let-try (text (factory-field
+                   (required-number role "max_rounds" max-rounds-path))
+            rounds (whole-number text max-rounds-path))
+    (ok (design-round-limit/limited rounds))))
+
+(type settings-command
+  (fn ((ref roadmap-settings)) command))
+
+(defn settings-command (settings)
+  (let (cap-command (set-command (:cap settings))
+        design-args (design-review-args (:design-review settings)))
+    (->command :program (clone (:program cap-command))
+               :args (with-args (clone (:args cap-command))
+                                (ref design-args))
+               :label (str (:label cap-command) " " (join design-args " ")))))
+
+(defn design-review-args (gate)
+  (match gate
+    (off (vec (str "--design-review") (str "off")))
+    ((required limit)
+     (with-args (vec (str "--design-review") (str "required"))
+                (ref (round-limit-args limit))))))
+
+(type with-args
+  (fn ((vec string) (ref (vec string)))
+    (vec string)))
+
+(defn with-args (args more)
+  (reduce more args
+    (fn (found arg)
+      (do (push! found (clone arg)) found))))
+
+(defn round-limit-args (limit)
+  (match limit
+    (unlimited (vec (str "--no-max-design-rounds")))
+    ((limited rounds)
+     (vec (str "--max-design-rounds") (str rounds)))))
 
 (type set-command
   (fn ((ref roadmap-cap)) command))
