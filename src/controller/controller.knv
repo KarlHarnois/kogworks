@@ -101,7 +101,8 @@
 
 (use controller/session-watch ->idle-clock ->session-watch
                               check-due? session-turns
-                              session-watch)
+                              session-watch
+                              without-sessions)
 
 (use controller/signal install-stop-handlers
                        read-stop-signal
@@ -154,7 +155,8 @@
   :outcome pass-outcome
   :items (vec log-item)
   :last-line last-line
-  :kept (vec string))
+  :kept (vec string)
+  :failed-starts (vec string))
 
 (defstruct held-output
   :items (vec log-item)
@@ -433,7 +435,8 @@
                                :watch (->session-watch :checked-at none
                                                        :watched (vec)
                                                        :cleanup (fresh-cleanup-memory)
-                                                       :listing none)
+                                                       :listing none
+                                                       :told-failed (vec))
                                :progress (clone (:progress opening))
                                :roadmap-scope scope
                                :quiet (quiet-after-line (heard-at 0)
@@ -708,12 +711,19 @@
                                                       :stall (:stall-seconds
                                                                settings)))))
       (ok (->checked-sessions
-            :watch (->session-watch
-                     :checked-at (some now)
-                     :watched (clone (:watched restarted))
-                     :cleanup (clean-sessions cleanup view (:cleanup watch))
-                     :listing (some (clone view)))
+            :watch (checked-watch
+                     watch now
+                     (clone (:watched restarted))
+                     view
+                     (clean-sessions cleanup view (:cleanup watch)))
             :last-line (clone (:last-line restarted)))))))
+
+(defn checked-watch (watch now watched view cleaned)
+  (->session-watch :checked-at (some now)
+                   :watched watched
+                   :cleanup (clone (:memory cleaned))
+                   :listing (some (without-sessions view (:deleted cleaned)))
+                   :told-failed (clone (:told-failed watch))))
 
 (type session-route-of
   (fn ((ref str)
@@ -848,8 +858,10 @@
     ((ok actions)
      (ok (->pass-progress :outcome (clone (:outcome actions))
                           :notices (clone (:notices sent))
-                          :watch (with-kept-sessions (clone (:watch checked))
-                                                     (:kept actions))
+                          :watch (with-failed-starts (with-kept-sessions
+                                                       (clone (:watch checked))
+                                                       (:kept actions))
+                                                     (:failed-starts actions))
                           :items (clone (:items actions))
                           :marks (->pass-marks
                                    :session-line (clone (:last-line checked))
@@ -870,6 +882,17 @@
     (assoc (clone watch)
            :cleanup (assoc (clone (:cleanup watch)) :refused refused))))
 
+(type with-failed-starts
+  (fn (session-watch (ref (vec string)))
+    session-watch))
+
+(defn with-failed-starts (watch failed)
+  (let (told (clone (:told-failed watch)))
+    (for-each (iter failed)
+      (fn (session)
+        (push! told (clone session))))
+    (assoc watch :told-failed told)))
+
 (type start-guard-of
   (fn ((ref str)
        (ref factory-config)
@@ -880,7 +903,8 @@
 (defn start-guard-of (repo config settings checked)
   (->start-guard :cleanup (cleanup-route-of repo config settings)
                  :listing (clone (:listing (:watch checked)))
-                 :refused (clone (:refused (:cleanup (:watch checked))))))
+                 :refused (clone (:refused (:cleanup (:watch checked))))
+                 :told-failed (clone (:told-failed (:watch checked)))))
 
 (type continue-from-next
   (fn ((ref str)
@@ -1023,10 +1047,10 @@
                    (:remote settings)
                    (manager-session manager)
                    (:error report))
-    (with-kept session
-               (continue-after-skip repo config manager
-                                    settings guard
-                                    (with-unique-id skipped (:item action))))))
+    (with-failed-start session
+                       (continue-after-skip
+                         repo config manager settings guard
+                         (with-unique-id skipped (:item action))))))
 
 (defn tell-manager-once (repo manager guard session failure)
   (if (told-before? guard session)
@@ -1034,7 +1058,7 @@
     (send-to-manager repo manager (error->message failure))))
 
 (defn told-before? (guard session)
-  (any? (iter (:refused guard))
+  (any? (iter (:told-failed guard))
     (fn (told) (= told session))))
 
 (defn continue-after-skip (repo config manager settings guard skipped)
@@ -1124,7 +1148,8 @@
                                                :hand-back (started-hand-back (:outcome
                                                                                started))))
                             :last-line last-line/silent
-                            :kept (vec))))
+                            :kept (vec)
+                            :failed-starts (vec))))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))))
 
@@ -1213,7 +1238,8 @@
   (->action-progress :outcome pass-outcome/held
                      :items (vec)
                      :last-line mark
-                     :kept (vec)))
+                     :kept (vec)
+                     :failed-starts (vec)))
 
 (defn conflict-progress (item target resolution)
   (->action-progress :outcome pass-outcome/held
@@ -1221,7 +1247,8 @@
                                         :hand-back (resolution-hand-back
                                                      resolution)))
                      :last-line last-line/silent
-                     :kept (vec)))
+                     :kept (vec)
+                     :failed-starts (vec)))
 
 (defn start-gated-review (repo config manager action start)
   (match start
@@ -1252,7 +1279,8 @@
   (->action-progress :outcome pass-outcome/dispatched
                      :items (vec)
                      :last-line last-line/silent
-                     :kept (vec)))
+                     :kept (vec)
+                     :failed-starts (vec)))
 
 (defn start-review-report (repo config manager action mode)
   (review-report manager action
@@ -1277,7 +1305,8 @@
                                        (clone (:head (:detail result)))
                                        (review-approval mode)))
                          :last-line last-line/silent
-                         :kept (vec))))
+                         :kept (vec)
+                         :failed-starts (vec))))
 
 (defn out-of-scope-report (config manager action)
   (err (->failure-report :manager manager
@@ -1323,6 +1352,13 @@
                     (dispatch-action item)
                     outcome)))
 
+(defn with-failed-start (session result)
+  (map-ok result
+    (fn (progress)
+      (let (failed (clone (:failed-starts progress)))
+        (push! failed session)
+        (assoc progress :failed-starts failed)))))
+
 (defn with-kept (session result)
   (map-ok result
     (fn (progress)
@@ -1338,7 +1374,8 @@
   (->action-progress :outcome pass-outcome/idle
                      :items (vec)
                      :last-line last-line/silent
-                     :kept (vec)))
+                     :kept (vec)
+                     :failed-starts (vec)))
 
 (defn dispatch-ready (repo config manager item)
   (match (dispatch repo config item)
@@ -1346,7 +1383,8 @@
      (ok (->action-progress :outcome pass-outcome/dispatched
                             :items (readable-log-items repo (:id item))
                             :last-line last-line/silent
-                            :kept (vec))))
+                            :kept (vec)
+                            :failed-starts (vec))))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))))
 

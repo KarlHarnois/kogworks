@@ -26,9 +26,9 @@
                          worktree-check->text)
 
 (export ->cleanup-route ->planned-delete clean-sessions
-        cleanup-error cleanup-error->reason cleanup-route
-        delete-outcome delete-session read-ledger
-        tell-manager)
+        cleanup-error cleanup-error->reason cleanup-pass
+        cleanup-route delete-outcome delete-session
+        read-ledger tell-manager)
 
 (defstruct cleanup-route
   :repo string
@@ -50,19 +50,23 @@
   (refused string)
   stopped)
 
+(defstruct cleanup-pass
+  :memory cleanup-memory
+  :deleted (vec string))
+
 (type clean-sessions
   (fn ((ref cleanup-route)
        (ref session-view)
        (ref cleanup-memory))
-    cleanup-memory))
+    cleanup-pass))
 
 (defn clean-sessions (route view memory)
   (match (planned-deletes route (listed-names view memory))
     ((ok requests)
-     (->cleanup-memory
-       :refused (refused-after route (planned-for view requests) memory)
-       :failure-notice failure-notice/unsent))
-    ((err failure) (failed-cleanup route memory failure))))
+     (cleaned-pass route (planned-for view requests) memory))
+    ((err failure)
+     (->cleanup-pass :memory (failed-cleanup route memory failure)
+                     :deleted (vec)))))
 
 (defn read-ledger (route)
   (let (command (export-command))
@@ -142,22 +146,36 @@
       (then-some (fn (session)
                    (clone (:worktree session))))))
 
-(defn refused-after (route planned memory)
-  (reduce (iter planned) (clone (:refused memory))
-    (fn (refused plan)
-      (with-refused route refused
-                    (:request plan)
-                    (delete-session route plan)))))
+(defn cleaned-pass (route planned memory)
+  (reduce (iter planned)
+          (->cleanup-pass :memory (->cleanup-memory
+                                    :refused (clone (:refused memory))
+                                    :failure-notice failure-notice/unsent)
+                          :deleted (vec))
+          (fn (pass plan)
+            (with-delete-outcome route pass
+                                 (:request plan)
+                                 (delete-session route plan)))))
 
-(defn with-refused (route refused request outcome)
+(defn with-delete-outcome (route pass request outcome)
   (match outcome
-    (deleted refused)
-    (stopped refused)
+    (deleted (with-deleted pass request))
+    (stopped pass)
     ((refused detail)
      (do
        (tell-manager route (refused-message request detail))
-       (push! refused (clone (:session request)))
-       refused))))
+       (with-refused pass request)))))
+
+(defn with-deleted (pass request)
+  (let (deleted (clone (:deleted pass)))
+    (push! deleted (clone (:session request)))
+    (assoc pass :deleted deleted)))
+
+(defn with-refused (pass request)
+  (let (refused (clone (:refused (:memory pass))))
+    (push! refused (clone (:session request)))
+    (assoc pass
+           :memory (assoc (clone (:memory pass)) :refused refused))))
 
 (defn failed-cleanup (route memory failure)
   (if (stop-pending?)
