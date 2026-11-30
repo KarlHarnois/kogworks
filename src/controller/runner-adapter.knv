@@ -6,20 +6,24 @@
 (use controller/json json-array json-error->message
                      json-field json-text parse-json)
 
-(use controller/process ->command command)
+(use controller/process ->command command command-detail
+                        outcome successful?)
 
 (use controller/runner ->runner-repo ->runner-session
                        delete-force delete-request
-                       runner-error runner-repo
-                       runner-request runner-session
-                       send-request session-state
-                       start-request)
+                       delete-result runner-error
+                       runner-repo runner-request
+                       runner-session send-request
+                       session-state start-request)
 
-(export agents-from-output command-for known-runner-name?
-        known-runners-text message-command repos-from-output
-        runner runner->text runner-error->message
-        runner-program runner-sessions-from-output
-        send-command-for sessions-from-output text->runner)
+(export agents-from-output command-for delete-result-of
+        known-runner-name? known-runners-text
+        message-command repos-from-output runner
+        runner->text runner-error->message runner-program
+        runner-sessions-from-output send-command-for
+        sessions-from-output text->runner)
+
+(def held-for-work-exit-code 3)
 
 (defrunners runner-names known-runners-text runner
             runner->text text->runner "ringleader")
@@ -38,6 +42,17 @@
 
 (defn command-for (runner request)
   (ringleader-command (builder-for runner) request))
+
+(type delete-result-of
+  (fn ((ref delete-request) (ref outcome))
+    delete-result))
+
+(defn delete-result-of (request outcome)
+  (cond
+    ((successful? outcome) delete-result/deleted)
+    ((held-for-work? request outcome)
+     delete-result/held-for-work)
+    (else (delete-result/failed (command-detail outcome)))))
 
 (defn agents-from-output (text)
   (match (parse-json text)
@@ -88,6 +103,10 @@
   (map-err (then-ok (map-err (parse-json text) json-error->message)
              (fn (document) (parsed-repos document)))
            (fn (reason) (runner-error/invalid-repos-output reason))))
+
+(defn held-for-work? (request outcome)
+  (and (= (:force request) delete-force/unforced)
+       (= (:code outcome) held-for-work-exit-code)))
 
 (defn builder-for (runner)
   (match runner
@@ -278,9 +297,7 @@
     ((some text) (do (push! names text) names))
     (none names)))
 
-(defn session-name (session)
-  (then-some (json-field session "name")
-    (fn (name) (json-text name))))
+(defn session-name (session) (optional-text session "name"))
 
 (defn parsed-sessions (document)
   (let-try (items (result-items document "sessions"))
@@ -317,7 +334,8 @@
             state (required-text value "state"))
     (ok (->runner-session :name name
                           :repo repo
-                          :state (session-state-of state)))))
+                          :state (session-state-of state)
+                          :worktree (optional-text value "worktree")))))
 
 (defn parse-runner-repo (value)
   (let-try (name (required-text value "name")
@@ -328,6 +346,10 @@
   (ok-or (then-some (json-field value key)
            (fn (found) (json-text found)))
          (str "an entry has no `" key "` text")))
+
+(defn optional-text (value key)
+  (then-some (json-field value key)
+    (fn (found) (json-text found))))
 
 (defn session-state-of (text)
   (cond
