@@ -3,12 +3,16 @@
 
 (use controller/runner ->send-request)
 (use controller/runner-adapter runner send-command-for)
+(use controller/log-notice ->item-notice)
+(use controller/log-report print-notice)
 
 (use controller/notice ->notice delivery notice notice-clock
                        notice-message notice-step
-                       plan-notices stall-message)
+                       plan-notices stall-message
+                       waiting-action waiting-actions)
 
 (use controller/log-mark last-line later-line)
+(use controller/rules next-line subject)
 (use controller/process execute successful?)
 
 (export ->notice-route notice-route send-notices
@@ -18,6 +22,7 @@
   :repo string
   :manager string
   :runner runner
+  :remote (option string)
   :clock notice-clock)
 
 (defstruct sent-notices
@@ -28,41 +33,84 @@
   :notice notice
   :last-line last-line)
 
-(defn send-notices (route previous waiting)
-  (let (steps (plan-notices previous waiting (:clock route)))
+(defstruct notice-pass
+  :route notice-route
+  :lines (vec next-line))
+
+(type send-notices
+  (fn (notice-route (ref (vec notice))
+                    (ref (vec next-line)))
+    sent-notices))
+
+(defn send-notices (route previous lines)
+  (let (steps (plan-notices previous
+                            (waiting-actions lines)
+                            (:clock route))
+        pass (->notice-pass :route route :lines (clone lines)))
     (loop (index 0
            sent (->sent-notices :notices (vec) :last-line last-line/silent))
       (if (>= index (len steps))
         sent
         (recur (inc index)
-               (with-step route sent (at steps index)))))))
+               (with-step pass sent (at steps index)))))))
 
-(defn with-step (route sent step)
-  (let (taken (take-step route (:notices sent) step)
+(defn with-step (pass sent step)
+  (let (taken (take-step pass (:notices sent) step)
         notices (clone (:notices sent)))
     (push! notices (clone (:notice taken)))
     (->sent-notices :notices notices
                     :last-line (later-line (clone (:last-line sent))
                                            (clone (:last-line taken))))))
 
-(defn take-step (route sent step)
-  (match step
-    ((keep known) (unprinted (clone known)))
-    ((resend known) (unprinted (resent route sent known)))
-    ((repeat known) (repeated route sent known))
-    ((announce action) (announced route sent action))))
+(defn take-step (pass sent step)
+  (let (route (:route pass))
+    (match step
+      ((keep known) (unprinted (clone known)))
+      ((resend known) (unprinted (resent route sent known)))
+      ((repeat known) (repeated route sent known))
+      ((announce action) (announced pass sent action)))))
 
 (defn unprinted (notice)
   (->taken-notice :notice notice :last-line last-line/silent))
 
-(defn announced (route sent action)
-  (let (message (notice-message action)
-        mark (print-notice-line message))
+(defn announced (pass sent action)
+  (let (route (:route pass)
+        message (notice-message action)
+        mark (print-announcement pass action message))
     (->taken-notice :notice (->notice :action (clone action)
                                       :delivery (delivery-of route sent message)
                                       :seen-at (:now (:clock route))
                                       :told-at (:now (:clock route)))
                     :last-line mark)))
+
+(type print-announcement
+  (fn ((ref notice-pass)
+       (ref waiting-action)
+       (ref string))
+    last-line))
+
+(defn print-announcement (pass action message)
+  (match (:subject action)
+    ((item id) (print-item-announcement pass action id message))
+    (_ (print-notice-line message))))
+
+(defn print-item-announcement (pass action id message)
+  (match (waiting-line-of pass action)
+    ((some line)
+     (print-notice (:remote (:route pass))
+                   (item-notice-of pass action id line)))
+    (none (print-notice-line message))))
+
+(defn waiting-line-of (pass action)
+  (find (:lines pass)
+    (fn (line)
+      (= (:subject line) (:subject action)))))
+
+(defn item-notice-of (pass action id line)
+  (->item-notice :id (clone id)
+                 :action (clone action)
+                 :detail (clone (:detail line))
+                 :manager (clone (:manager (:route pass)))))
 
 (defn repeated (route sent known)
   (let (message (stall-message known (:clock route))
