@@ -42,12 +42,20 @@ knave test
 - A module has one responsibility.
 - A module exports only the names that callers outside the module use.
 - A module imports as few modules as it can.
-- NEVER write an import cycle.
 - Pure modules hold the decisions.
 - Keep commands, files and the clock at the edges, behind the existing ports.
 - A pure module NEVER imports a module with effects.
 - NEVER store a struct field that other fields of the struct can compute.
 - Test a pure module without fakes.
+- A module is one of four kinds: a data module holds one domain concept and its functions, a workflow module holds one step of a process, an edge module wraps one outside system, and the shell wires them together.
+- NEVER name a module after a technical role, such as `utils`, `types` or `helpers`.
+- Split a module where its concepts split. NEVER name a module with a part number or a leftover name, such as `-2`, `-rest` or `-misc`.
+- If a type holds an invariant, export a parsing function that returns a `result`, and NEVER export its constructor. Otherwise, export the type whole.
+- When two modules share a type, move the type into a module that both import. NEVER import in a cycle.
+- Give each outside system, such as a command-line tool, the file system or the clock, its own edge module.
+- An edge module parses each output into domain types and maps each failure to one error enum. A decision is a choice of what the program does next. NEVER put a decision in an edge module.
+- NEVER import an edge module from a workflow module. Return the action as a value, or take the edge function as a parameter.
+- Wire edge modules to workflow modules only in the shell: `main` and the functions it calls.
 
 **A module with effects is a module that does any of these, directly or through a function it calls.** Every other module is pure.
 
