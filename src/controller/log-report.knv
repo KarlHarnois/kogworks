@@ -12,8 +12,10 @@
 (use controller/failure ->action-failure command-effect
                         controller-error)
 
-(use controller/json json json-error->message json-field
-                     parse-json)
+(use controller/logged-failure logged-failure
+                               logged-failure->error)
+
+(use controller/json json json-error->message parse-json)
 
 (use controller/lifecycle ->item-event ->timed-event
                           event-item-id item-event
@@ -28,8 +30,8 @@
                     render-item render-retrying
                     render-skipped render-start render-stop)
 
-(use controller/log-lines ->log-item alive-of
-                          controller-failure-of
+(use controller/log-lines ->failure-detail ->log-item
+                          alive-of controller-failure-of
                           delivery-line failure-item-id
                           failure-line log-item main-failure
                           retrying-of session-line
@@ -57,15 +59,15 @@
 (use controller/merge-commands decision-show-command
                                show-command)
 
-(use controller/optional-fields optional-number-text
-                                optional-text
-                                optional-text-option)
-
-(use controller/rules item-kind item-kind-of)
+(use controller/rules item-kind-of)
 
 (use controller/surroundings local-time local-time->text
                              local-time-at read-color-mode
                              stderr-terminal? stderr-width)
+
+(use controller/log-item-document fallback-log-item
+                                  log-item-of-document
+                                  parse-int-text)
 
 (export ->alive-clock ->printed-progress alive-clock
         log-opening merge-log-item print-alive
@@ -118,18 +120,18 @@
   (let (line (delivery-line (time-text) id title sub-lines))
     (print-lines (render-item (settings-for remote) line))))
 
-(defn print-failure (repo remote manager failure)
+(defn print-failure (repo remote manager logged)
   (print-failure-line repo remote manager
-                      (main-failure failure)))
+                      (main-logged logged)))
 
 (defn print-retrying (remote retry)
   (let (line (retrying-of (as-str (time-text)) retry))
     (print-lines (render-retrying (settings-for remote) line))))
 
-(defn print-signal-stop (remote progress rerun load)
+(defn print-signal-stop (remote progress failed rerun load)
   (do
     (end-echoed-line)
-    (print-stop remote progress 0 rerun load)))
+    (print-stop remote progress failed rerun load)))
 
 (defn print-stop (remote progress failed rerun load)
   (let (line (stop-of (time-text)
@@ -239,24 +241,38 @@
               :approval (clone (:approval target))
               :pull-request (target-pr target)))
 
-(defn print-failure-line (repo remote manager failure)
-  (match (failure-item-id failure)
+(defn main-logged (logged)
+  (match logged
+    ((stopped failure)
+     (logged-failure/stopped (main-failure failure)))
+    ((kept _) (clone logged))
+    ((skipped failure)
+     (logged-failure/skipped (main-failure failure)))))
+
+(defn print-failure-line (repo remote manager logged)
+  (match (failure-item-id (logged-failure->error logged))
     ((some item)
      (print-lines (render-item (settings-for remote)
-                               (item-failure-line repo item manager failure))))
-    (none (let (line (controller-failure-of (time-text) manager failure))
+                               (item-failure-line repo item manager logged))))
+    (none (let (line (controller-failure-of (time-text)
+                                            manager
+                                            (logged-failure->error logged)))
             (print-lines (render-controller-failure (settings-for remote)
                                                     line))))))
 
-(defn item-failure-line (repo item manager failure)
+(defn item-failure-line (repo item manager logged)
   (match (show-log-item repo item)
     ((ok log)
-     (failure-line (time-text) log manager failure none))
+     (failure-line (time-text)
+                   log manager
+                   (->failure-detail :failure logged :read-error none)))
     ((err cause)
      (failure-line (time-text)
                    (fallback-log-item (str item))
-                   manager failure
-                   (some (item-read-error->message cause))))))
+                   manager
+                   (->failure-detail :failure logged
+                                     :read-error (some (item-read-error->message
+                                                         cause)))))))
 
 (type log-command
   (fn ((option int)) command))
@@ -761,88 +777,6 @@
     (fn (cause)
       (item-read-error/invalid-item (clone (:label command))
                                     (json-error->message cause)))))
-
-(defn log-item-of-document (item document)
-  (match (json-field document "item")
-    (none (decision-log-item item document))
-    ((some record) (log-item-of-record item record document))))
-
-(defn log-item-of-record (item record document)
-  (->log-item :id (str item)
-              :hand-back none
-              :kind (item-kind-of (optional-text record "kind" "build"))
-              :title (optional-text record "title" item)
-              :branch (session-branch record)
-              :approval (pull-approval document)
-              :pull-request (pull-summary record document)))
-
-(defn decision-log-item (item document)
-  (match (json-field document "decision")
-    (none (fallback-log-item item))
-    ((some record)
-     (assoc (fallback-log-item item)
-            :title (optional-text record "title" item)))))
-
-(defn fallback-log-item (item)
-  (->log-item :id (str item)
-              :hand-back none
-              :kind item-kind/unknown
-              :title (str item)
-              :branch none
-              :approval merge-approval/not-approved
-              :pull-request none))
-
-(defn pull-approval (document)
-  (match (json-field document "pull_request")
-    (none merge-approval/not-approved)
-    ((some pull) (optional-approval pull))))
-
-(defn optional-approval (pull)
-  (match (json-field pull "approved")
-    (none merge-approval/not-approved)
-    ((some found) (approval-value found))))
-
-(defn approval-value (found)
-  (match found
-    ((boolean flag) (flag-approval flag))
-    (_ merge-approval/not-approved)))
-
-(defn flag-approval (flag)
-  (if flag
-    merge-approval/approved merge-approval/not-approved))
-
-(defn session-branch (item)
-  (match (json-field item "session")
-    (none none)
-    ((some session) (optional-text-option session "branch"))))
-
-(defn pull-summary (item document)
-  (match (json-field document "pull_request")
-    (none none)
-    ((some pull) (pull-summary-of item pull))))
-
-(defn pull-summary-of (item pull)
-  (match (optional-number-text pull "number")
-    (none none)
-    ((some number-text)
-     (pull-summary-from-text item pull number-text))))
-
-(defn pull-summary-from-text (item pull number-text)
-  (match (parse-int-text (str number-text))
-    ((ok number)
-     (some (->pr-summary :number number
-                         :branch (unwrap-or (session-branch item) (str))
-                         :head (head-option pull))))
-    ((err _) none)))
-
-(defn head-option (pull)
-  (match (optional-text-option pull "head")
-    (none none)
-    ((some head) (some (short-head head)))))
-
-(defn parse-int-text (text)
-  (the (result int parse-int-error)
-       (parse (as-str text))))
 
 (defn settings-for (remote)
   (->log-settings :colors (read-color-mode)

@@ -40,12 +40,12 @@ At 118 columns:
 14:20:30  rm-d210  write ▸ accept ○          designing    Lay out the stop summary for narrow terminals
 14:21:47  rm-35cb  build ✓ review ▸ merge ○  reviewing    Add kogworks check and remove the module and format commands
 14:22:30  rm-35cb  build ✓ review ✓ merge ▸  merging      Add kogworks check and remove the module and format commands
-14:23:02  rm-35cb  build ✓ review ✓ merge ✗  head moved   Add kogworks check and remove the module and format commands
+14:23:02  rm-35cb  build ✓ review ✓ merge ↺  head moved   Add kogworks check and remove the module and format commands
           ├─ error        PR 34 head is 4f5a6b7, not the approved 9f1c2ab
           ├─ pr           #34  build-rm-35cb
           ├─ manager      message sent to kw-manager
-          ╰─ next         rerun, the new head needs a review
-14:23:02  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
+          ╰─ next         the new head waits for a review
+14:25:40  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
           ├─ running      rm-9a01 building 4m · its session keeps running
           ├─ running      rm-d210 designing 3m · its session keeps running
           ╰─ rerun        kogworks controller --repo . --poll 30
@@ -126,7 +126,7 @@ Each stage is followed by one glyph:
 | `▸` | active | stage name bold, glyph cyan |
 | `✓` | done | stage name gray, glyph green |
 | `○` | not reached, or waiting to start again | stage name and glyph gray |
-| `↺` | sent back by a reviewer | stage name bold, glyph yellow |
+| `↺` | sent back by a reviewer, or a merge failure or failed session start that keeps the controller running | stage name bold, glyph yellow |
 | `✗` | failed, and the controller stops | stage name bold, glyph red |
 
 The track is padded to the width of the build track so the status column lines up.
@@ -159,13 +159,14 @@ The status is at most 11 characters, except `approval carried`. It carries no SH
 | `accepted` | decision | the owner accepts the decision | green |
 | `rejected` | decision | the owner rejects the decision | yellow |
 | `ruling` | any | a ruling is recorded for the item; the track is the item's current track | gray |
-| `head moved` | build | merge failure: the head is not the approved head | bold red |
+| `head moved` | build | merge failure: the head is not the approved head | yellow while the controller keeps running, bold red when it stops |
 | `timed out` | build | merge failure: the pull request did not merge in time | bold red |
-| `refused` | build | merge failure: a repository setting blocks the merge | bold red |
+| `refused` | build | merge failure: a repository setting blocks the merge, the item went back to `fixing`, or the approval is gone | yellow while the controller keeps running, bold red when it stops |
 | `restarted` | any | the controller restarted a worker or reviewer session that exited or stopped on its turn | yellow |
 | `waiting` | any | the controller nudged a worker or reviewer session that waited at its prompt on its turn, or gave up on it | yellow |
 | `stuck` | any | the controller gave up on a session that exited or stopped, or could not restart it | bold red |
 | `failed` | any | a command failed; the `✗` on the track shows the stage | bold red |
+| `failed` | any | a worker or reviewer session failed to start; the controller keeps running, and the `↺` on the track shows the stage | yellow |
 
 Red statuses stop the controller. Yellow statuses do not.
 
@@ -178,7 +179,7 @@ The controller merges a pull request itself and never arms GitHub auto-merge. Th
 - Any other merge state: the controller prints nothing and reads the pull request again on the next pass. A running check and an unknown state each wait this way.
 - A merge that GitHub refuses as not mergeable yet waits for the next pass too.
 
-Before it moves a build to `merging`, the controller reads the item with `rmap item show`. When the item is in `fixing`, the controller reads `rmap next` again. When rmap no longer lists the merge, the controller drops it with no line and no message to the manager. When rmap still lists the merge, the controller stops as `refused` with the error `merge: <item>: rmap lists merge, but the item is fixing; PR <n> was not merged`.
+Before it moves a build to `merging`, the controller reads the item with `rmap item show`. When the item is in `fixing`, the controller reads `rmap next` again. When rmap no longer lists the merge, the controller drops it with no line and no message to the manager. When rmap still lists the merge, the failure prints as `refused` with the error `merge: <item>: rmap lists merge, but the item is fixing; PR <n> was not merged`, and it keeps the controller running as the merge failures below describe.
 
 The controller merges at most one pull request in a pass, because each merge moves the base branch. A build in `merging` for longer than `--merge-timeout` fails as `timed out`.
 
@@ -193,6 +194,22 @@ With the mergeable state, the controller reads the checks on the pull request's 
 A check run fails when it completes with the conclusion `FAILURE`, `TIMED_OUT`, `CANCELLED`, `ACTION_REQUIRED` or `STARTUP_FAILURE`. A status context fails in the state `FAILURE` or `ERROR`. A check that is still running is not a failure: the build waits for the next pass. One failed check sends the build back even while other checks still run. Only the checks on the pull request's current head count.
 
 A hand back does not stop the controller, and the controller takes the next action of another item. An item with no worker session to message fails as `refused`. The mergeable state `UNKNOWN` is not a conflict: the build waits for the next pass.
+
+### Merge failures
+
+Three merge failures concern one build, and the controller keeps running after each of them:
+
+| Failure | Status | `next` |
+|---|---|---|
+| the pull request's head is not the approved head | `head moved` | `the new head waits for a review` |
+| the item went back to `fixing` during the merge | `refused` | `the item waits for its fix` |
+| the approval is gone | `refused` | `the item waits for a new approval` |
+
+The controller prints the failure block with `↺` on the merge stage and the status in yellow, sends the manager the error message, and takes the next action of another item. The item is left to what `rmap next` lists for it. A failure that the controller finds again on a later pass counts again.
+
+`--max-merge-failures`, 3 by default, limits these failures in one run. When that many have kept the controller running, the next one stops it: its failure block shows `✗` and the status in bold red, and its `next` sub-line reads as for any other stop. With `--max-merge-failures 0`, the first one stops the controller.
+
+Every other failure stops the controller: a repository setting that blocks every merge (`refused`), a merge timeout (`timed out`), a pull request closed without merging, a build in `merging` with no move to `merging` in the rmap log, an item with no worker session to rebase, a failed command other than a worker or reviewer start, a broken factory file and a failed `rmap` call, after the retries the busy section below describes.
 
 ### Approval carry
 
@@ -248,7 +265,7 @@ Under a failure, in this order:
 | `manager` | `message sent to <session>` | a manager is configured |
 | `next` | what the person does next | always, and last |
 
-`next` gives a specific step for an error that the controller recognizes. For any other error it reads `fix the error above, then rerun`.
+`next` gives a specific step for an error that the controller recognizes. For any other error it reads `fix the error above, then rerun`. Under a merge failure that keeps the controller running, `next` says what happens to the item instead.
 
 When an rmap command fails with an error code, `next` follows the code:
 
@@ -430,19 +447,19 @@ Failures:
           ├─ manager      message sent to kw-manager
           ╰─ next         add a required status check to the main branch protection, then rerun
 
-14:35:48  rm-77c0  build ✓ review ✗ merge ○  failed       Print the stop summary when the controller exits
+14:35:48  rm-77c0  build ✓ review ↺ merge ○  failed       Print the stop summary when the controller exits
           ├─ error        a session named review-rm-77c0-a81f0c2 already exists
           ├─ exit 1       ringleader new --name review-rm-77c0-a81f0c2 --repo . --agent claude --prompt <filled brief>
           ├─ cleanup      rmap session end review-rm-77c0-a81f0c2 --reason abandoned
           ├─ manager      message sent to kw-manager
-          ╰─ next         fix the error above, then rerun
+          ╰─ next         the controller ended the session in rmap and told the manager
 
-14:40:22  rm-9a01  build ✗ review ○ merge ○  failed       Show a heartbeat line while the controller waits on long bu…
+14:40:22  rm-9a01  build ↺ review ○ merge ○  failed       Show a heartbeat line while the controller waits on long bu…
           ├─ error        agent "opencode" is not installed
           ├─ exit 127     ringleader new --name build-rm-9a01 --repo . --agent opencode --prompt <filled brief>
           ├─ cleanup      rmap session end build-rm-9a01 --reason abandoned
           ├─ manager      message sent to kw-manager
-          ╰─ next         fix the error above, then rerun
+          ╰─ next         the controller ended the session in rmap and told the manager
 
 14:02:12  controller  rmap next failed
           ├─ error        roadmap "factory-mvp" not found
@@ -490,7 +507,9 @@ When the controller stops, it prints the stop line with the counts of merged, ac
 | `running` | one line for each item still running: the ID, its status, the minutes, and `its session keeps running` |
 | `rerun` | the command that started the controller, in bold |
 
-A stop by SIGINT or SIGTERM shows the stop line alone. The stop block has no failure block and counts no failed item for the signal. If standard error is a terminal, the controller first prints a line break. The stop line then starts at the first column, below the `^C` that the terminal echoes. The controller exits with 130 for SIGINT and 143 for SIGTERM.
+`failed` counts every merge failure of the run, whether or not it stopped the controller, and the failure that stopped it.
+
+A stop by SIGINT or SIGTERM shows the stop line alone. The stop block has no failure block and counts no failed item for the signal. It still counts the merge failures that kept the controller running, and the merge failures that the interrupted pass found, with no message to the manager and no failure block for them. If standard error is a terminal, the controller first prints a line break. The stop line then starts at the first column, below the `^C` that the terminal echoes. The controller exits with 130 for SIGINT and 143 for SIGTERM.
 
 ## Color
 
@@ -551,10 +570,10 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 14:02:11  ● controller started  factory-mvp · manager kw-manager · 3/6 active
           rm-35cb  ├─ pr           #34  build-rm-35cb
           rm-35cb  ├─ manager      message sent to kw-manager
-          rm-35cb  ╰─ next         rerun, the new head needs a review
+          rm-35cb  ╰─ next         the new head waits for a review
 05:41:07  rm-43da  build ▸ review ○ merge ○  ruling       Stop a merge wait from blocking the controller's other act…
           rm-43da  ╰─ ruling       --merge-poll is removed, since no merge sleeps anymore
-14:23:02  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
+14:25:40  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
           controller  ├─ running      rm-9a01 building 4m · its session keeps running
           controller  ├─ running      rm-d210 designing 3m · its session keeps running
 ```
