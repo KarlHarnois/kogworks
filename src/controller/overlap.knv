@@ -1,0 +1,133 @@
+(module
+  "Decides which reviews wait on an overlapping pull request that is closer to merging.")
+
+(use controller/closeness closeness compare-closeness
+                          merge-order)
+
+(export ->changed-pull-request ->overlap-hold
+        ->ranked-pull-request changed-pull-request
+        overlap-hold overlap-holds ranked-pull-request
+        review-progress same-wait? shared-files
+        unranked-overlaps)
+
+(defstruct overlap-hold
+  :item string
+  :title string
+  :waits-on string
+  :pull-request string
+  :shared (vec string))
+
+(defstruct ranked-pull-request
+  :changed changed-pull-request
+  :closeness closeness)
+
+(defstruct changed-pull-request
+  :item string
+  :title string
+  :pull-request string
+  :progress review-progress
+  :files (vec string))
+
+(defenum review-progress
+  merging
+  approved
+  under-review)
+
+(type unranked-overlaps
+  (fn ((ref (vec changed-pull-request)))
+    (vec string)))
+
+(defn unranked-overlaps (changed)
+  (collect (map (filter (iter changed)
+                  (fn (pull-request)
+                    (and (under-review? (:progress pull-request))
+                         (overlaps-another? changed pull-request))))
+                (fn (pull-request)
+                  (clone (:item pull-request))))))
+
+(type overlap-holds
+  (fn ((ref (vec ranked-pull-request))
+       (ref (vec string)))
+    (vec overlap-hold)))
+
+(defn overlap-holds (ranked waiting)
+  (reduce (filter (iter ranked)
+            (fn (pull-request)
+              (contains? waiting
+                         (clone (:item (:changed pull-request))))))
+          (vec)
+          (fn (holds pull-request)
+            (with-found holds (hold-for ranked pull-request)))))
+
+(type same-wait?
+  (fn ((ref overlap-hold) (ref overlap-hold))
+    bool))
+
+(defn same-wait? (hold other)
+  (and (= (:item hold) (:item other))
+       (= (:waits-on hold) (:waits-on other))
+       (= (:pull-request hold) (:pull-request other))
+       (= (:shared hold) (:shared other))))
+
+(type shared-files
+  (fn ((ref changed-pull-request) (ref changed-pull-request))
+    (vec string)))
+
+(defn shared-files (pull-request other)
+  (collect (map (filter (iter (:files pull-request))
+                  (fn (file)
+                    (contains? (:files other) (clone file))))
+                clone)))
+
+(defn with-found (holds found)
+  (match found
+    ((some hold) (do (push! holds hold) holds))
+    (none holds)))
+
+(defn under-review? (progress)
+  (match progress (under-review true) (_ false)))
+
+(defn overlaps-another? (changed pull-request)
+  (any? (iter changed)
+    (fn (other) (overlapping? pull-request other))))
+
+(defn overlapping? (pull-request other)
+  (and (not= (:item pull-request) (:item other))
+       (not (empty? (shared-files pull-request other)))))
+
+(defn hold-for (ranked pull-request)
+  (map-some (closest-blocker ranked pull-request)
+    (fn (blocker) (hold-on pull-request blocker))))
+
+(defn closest-blocker (ranked pull-request)
+  (reduce (iter ranked) none
+    (fn (closest other)
+      (if (blocks? other pull-request)
+        (closer-of closest other)
+        closest))))
+
+(defn blocks? (other pull-request)
+  (and (overlapping? (:changed pull-request) (:changed other))
+       (closer? other pull-request)))
+
+(defn closer-of (closest other)
+  (match closest
+    (none (some (clone other)))
+    ((some found)
+     (some (clone (if (closer? other found) other found))))))
+
+(defn hold-on (pull-request blocker)
+  (->overlap-hold :item (clone (:item (:changed pull-request)))
+                  :title (clone (:title (:changed pull-request)))
+                  :waits-on (clone (:item (:changed blocker)))
+                  :pull-request (clone (:pull-request (:changed blocker)))
+                  :shared (shared-files (:changed pull-request)
+                                        (:changed blocker))))
+
+(defn closer? (pull-request other)
+  (match (compare-closeness (:closeness pull-request)
+                            (:closeness other))
+    (closer true)
+    (farther false)
+    (same (< (:item (:changed pull-request))
+             (:item (:changed other))))))

@@ -1,0 +1,125 @@
+(use controller/closeness closeness)
+
+(use controller/overlap ->changed-pull-request
+                        ->overlap-hold ->ranked-pull-request
+                        overlap-holds review-progress
+                        same-wait? unranked-overlaps)
+
+(def shared-file "src/controller/controller.knv")
+
+(defn ranked (item pull-request closeness files)
+  (->ranked-pull-request :changed (changed item pull-request
+                                           review-progress/under-review
+                                           files)
+                         :closeness closeness))
+
+(defn changed (item pull-request progress files)
+  (->changed-pull-request :item (str item)
+                          :title (str "Build " item)
+                          :pull-request (str pull-request)
+                          :progress progress
+                          :files (collect (map files (fn (file) (str file))))))
+
+(defn hold (item waits-on pull-request)
+  (->overlap-hold :item (str item)
+                  :title (str "Build " item)
+                  :waits-on (str waits-on)
+                  :pull-request (str pull-request)
+                  :shared (vec (str shared-file))))
+
+(defn waiting (items)
+  (collect (map items (fn (item) (str item)))))
+
+(deftest holds-the-later-report-of-two-overlapping-pull-requests
+  (assert (= (overlap-holds (ref (vec (ranked "rm-b" "2"
+                                              (closeness/reported 20)
+                                              (vec shared-file))
+                                      (ranked "rm-a" "1"
+                                              (closeness/reported 10)
+                                              (vec shared-file))))
+                            (ref (waiting (vec "rm-a" "rm-b"))))
+             (vec (hold "rm-b" "rm-a" "1")))))
+
+(deftest holds-no-pull-request-that-shares-no-file
+  (assert (= (overlap-holds (ref (vec (ranked "rm-b" "2"
+                                              (closeness/reported 20)
+                                              (vec "README.md"))
+                                      (ranked "rm-a" "1"
+                                              (closeness/reported 10)
+                                              (vec shared-file))))
+                            (ref (waiting (vec "rm-a" "rm-b"))))
+             (vec))))
+
+(deftest ranks-a-merging-pull-request-before-an-earlier-report
+  (assert (= (overlap-holds (ref (vec (ranked "rm-a" "1"
+                                              (closeness/reported 10)
+                                              (vec shared-file))
+                                      (ranked "rm-b" "2"
+                                              closeness/merging
+                                              (vec shared-file))))
+                            (ref (waiting (vec "rm-a"))))
+             (vec (hold "rm-a" "rm-b" "2")))))
+
+(deftest ranks-an-approved-pull-request-before-an-earlier-report
+  (assert (= (overlap-holds (ref (vec (ranked "rm-a" "1"
+                                              (closeness/reported 10)
+                                              (vec shared-file))
+                                      (ranked "rm-b" "2"
+                                              closeness/approved
+                                              (vec shared-file))))
+                            (ref (waiting (vec "rm-a"))))
+             (vec (hold "rm-a" "rm-b" "2")))))
+
+(deftest waits-on-the-closest-of-several-overlapping-pull-requests
+  (assert (= (overlap-holds
+               (ref (vec
+                      (ranked "rm-c" "3"
+                              (closeness/reported 30)
+                              (vec shared-file))
+                      (ranked "rm-b" "2" closeness/approved (vec shared-file))
+                      (ranked "rm-a" "1" closeness/merging (vec shared-file))))
+               (ref (waiting (vec "rm-c"))))
+             (vec (hold "rm-c" "rm-a" "1")))))
+
+(deftest breaks-a-tie-by-the-lower-item-id
+  (assert (= (overlap-holds (ref (vec (ranked "rm-b" "2"
+                                              (closeness/reported 10)
+                                              (vec shared-file))
+                                      (ranked "rm-a" "1"
+                                              (closeness/reported 10)
+                                              (vec shared-file))))
+                            (ref (waiting (vec "rm-a" "rm-b"))))
+             (vec (hold "rm-b" "rm-a" "1")))))
+
+(deftest holds-only-a-waiting-review
+  (assert (= (overlap-holds (ref (vec (ranked "rm-b" "2"
+                                              (closeness/reported 20)
+                                              (vec shared-file))
+                                      (ranked "rm-a" "1"
+                                              (closeness/reported 10)
+                                              (vec shared-file))))
+                            (ref (waiting (vec "rm-a"))))
+             (vec))))
+
+(deftest names-only-overlapping-reviews-as-needing-a-report-time
+  (assert (= (unranked-overlaps (ref (vec
+                                       (changed "rm-a" "1"
+                                                review-progress/under-review
+                                                (vec shared-file))
+                                       (changed "rm-b" "2"
+                                                review-progress/merging
+                                                (vec shared-file))
+                                       (changed "rm-c" "3"
+                                                review-progress/under-review
+                                                (vec "README.md")))))
+             (vec (str "rm-a")))))
+
+(deftest treats-a-renamed-held-item-as-the-same-wait
+  (assert (same-wait? (ref (hold "rm-b" "rm-a" "1"))
+                      (ref (assoc (hold "rm-b" "rm-a" "1")
+                                  :title (str "Renamed build"))))))
+
+(deftest treats-new-shared-files-as-a-new-wait
+  (assert (not (same-wait? (ref (hold "rm-b" "rm-a" "1"))
+                           (ref (assoc (hold "rm-b" "rm-a" "1")
+                                       :shared (vec (str "README.md"))))))))

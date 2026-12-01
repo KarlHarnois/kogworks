@@ -64,7 +64,6 @@
                            print-signal-stop print-start
                            print-stop printed-progress
                            readable-log-items
-                           review-log-item
                            sent-back-log-item
                            start-progress)
 
@@ -84,9 +83,8 @@
 
 (use controller/merge-commands next-command)
 
-(use controller/merge-target conflict-resolution merge-event
-                             merge-outcome merge-report
-                             merge-target)
+(use controller/merge-target merge-event merge-outcome
+                             merge-report merge-target)
 
 (use controller/merge-time read-clock)
 (use controller/notice ->notice-clock)
@@ -100,15 +98,18 @@
                         command-detail execute successful?)
 
 (use controller/remote read-remote)
-(use controller/approval-carry carry-approval carry-outcome)
-(use controller/item item-detail review-kind)
 
-(use controller/review design-seat review-approval
-                       review-mode show-item start-review
-                       start-review-with-detail
-                       start-review-with-role)
+(use controller/rmap-poll poll-max-active poll-next
+                          poll-ready)
 
-(use controller/review-gate check-review-gate review-gate)
+(use controller/overlap overlap-hold)
+
+(use controller/overlap-pass check-overlaps checked-overlaps
+                             held-skip-ids)
+
+(use controller/item review-kind)
+(use controller/review review-mode show-item)
+(use controller/review-gate review-gate)
 
 (use controller/session-restart ->session-route
                                 read-session-view
@@ -134,22 +135,27 @@
                       lists-action? next-line roadmap-load
                       with-unique-id)
 
+(use controller/runner ->send-request)
+
 (use controller/stop-wait ->stop-wait wait-end
                           wait-unless-stopped)
 
-(use controller/rmap-reads poll-max-active poll-next
-                           poll-ready read-active-count)
+(use controller/active-count-read read-active-count)
 
 (use controller/action-progress ->action-progress
                                 ->held-output
                                 action-progress
-                                carried-progress
                                 failed-build-progress
-                                held-outcome? held-progress
-                                idle-progress pass-outcome
+                                held-outcome? idle-progress
+                                pass-outcome
                                 with-earlier-items
                                 with-held-output
                                 with-start-note)
+
+(use controller/review-action carry-or-review
+                              gated-review-report
+                              resolution-hand-back
+                              review-start)
 
 (export controller-and-exit)
 
@@ -182,15 +188,11 @@
 
 (defstruct pass-progress
   :outcome pass-outcome
+  :holds (vec overlap-hold)
   :watch session-watch
   :items (vec log-item)
   :held (vec build-merge-error)
   :marks pass-marks)
-
-(defenum review-start
-  (review item-detail)
-  verify
-  (design item-detail))
 
 (defstruct controller-settings
   :poll-seconds int
@@ -204,6 +206,7 @@
   :remote (option string))
 
 (defstruct run-state
+  :holds (vec overlap-hold)
   :watch session-watch
   :progress log-progress
   :roadmap-scope roadmap-scope
@@ -250,6 +253,7 @@
   (signalled stop-signal))
 
 (defstruct pass-carry
+  :holds (vec overlap-hold)
   :watch session-watch)
 
 (defenum halt-events
@@ -465,7 +469,8 @@
                                     load))
         (run-controller-loop
           repo config settings mode
-          (->run-state :watch (->session-watch :checked-at none
+          (->run-state :holds (vec)
+                       :watch (->session-watch :checked-at none
                                                :watched (vec)
                                                :cleanup (fresh-cleanup-memory)
                                                :listing none
@@ -555,6 +560,7 @@
   (let (mark (print-retrying (:remote settings)
                              (ref (:retry plan)))
         printed (assoc state
+                       :holds (clone (:holds (:carry plan)))
                        :watch (clone (:watch (:carry plan)))
                        :busy (some (clone (:streak (:retry plan))))
                        :quiet (quiet-after-line (clone (:quiet state))
@@ -653,9 +659,11 @@
     ((err failure)
      (err (failure-halt (->failure-report :manager (configured-manager config)
                                           :error failure)
-                        (->pass-carry :watch (clone (:watch progress))))))
+                        (->pass-carry :holds (clone (:holds progress))
+                                      :watch (clone (:watch progress))))))
     ((ok printed)
-     (ok (->run-state :watch (clone (:watch progress))
+     (ok (->run-state :holds (clone (:holds progress))
+                      :watch (clone (:watch progress))
                       :progress (clone (:progress printed))
                       :counted-failures (:counted-failures state)
                       :roadmap-scope (clone (:roadmap-scope state))
@@ -885,7 +893,8 @@
                  :state state))
 
 (defn progress-carry (progress)
-  (->pass-carry :watch (clone (:watch progress))))
+  (->pass-carry :holds (clone (:holds progress))
+                :watch (clone (:watch progress))))
 
 (defn merge-step (repo config settings state)
   (match (read-stop-signal)
@@ -910,8 +919,15 @@
                 (fn (report) (report->break report state)))
             watch (checked-step
                     (pass-sessions repo config settings (:watch state) lines)
-                    state))
-    (run-pass-from repo config settings lines merged watch)))
+                    state)
+            overlaps (checked-step (check-overlaps repo
+                                                   (:merge-wait settings)
+                                                   (configured-manager config)
+                                                   (:holds state)
+                                                   lines)
+                                   state))
+    (run-pass-from repo config settings lines merged watch
+                   overlaps)))
 
 (type pass-sessions
   (fn ((ref str)
@@ -1006,7 +1022,8 @@
     (none (pass-halt/failed report carry))))
 
 (defn state-carry (state)
-  (->pass-carry :watch (clone (:watch state))))
+  (->pass-carry :holds (clone (:holds state))
+                :watch (clone (:watch state))))
 
 (defn signal-or-step (step)
   (match (read-stop-signal)
@@ -1046,14 +1063,14 @@
        (ref controller-settings)
        (ref (vec next-line))
        (ref merge-pass)
-       checked-sessions)
+       checked-sessions checked-overlaps)
     (result pass-progress pass-break)))
 
-(defn run-pass-from (repo config settings lines merged checked)
+(defn run-pass-from (repo config settings lines merged checked overlaps)
   (let-try (now (map-err (pass-clock config)
-                  (fn (report) (stopped-with-carry report checked)))
+                  (fn (report) (stopped-with-carry report checked overlaps)))
             sent (map-err (pass-notices repo config settings lines now)
-                   (fn (report) (stopped-with-carry report checked))))
+                   (fn (report) (stopped-with-carry report checked overlaps))))
     (let (manager (configured-manager config)
           delivered (deliver-due-notices repo config settings lines now))
       (with-notices (with-earlier-items
@@ -1062,16 +1079,17 @@
                         repo config manager settings
                         (start-guard-of repo config settings checked)
                         lines
-                        (clone (:skip-ids merged))))
+                        (held-skip-ids merged overlaps)))
                     (later-line sent delivered)
-                    checked))))
+                    checked overlaps))))
 
-(defn stopped-with-carry (report checked)
+(defn stopped-with-carry (report checked overlaps)
   (pass-break/stopped (report->stop report)
-                      (checked-carry checked)))
+                      (checked-carry checked overlaps)))
 
-(defn checked-carry (checked)
-  (->pass-carry :watch (clone (:watch checked))))
+(defn checked-carry (checked overlaps)
+  (->pass-carry :holds (clone (:holds overlaps))
+                :watch (clone (:watch checked))))
 
 (defn pass-notices (repo config settings lines now)
   (map-err (send-notices (ref (notice-route-of repo config settings now))
@@ -1123,10 +1141,11 @@
                   :clock (->notice-clock :now now
                                          :stall (:stall-seconds settings))))
 
-(defn with-notices (outcome notice-line checked)
+(defn with-notices (outcome notice-line checked overlaps)
   (match outcome
     ((ok actions)
      (ok (->pass-progress :outcome (clone (:outcome actions))
+                          :holds (clone (:holds overlaps))
                           :watch (with-start-notes (clone (:watch checked))
                                                    (:start-notes actions))
                           :items (clone (:items actions))
@@ -1134,10 +1153,12 @@
                           :marks (->pass-marks
                                    :session-line (clone (:last-line checked))
                                    :notice-line notice-line
-                                   :action-line (clone (:last-line actions))
+                                   :action-line (later-line
+                                                  (clone (:last-line overlaps))
+                                                  (clone (:last-line actions)))
                                    :event-line last-line/silent))))
     ((err stop)
-     (err (pass-break/stopped stop (checked-carry checked))))))
+     (err (pass-break/stopped stop (checked-carry checked overlaps))))))
 
 (type start-guard-of
   (fn ((ref str)
@@ -1325,9 +1346,12 @@
     ((review (some review-kind/design))
      (design-review-report repo config manager settings action))
     ((review _)
-     (carry-or-review repo config manager settings action))
+     (carry-or-review repo config manager
+                      (:merge-wait settings)
+                      action))
     (verify (gated-review-report repo config manager
-                                 settings action
+                                 (:merge-wait settings)
+                                 action
                                  review-start/verify))
     (merge (merge-report repo (:runner config) manager settings action))
     (_ (out-of-scope-report config manager action))))
@@ -1343,7 +1367,8 @@
 (defn design-review-report (repo config manager settings action)
   (match (show-item repo review-mode/design (:item action))
     ((ok detail)
-     (gated-review-report repo config manager settings
+     (gated-review-report repo config manager
+                          (:merge-wait settings)
                           action
                           (review-start/design detail)))
     ((err failure)
@@ -1379,133 +1404,6 @@
      (resolution-hand-back resolution))
     ((merge-outcome/checks-failed back) (some (clone back)))
     (_ none)))
-
-(defn resolution-hand-back (resolution)
-  (match resolution
-    (conflict-resolution/updated none)
-    ((handed-back back) (some (clone back)))))
-
-(type carry-or-review
-  (fn ((ref str)
-       (ref factory-config)
-       (option manager-contact)
-       (ref controller-settings)
-       (ref item-action))
-    (result action-progress failure-report)))
-
-(defn carry-or-review (repo config manager settings action)
-  (match (show-item repo review-mode/review (:item action))
-    ((ok detail)
-     (carry-or-review-detail repo config manager settings
-                             action detail))
-    ((err failure)
-     (err (->failure-report :manager manager :error failure)))))
-
-(type carry-or-review-detail
-  (fn ((ref str)
-       (ref factory-config)
-       (option manager-contact)
-       (ref controller-settings)
-       (ref item-action)
-       item-detail)
-    (result action-progress failure-report)))
-
-(defn carry-or-review-detail (repo config manager settings action detail)
-  (match (carry-approval repo (:item action) (ref detail))
-    (carry-outcome/carried (ok (carried-progress)))
-    (carry-outcome/not-carried (gated-review-report
-                                 repo config manager
-                                 settings action
-                                 (review-start/review detail)))))
-
-(type gated-review-report
-  (fn ((ref str)
-       (ref factory-config)
-       (option manager-contact)
-       (ref controller-settings)
-       (ref item-action)
-       review-start)
-    (result action-progress failure-report)))
-
-(defn gated-review-report (repo config manager settings action start)
-  (match (check-review-gate repo
-                            (:runner config)
-                            (:merge-wait settings)
-                            (:item action))
-    ((ok gated)
-     (gated-review-progress repo config manager action start
-                            gated))
-    ((err failure)
-     (err (->failure-report :manager manager :error failure)))))
-
-(defn gated-review-progress (repo config manager action start gated)
-  (match (:gate gated)
-    (review-gate/open (start-gated-review repo config manager action start))
-    ((review-gate/conflicted resolution)
-     (ok (conflict-progress (:item action)
-                            (:target gated)
-                            resolution)))
-    (review-gate/pending (ok (held-progress last-line/silent)))))
-
-(defn conflict-progress (item target resolution)
-  (->action-progress :outcome pass-outcome/held
-                     :items (vec (assoc (merge-log-item (clone item) target)
-                                        :hand-back (resolution-hand-back
-                                                     resolution)))
-                     :held (vec)
-                     :last-line last-line/silent
-                     :start-notes (vec)))
-
-(defn start-gated-review (repo config manager action start)
-  (match start
-    ((review-start/review detail)
-     (review-report manager action
-                    (start-review-with-detail repo config
-                                              (:item action)
-                                              review-mode/review
-                                              detail)
-                    review-mode/review))
-    (review-start/verify (start-review-report repo config
-                                              manager action
-                                              review-mode/verify))
-    ((review-start/design detail)
-     (design-start-report repo config manager action detail))))
-
-(defn design-start-report (repo config manager action detail)
-  (let (seat (design-seat config))
-    (review-report manager action
-                   (start-review-with-role repo config
-                                           (:item action)
-                                           (clone (:review-mode seat))
-                                           (ref (:role seat))
-                                           (ref detail))
-                   (clone (:review-mode seat)))))
-
-(defn start-review-report (repo config manager action mode)
-  (review-report manager action
-                 (start-review repo config (:item action) mode)
-                 mode))
-
-(defn review-report (manager action started mode)
-  (match started
-    ((ok result)
-     (started-review-progress (:item action) result mode))
-    ((err failure)
-     (err (->failure-report :manager manager :error failure)))))
-
-(defn started-review-progress (item result mode)
-  (ok (->action-progress :outcome pass-outcome/dispatched
-                         :held (vec)
-                         :items (vec (review-log-item
-                                       (clone item)
-                                       (clone (:title (:detail result)))
-                                       (clone (:kind (:detail result)))
-                                       (clone (:branch (:detail result)))
-                                       (clone (:pr (:detail result)))
-                                       (clone (:head (:detail result)))
-                                       (review-approval mode)))
-                         :last-line last-line/silent
-                         :start-notes (vec))))
 
 (defn out-of-scope-report (config manager action)
   (err (->failure-report :manager manager
