@@ -1,16 +1,27 @@
 (module
-  "Reads the factory's max active and builds the command that sets it on the roadmap.")
+  "Reads the factory's max active, and builds the commands that set it, the design-review gate and the design round limit on the roadmap.")
 
 (use controller/failure factory-error)
-(use controller/factory read-factory-document)
 
-(use controller/fields field-error required-number
-                       required-text)
+(use controller/factory config-from-json
+                        read-factory-document whole-number)
 
+(use controller/fields required-number required-text)
 (use controller/process ->command command)
+(use factory/types design-round-limit)
 
-(export ->roadmap-cap cap-from-document read-cap roadmap-cap
-        set-command)
+(export ->roadmap-cap ->roadmap-settings cap-from-document
+        design-review-gate read-cap roadmap-cap
+        roadmap-settings set-command settings-command
+        settings-from-config settings-from-document)
+
+(defstruct roadmap-settings
+  :cap roadmap-cap
+  :design-review design-review-gate)
+
+(defenum design-review-gate
+  off
+  (required design-round-limit))
 
 (defstruct roadmap-cap
   :roadmap string
@@ -28,31 +39,71 @@
             max-active (whole-number max-active-text "max_active"))
     (ok (->roadmap-cap :roadmap roadmap :max-active max-active))))
 
+(defn settings-from-document (document)
+  (let-try (cap (cap-from-document document)
+            config (config-from-json document))
+    (ok (settings-from-config cap (ref config)))))
+
+(defn settings-from-config (cap config)
+  (->roadmap-settings :cap cap
+                      :design-review (design-review-gate-of config)))
+
+(type settings-command
+  (fn ((ref roadmap-settings)) command))
+
+(defn settings-command (settings)
+  (rmap-command (settings-args settings)))
+
 (type set-command
   (fn ((ref roadmap-cap)) command))
 
 (defn set-command (cap)
+  (rmap-command (cap-args cap)))
+
+(defn design-review-gate-of (config)
+  (match (:design-reviewer config)
+    (none design-review-gate/off)
+    ((some design-reviewer)
+     (design-review-gate/required (clone (:max-rounds design-reviewer))))))
+
+(defn rmap-command (args)
   (->command :program (str "rmap")
-             :args (vec (str "roadmap")
-                        (str "set")
-                        (clone (:roadmap cap))
-                        (str "--max-active")
-                        (str (:max-active cap)))
-             :label (str "rmap roadmap set "
-                         (:roadmap cap)
-                         " --max-active "
-                         (:max-active cap))))
+             :label (str "rmap " (join args " "))
+             :args args))
 
-(type whole-number
-  (fn ((ref string) (ref str))
-    (result int factory-error)))
+(type settings-args
+  (fn ((ref roadmap-settings))
+    (vec string)))
 
-(defn whole-number (text path)
-  (match (parse (as-str text))
-    ((ok value) (ok value))
-    ((err cause)
-     (err (factory-error/field (field-error/non-whole-number-field (str path)
-                                                                   cause))))))
+(defn settings-args (settings)
+  (let (args (cap-args (:cap settings)))
+    (push-design-review-args! args (:design-review settings))
+    args))
+
+(type cap-args
+  (fn ((ref roadmap-cap)) (vec string)))
+
+(defn cap-args (cap)
+  (vec (str "roadmap")
+       (str "set")
+       (clone (:roadmap cap))
+       (str "--max-active")
+       (str (:max-active cap))))
+
+(defn push-design-review-args! (args gate)
+  (push! args (str "--design-review"))
+  (match gate
+    (off (push! args (str "off")))
+    ((required limit)
+     (push! args (str "required"))
+     (push-round-limit-args! args limit))))
+
+(defn push-round-limit-args! (args limit)
+  (match limit
+    (unlimited (push! args (str "--no-max-design-rounds")))
+    ((limited rounds)
+     (push! args (str "--max-design-rounds"))
+     (push! args (str rounds)))))
 
 (defn factory-field (found)
   (map-err found

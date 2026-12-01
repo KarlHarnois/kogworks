@@ -149,7 +149,6 @@ The status is at most 11 characters, except `approval carried`. It carries no SH
 | `new head` | build | a new head is recorded during a review | yellow |
 | `approval carried` | build | rmap carries the approved head's verdicts to a new head that only merges the base cleanly | green |
 | `abandoned` | build | a review session ends with no verdict | yellow |
-| `waiting` | build | the build reaches the design-review limit and the controller raises a decision for the owner | yellow |
 | `waiting` | any | the controller starts a worker or reviewer session that ringleader does not list | yellow |
 | `waiting` | any | an action of the item first waits on the manager or the user, or still waits when the stall time passes | yellow |
 | `merging` | build | the item moves to `merging` | gray |
@@ -174,6 +173,8 @@ The controller merges a pull request itself and never arms GitHub auto-merge. Th
 - The merge state `CLEAN`, `HAS_HOOKS` or `UNSTABLE`: the controller runs `gh pr merge <n> --merge --match-head-commit <approved head>`. In the same pass or the next, the controller closes the item and prints `merged #n` once the pull request reports merged.
 - Any other merge state: the controller prints nothing and reads the pull request again on the next pass. A running check and an unknown state each wait this way.
 - A merge that GitHub refuses as not mergeable yet waits for the next pass too.
+
+Before it moves a build to `merging`, the controller reads the item with `rmap item show`. When the item is in `fixing`, the controller reads `rmap next` again. When rmap no longer lists the merge, the controller drops it with no line and no message to the manager. When rmap still lists the merge, the controller stops as `refused` with the error `merge: <item>: rmap lists merge, but the item is fixing; PR <n> was not merged`.
 
 The controller merges at most one pull request in a pass, because each merge moves the base branch. A build in `merging` for longer than `--merge-timeout` fails as `timed out`.
 
@@ -321,17 +322,11 @@ The track follows the item's status in `rmap`:
 | `merging` | build and review done, merge active |
 | `reported` | write done and accept active |
 
-Under `waiting` for a build that reaches the design-review limit:
-
-| Label | Value |
-|---|---|
-| `decision` | the decision, the count of design reviews that asked for changes since the latest design approval, and the design-review limit |
-| `reviewer` | the latest design review that asked for changes, with its head |
+A build that rmap holds at a design-review stop shows the `waiting` line for the user, as `rmap next` lists it:
 
 ```
-15:12:40  rm-2f77  build ✓ review ✓ merge ○  waiting      Stop the design rounds
-          ├─ decision     rm-0b5d for the owner: 3 design reviews asked for changes, the limit is 3
-          ╰─ reviewer     design-rm-2f77-3333333 at 3333333, the latest design review that asked for changes
+15:12:40  rm-2f77  build ✓ review ▸ merge ○  waiting      Stop the design rounds
+          ╰─ user         rmap item show rm-2f77
 ```
 
 When the controller starts a missing session, the `waiting` line carries one `worker` or `reviewer` sub-line:
@@ -340,8 +335,6 @@ When the controller starts a missing session, the `waiting` line carries one `wo
 15:12:40  rm-2f77  build ▸ review ○ merge ○  waiting      Start the worker again
           ╰─ worker       started build-rm-2f77 · was missing
 ```
-
-The controller prints the `waiting` line once, when it raises the decision. While the decision waits, the notice for the decision prints on later passes.
 
 Under `fixing (n)`, only when no review verdict came before it: `moved`, reading `in_review to fixing with no review verdict`.
 
@@ -533,7 +526,6 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 | ID, title and track on a `waiting` line for a decision | `rmap next --roadmap <name> --json`, fields `decision` and `title` of the decision's line, and `actor` of its action |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
 | Minutes of a running item in the alive line and the stop block | the `at` time of the event that set its status, against the wall clock |
-| The decision under `waiting` | `rmap decision propose --roadmap <roadmap> --item <build> --file - --json`, field `decision.id` |
 | Failures | the controller's own errors |
 
 The controller keeps the ID of the latest event at start, then of the last event it has printed, and asks only for later events.
