@@ -1,0 +1,120 @@
+(module
+  "Fails when a .knv file under src/ passes the line limit or its baseline count, so each module keeps to one concern.")
+
+(use length-check ->file-length error->message file-length
+                  findings length-error length-finding
+                  line-limit text->baseline)
+
+(def source-directory "src")
+
+(def baseline-path "tasks/file-lengths-baseline.txt")
+
+(deftask check-file-lengths ()
+  "Fails when a .knv file in src/ passes 150 lines or its baseline count."
+  (match (judge-files)
+    ((ok found) (report (ref found)))
+    ((err failure) (eprintln (error->message failure)) (exit 1))))
+
+(type judge-files
+  (fn ()
+    (result (vec length-finding) length-error)))
+
+(defn judge-files ()
+  (let-try (lengths (measure-files (knave-files-under source-directory))
+            baseline-text (read-file baseline-path)
+            baseline (text->baseline (as-str baseline-text)))
+    (ok (findings lengths baseline))))
+
+(type measure-files
+  (fn ((vec string))
+    (result (vec file-length) length-error)))
+
+(defn measure-files (paths)
+  (loop (index 0
+         lengths (vec))
+    (if (>= index (len paths))
+      (ok lengths)
+      (let-try (text (read-file (at paths index)))
+        (recur (inc index)
+               (appended lengths
+                         (->file-length :path (clone (at paths index))
+                                        :lines (count (lines (as-str
+                                                               text))))))))))
+
+(type read-file
+  (fn ((ref str))
+    (result string length-error)))
+
+(defn read-file (path)
+  (map-err (slurp path)
+    (fn (cause)
+      (length-error/unreadable (str path) (str cause)))))
+
+(defn report (found)
+  (if (empty? found)
+    (println "Each .knv file in " source-directory
+             "/ is within " line-limit
+             " lines or its count in " baseline-path ".")
+    (fail-with found)))
+
+(type fail-with
+  (fn ((ref (vec length-finding))) unit))
+
+(defn fail-with (found)
+  (eprintln "These .knv files break the line limit of "
+            line-limit
+            ". Split each long one along a seam:")
+  (for-each (iter found)
+    (fn (finding)
+      (eprintln "  " (finding->message finding))))
+  (exit 1))
+
+(defn finding->message (finding)
+  (match finding
+    ((unlisted length)
+     (str (:path length)
+          ": "
+          (:lines length)
+          " lines, limit " line-limit))
+    ((grown length allowance)
+     (str (:path length)
+          ": "
+          (:lines length)
+          " lines, limit "
+          (:lines allowance)
+          " from " baseline-path))
+    ((shrunk length)
+     (str (:path length)
+          ": "
+          (:lines length)
+          " lines, limit " line-limit
+          ", so remove its line from " baseline-path))))
+
+(type knave-files-under
+  (fn ((ref str)) (vec string)))
+
+(def knave-files-under
+  (rust "{{
+  fn walk(path: &std::path::Path, found: &mut Vec<String>) {{
+    let Ok(entries) = std::fs::read_dir(path) else {{
+      return;
+    }};
+    for entry in entries.flatten() {{
+      let path = entry.path();
+      if path.is_dir() {{
+        walk(&path, found);
+      }} else if path.extension().is_some_and(|extension| extension == \"knv\") {{
+        found.push(path.display().to_string());
+      }}
+    }}
+  }}
+
+  let mut found = Vec::new();
+  walk(std::path::Path::new({0}), &mut found);
+  found.sort();
+  found
+}}"
+    (fn ((ref str)) (vec string))))
+
+(defn appended (items item)
+  (let (all items) (push! all item) all))
