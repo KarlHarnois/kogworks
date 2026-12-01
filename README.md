@@ -129,7 +129,7 @@ When `--stall` seconds have passed since the last notice and the action still wa
 
 Each notice prints a `waiting` item line, and a repeat names the notice number. The controller sends nothing more once the action leaves `rmap next`, which happens when the manager or the user acts: rmap then clears the notices of that line. rmap holds every notice time and count, so a restart neither sends a notice early nor skips one.
 
-If a notice fails to send, the controller records nothing, sends no further notice in that pass, and sends it again in the next pass. If the notify command fails, the controller prints the failure under the `waiting` line and sends the notice again in the next pass.
+If a notice fails to send, the controller records nothing, sends no further notice in that pass, and sends it again in the next pass. If the notify command fails after a sent notice, the controller prints the failure under the `waiting` line and stops, as it does for any other failed rmap write, so it never resends the notice at every poll.
 
 ## Decision deliveries
 

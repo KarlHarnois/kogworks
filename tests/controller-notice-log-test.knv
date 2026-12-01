@@ -1,6 +1,6 @@
 (use fixtures/controller-fixture default-settings exit-code
-                                 prepare-repo read-text
-                                 run-controller
+                                 make-dir prepare-repo
+                                 read-text run-controller
                                  run-controller-colored
                                  stderr-text write-fakes
                                  write-text)
@@ -58,8 +58,9 @@
     (stderr-text output)))
 
 (defn record-notice (root notice)
-  (write-text (as-str (str root "/notice-" (:id notice)))
-              (as-str (str (:kind notice) " 1 " earlier-notice-time "\n"))))
+  (let-try (_ (make-dir (as-str (str root "/notices/" (:id notice)))))
+    (write-text (as-str (str root "/notices/" (:id notice) "/" (:kind notice)))
+                (as-str (str "1 " earlier-notice-time "\n")))))
 
 (defn run-polling (root stall)
   (run-controller (as-str (str root "/bin"))
@@ -127,6 +128,18 @@
 (defn raise-lines (text)
   (collect (filter (lines (as-str text))
              (fn (line) (contains? line "raise ·")))))
+
+(defn sends-to-manager (root)
+  (let (text (unwrap-ok (read-text (as-str (str root "/sequence")))))
+    (collect (map (filter (lines (as-str text))
+                    (fn (line)
+                      (starts-with?
+                        line
+                        "ringleader send fake-manager ask: rm-53c5")))
+                  (fn (line) (str line))))))
+
+(defn first-lines (found count)
+  (collect (map (take (iter found) count) clone)))
 
 (deftest prints-a-waiting-line-for-a-build-that-waits-on-the-manager
   (assert (= (lines-naming (waiting-stderr "next-waiting-manager" "build")
@@ -358,3 +371,21 @@
       (assert (= (exit-code output) 1))
       (assert (= (len (raise-lines (stderr-text output)))
                  1)))))
+
+(deftest stops-when-rmap-does-not-record-a-sent-notice
+  (let (root (fake-root "next-decision-raise" "unrecorded"
+                        (no-send-failure))
+        _ (unwrap-ok (write-text (as-str (str root "/notify-fail"))
+                                 (as-str (str ""))))
+        output (unwrap-ok (run-polling root 0)))
+    (assert (= (exit-code output) 1))
+    (assert (= (first-lines (lines-naming (stderr-text output) "rm-53c5")
+                            3)
+               (vec (item-head "rm-53c5"
+                               "raise ▸ decide ○          "
+                               raise-title)
+                    (sub-text "rm-53c5" "├─" "manager      "
+                              "raise · message sent to fake-manager")
+                    (sub-text "rm-53c5" "╰─" "error        "
+                              "`rmap decision notify rm-53c5 --session fake-manager --notice ask --json` exited 3: database is locked"))))
+    (assert (= (len (sends-to-manager root)) 1))))

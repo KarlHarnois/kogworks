@@ -311,7 +311,7 @@ A notice for the user that the manager did not get, first and on a repeat:
           ╰─ manager      message not delivered to kw-manager
 ```
 
-The controller records a notice with `rmap item notify` or `rmap decision notify --notice` only after the send succeeds. A send that is not delivered is recorded nowhere, so the controller tries it again on the next pass and prints the line again. When the notify command fails, the line carries an `error` sub-line with the command, its exit code and its error.
+The controller records a notice with `rmap item notify` or `rmap decision notify --notice` only after the send succeeds. A send that is not delivered is recorded nowhere, so the controller tries it again on the next pass and prints the line again. When the notify command fails after a sent notice, the line carries an `error` sub-line with the command, its exit code and its error, and the controller stops as for any other failed rmap write.
 
 For a decision, the ID column holds the decision's ID and the title is the decision's title. The track shows `raise ▸ decide ○` while the manager must put the decision to the owner, and `raise ✓ decide ▸` while the owner must settle it:
 
