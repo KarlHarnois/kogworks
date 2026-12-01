@@ -111,6 +111,26 @@ Only the `design-reviewer` role takes `:max-rounds`, a whole number of at least 
 
 rmap counts the design rounds of each build. At the stop, rmap raises a decision for the owner and holds the build until the owner answers. The controller counts no rounds and reads no decision. While the build waits, the controller prints the `waiting` line for the user. After the answer, the controller takes the step that `rmap next` lists, such as a merge. Run `rmap pr review --help` for how rmap counts the rounds.
 
+## Waiting notices
+
+The controller tells the manager session about each action in `rmap next` that waits on the manager or the user, such as `send-fixes`, `accept-report`, `ask` or `await-decision`. It sends one notice for each such action of an item or a proposed decision:
+
+```text
+<action>: <id>: waiting for the manager. Read `rmap item show <id>`.
+```
+
+After each sent notice, the controller records it with `rmap item notify` or `rmap decision notify --notice`, with the action as the notice kind. `rmap next` shows each recorded notice with its count and last time.
+
+When `--stall` seconds have passed since the last notice and the action still waits, the controller sends the notice again, numbered from the count in `rmap next`:
+
+```text
+<action>: <id>: still waiting for the manager (notice 2). Read `rmap item show <id>`.
+```
+
+Each notice prints a `waiting` item line, and a repeat names the notice number. The controller sends nothing more once the action leaves `rmap next`, which happens when the manager or the user acts: rmap then clears the notices of that line. rmap holds every notice time and count, so a restart neither sends a notice early nor skips one.
+
+If a notice fails to send, the controller records nothing, sends no further notice in that pass, and sends it again in the next pass. If the notify command fails after a sent notice, the controller prints the failure under the `waiting` line and stops, as it does for any other failed rmap write, so it never resends the notice at every poll.
+
 ## Decision deliveries
 
 The controller tells the manager session about each settled decision and each superseding ruling that the manager has not read. `rmap next` lists each one as a `deliver-decision` or `deliver-ruling` action with the manager session. The controller sends that session one notice:
@@ -178,6 +198,10 @@ If `ringleader new` fails for a worker or a reviewer, the controller ends the se
 If `ringleader restart`, `ringleader new` or `ringleader send` fails, the controller sends the manager a notice and keeps running. A failed nudge counts as the nudge. If a notice to the manager fails, the controller logs the failure. The controller sends the notice again at the next check. If one of the commands of a check fails, the controller stops. If no repo has the `--repo` path, the controller stops.
 
 The controller does not restart, start, nudge or prompt a session that is off its turn.
+
+## Busy ledger
+
+The controller retries an rmap command that fails with the error code `busy`. rmap returns `busy` when another rmap command holds the ledger past the lock timeout. The controller prints a `retrying` line, skips the rest of the pass, and runs the next pass after `--poll` seconds. If the same command fails with `busy` on 3 passes in a row, the controller stops. It then sends the manager a notice that names the command and the error. A pass that completes resets the count. Any other rmap error stops the controller at once.
 
 ## Status
 
