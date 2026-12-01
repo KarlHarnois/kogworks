@@ -48,6 +48,7 @@ knave test
 - A pure module NEVER imports a module with effects.
 - NEVER store a struct field that other fields of the struct can compute.
 - Test a pure module without fakes.
+- PREFER many functions over one shared type OVER few functions over many types. A function MAY take a whole shared record, such as the controller settings, when it reads one field. NEVER ask for a narrower type only to shrink an argument.
 
 **A module with effects is a module that does any of these, directly or through a function it calls.** Every other module is pure.
 
