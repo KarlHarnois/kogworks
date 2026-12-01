@@ -4,7 +4,7 @@
 (use controller/events advanced-status changes-verdict?
                        event-entry event-log event-time
                        event-time->seconds fixing-baselines
-                       latest-id lifecycle-change
+                       judged? latest-id lifecycle-change
                        parse-event-log roadmap-id-of
                        roadmap-lookup skipped-after
                        skipped-event->message)
@@ -51,8 +51,11 @@
                                 parse-review-evidence
                                 review-evidence-read)
 
+(use controller/judgment decision-judgment?)
 (use controller/log-read-error invalid-log log-read-error)
-(use controller/merge-commands show-command)
+
+(use controller/merge-commands decision-show-command
+                               show-command)
 
 (use controller/optional-fields optional-number-text
                                 optional-text
@@ -325,6 +328,7 @@
 (defn active-entry? (roadmap-id active entry)
   (and (= (some (clone (:roadmap-id entry)))
           roadmap-id)
+       (not (judged? (:change entry)))
        (contains? active (event-item-id (:change entry)))))
 
 (type logged-items
@@ -614,7 +618,8 @@
     item-event))
 
 (defn shown-item-event (repo item entry)
-  (match (show-item-document repo item)
+  (match (show-document repo
+                        (event-show-command (:change entry) item))
     ((ok document)
      (document-item-event (log-item-of-document (str item) document)
                           entry document))
@@ -730,9 +735,21 @@
     (fn (document)
       (log-item-of-document (str item) document))))
 
+(defn event-show-command (change item)
+  (match change
+    ((judged judgment) (judgment-show-command judgment item))
+    (_ (show-command item))))
+
+(defn judgment-show-command (judgment item)
+  (if (decision-judgment? judgment)
+    (decision-show-command item)
+    (show-command item)))
+
 (defn show-item-document (repo item)
-  (let (command (show-command item)
-        outcome (execute repo command))
+  (show-document repo (show-command item)))
+
+(defn show-document (repo command)
+  (let (outcome (execute repo command))
     (if (successful? outcome)
       (parse-item-document (:stdout outcome) command)
       (err (item-read-error/show-failed (clone (:label command))
@@ -747,7 +764,7 @@
 
 (defn log-item-of-document (item document)
   (match (json-field document "item")
-    (none (fallback-log-item item))
+    (none (decision-log-item item document))
     ((some record) (log-item-of-record item record document))))
 
 (defn log-item-of-record (item record document)
@@ -758,6 +775,13 @@
               :branch (session-branch record)
               :approval (pull-approval document)
               :pull-request (pull-summary record document)))
+
+(defn decision-log-item (item document)
+  (match (json-field document "decision")
+    (none (fallback-log-item item))
+    ((some record)
+     (assoc (fallback-log-item item)
+            :title (optional-text record "title" item)))))
 
 (defn fallback-log-item (item)
   (->log-item :id (str item)
