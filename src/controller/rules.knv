@@ -13,10 +13,11 @@
         ->roadmap-load action-kind action-kind->text actor
         controller-actions controller-actions-skipping
         first-dispatch first-dispatch-skipping item-action
-        item-kind item-kind-of line-detail lists-action?
-        next-action next-line parse-next-response
-        parse-ready-response ready-item roadmap-load
-        roadmap-max-active subject with-unique-id)
+        item-kind item-kind-of line-detail line-notice
+        lists-action? next-action next-line
+        parse-next-response parse-ready-response ready-item
+        roadmap-load roadmap-max-active subject
+        with-unique-id)
 
 (defstruct roadmap-load
   :active int
@@ -25,7 +26,13 @@
 (defstruct next-line
   :subject subject
   :title (option string)
-  :actions (vec next-action))
+  :actions (vec next-action)
+  :notices (vec line-notice))
+
+(defstruct line-notice
+  :kind action-kind
+  :count int
+  :notified-at int)
 
 (defenum subject
   (item string line-detail)
@@ -86,6 +93,11 @@
 
 (defenum next-action-step
   (action next-action)
+  (failure string)
+  done)
+
+(defenum line-notice-step
+  (notice line-notice)
   (failure string)
   done)
 
@@ -220,8 +232,67 @@
   (let-try (subject (required-subject value)
             title (optional-text value "title")
             action-values (required-array value "actions")
-            actions (parse-next-actions action-values))
-    (ok (->next-line :subject subject :title title :actions actions))))
+            actions (parse-next-actions action-values)
+            notices (optional-line-notices value))
+    (ok (->next-line :subject subject
+                     :title title
+                     :actions actions
+                     :notices notices))))
+
+(defn optional-line-notices (value)
+  (match (json-field value "notices")
+    ((some found) (line-notices found))
+    (none (ok (vec)))))
+
+(defn line-notices (found)
+  (let-try (values (field-array found "notices"))
+    (parse-line-notices values)))
+
+(defn parse-line-notices (values)
+  (loop (index 0
+         notices (vec))
+    (match (line-notice-step-at values index)
+      ((notice notice)
+       (recur (inc index) (with-line-notice! notices notice)))
+      ((failure reason) (err reason))
+      (done (ok notices)))))
+
+(defn with-line-notice! (notices notice)
+  (do (push! notices notice) notices))
+
+(defn line-notice-step-at (values index)
+  (if (>= index (len values))
+    line-notice-step/done
+    (parsed-line-notice (parse-line-notice (at values index)))))
+
+(defn parsed-line-notice (parsed)
+  (match parsed
+    ((ok notice) (line-notice-step/notice notice))
+    ((err failure) (line-notice-step/failure failure))))
+
+(defn parse-line-notice (value)
+  (let-try (kind (required-text value "kind")
+            count (required-count value)
+            notified-at (required-notice-time value))
+    (ok (->line-notice :kind (action-kind-of kind none)
+                       :count count
+                       :notified-at notified-at))))
+
+(defn required-count (value)
+  (let-try (found (required-field-value value "count"))
+    (count-number found)))
+
+(defn count-number (found)
+  (match found
+    ((number text)
+     (map-err (whole-number text (str "count"))
+              field-error->message))
+    (_ (err (str "`count` is not a number")))))
+
+(defn required-notice-time (value)
+  (let-try (text (required-text value "notified_at"))
+    (ok-or (timestamp-seconds (as-str text))
+           (str "`notified_at` is not a timestamp"))))
 
 (defn required-subject (value)
   (match (json-field value "ruling")
