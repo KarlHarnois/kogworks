@@ -1,0 +1,181 @@
+(module
+  "Fails on an import cycle in src/, and on a pure module that imports a module with effects outside the baseline.")
+
+(use imports/import-finding import-finding import-findings)
+(use imports/collection appended)
+(use imports/import-error error->message import-error)
+(use imports/import-rules text->import-rules)
+(use imports/module-import text->module-imports)
+
+(def source-directory "src/")
+
+(def source-extension ".knv")
+
+(def effect-modules-path "tasks/effect-modules.txt")
+
+(def baseline-path "tasks/imports-baseline.txt")
+
+(defstruct source-module
+  :name string
+  :text string)
+
+(defenum check-error
+  (unreadable string string)
+  (unreadable-tree string string)
+  (invalid-rules import-error))
+
+(deftask check-imports ()
+  "Fails on an import cycle in src/, or on a pure module that imports a module with effects."
+  (match (judge-imports)
+    ((ok found) (report (ref found)))
+    ((err failure)
+     (eprintln (check-error->message failure))
+     (exit 1))))
+
+(type judge-imports
+  (fn ()
+    (result (vec import-finding) check-error)))
+
+(defn judge-imports ()
+  (let-try (paths (source-paths)
+            sources (read-sources paths)
+            effect-text (read-file effect-modules-path)
+            baseline-text (read-file baseline-path)
+            rules (text->import-rules (as-str effect-text)
+                                      (as-str baseline-text)))
+    (ok (import-findings (module-names (ref sources))
+                         (all-imports (ref sources))
+                         rules))))
+
+(defn check-error->message (failure)
+  (match failure
+    ((unreadable path cause)
+     (str "cannot read " path ": " cause))
+    ((unreadable-tree directory cause)
+     (str "cannot list the modules under " directory ": " cause))
+    ((invalid-rules cause) (error->message cause))))
+
+(type source-paths
+  (fn ()
+    (result (vec string) check-error)))
+
+(defn source-paths ()
+  (map-err (knave-files-under source-directory)
+    (fn (cause)
+      (check-error/unreadable-tree (str source-directory) cause))))
+
+(defn module-names (sources)
+  (collect (map (iter sources)
+             (fn (source) (clone (:name source))))))
+
+(defn all-imports (sources)
+  (reduce (iter sources) (vec)
+    (fn (found source)
+      (let (all found)
+        (for-each (text->module-imports (as-str (:name source))
+                                        (as-str (:text source)))
+                  (fn (import) (push! all (clone import))))
+        all))))
+
+(type read-sources
+  (fn ((vec string))
+    (result (vec source-module) check-error)))
+
+(defn read-sources (paths)
+  (loop (index 0
+         sources (vec))
+    (if (>= index (len paths))
+      (ok sources)
+      (let-try (source (read-source (as-str (at paths index))))
+        (recur (inc index) (appended sources source))))))
+
+(type read-source
+  (fn ((ref str))
+    (result source-module check-error)))
+
+(defn read-source (path)
+  (let-try (text (read-file path))
+    (ok (->source-module :name (path->module path) :text text))))
+
+(defn path->module (path)
+  (str (subs path
+             (len source-directory)
+             (- (len path) (len source-extension)))))
+
+(type read-file
+  (fn ((ref str))
+    (result string check-error)))
+
+(defn read-file (path)
+  (map-err (slurp path)
+    (fn (cause)
+      (check-error/unreadable (str path) (str cause)))))
+
+(defn report (found)
+  (if (empty? found)
+    (println "No module in " source-directory
+             " imports itself through a cycle, and each pure module imports only pure modules or a module "
+             baseline-path " lists.")
+    (fail-with found)))
+
+(type fail-with
+  (fn ((ref (vec import-finding))) unit))
+
+(defn fail-with (found)
+  (eprintln "These imports break the architecture rules in AGENTS.md:")
+  (for-each (iter found)
+    (fn (finding)
+      (eprintln "  " (finding->message finding))))
+  (exit 1))
+
+(defn finding->message (finding)
+  (match finding
+    ((cycle cycle)
+     (str (join (:modules cycle) ", ")
+          " import one another in a cycle"))
+    ((effect-import import)
+     (str (:importer import)
+          " is pure and imports "
+          (:imported import)
+          ", which " effect-modules-path
+          " lists as a module with effects"))
+    ((fixed-break import)
+     (str (:importer import)
+          " no longer imports "
+          (:imported import)
+          " as a pure module, so remove its line from "
+          baseline-path))
+    ((unknown-effect-module module)
+     (str effect-modules-path " lists " module
+          ", which is no module in " source-directory))))
+
+(type knave-files-under
+  (fn ((ref str))
+    (result (vec string) string)))
+
+(def knave-files-under
+  (rust "{{
+  fn walk(path: &std::path::Path, found: &mut Vec<String>) -> Result<(), String> {{
+    let entries = std::fs::read_dir(path)
+      .map_err(|error| format!(\"{{}}: {{}}\", path.display(), error))?;
+    for entry in entries {{
+      let path = entry
+        .map_err(|error| format!(\"{{}}: {{}}\", path.display(), error))?
+        .path();
+      if path.is_dir() {{
+        walk(&path, found)?;
+      }} else if path.extension().is_some_and(|extension| extension == \"knv\") {{
+        found.push(path.display().to_string());
+      }}
+    }}
+    Ok(())
+  }}
+
+  let mut found = Vec::new();
+  walk(std::path::Path::new({0}), &mut found).map(|()| {{
+    found.sort();
+    found
+  }})
+}}"
+    (fn ((ref str))
+      (result (vec string) string))))

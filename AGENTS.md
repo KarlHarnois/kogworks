@@ -22,6 +22,7 @@ knave build
 knave task sync-readme-help
 knave task ledelint
 knave task check-file-lengths
+knave task check-imports
 ./target/knave/kogworks/kogworks check .kogworks
 knave test
 ```
@@ -31,6 +32,33 @@ knave test
 `knave task check-file-lengths` fails when a `.knv` file under `src/` passes 150 lines, unless `tasks/file-lengths-baseline.txt` lists the file with a count it does not pass. NEVER add a file to the baseline or raise its count. When you split a listed file to 150 lines or fewer, delete its line from the baseline. When you delete or rename a listed file, delete its line from the baseline. When you shorten a listed file that still passes 150 lines, lower its count to the new line count.
 
 **After `knave build`, `knave task sync-readme-help` rewrites the Usage section of `README.md` from `kogworks --help`.** If the task changes `README.md`, commit `README.md` with your change. NEVER edit the Usage section by hand: the `Kogworks` workflow fails when the section differs from the help output.
+
+## Architecture
+
+**Follow these rules in every module under `src/`.** The `writing-knave` skill holds the other design rules.
+
+- A module owns one struct or one enum and the functions on it.
+- A module has one responsibility.
+- A module exports only the names that callers outside the module use.
+- If callers do not need a field of a type, hide the field behind a function.
+- A module imports as few modules as it can.
+- NEVER write an import cycle.
+- Pure modules hold the decisions.
+- Keep commands, files and the clock at the edges, behind the existing ports.
+- A pure module NEVER imports a module with effects.
+- A function takes only the data it uses.
+- NEVER store a struct field that other fields of the struct can compute.
+- Test a pure module without fakes.
+
+**A module with effects is a module that does any of these, directly or through a function it calls.** Every other module is pure.
+
+- runs a command
+- reads or writes a file
+- reads the clock
+
+**`tasks/effect-modules.txt` lists every module with effects, one module path per line.** When you add a module with effects, add its path to the list. When you remove a listed module, delete its line.
+
+**`knave task check-imports` fails on an import cycle and on a pure module that imports a module with effects.** `tasks/imports-baseline.txt` lists the pure modules that import a module with effects today, one import per line. NEVER add a line to the baseline. When a listed import goes away, delete its line.
 
 ## Controller actions
 
