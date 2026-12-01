@@ -204,7 +204,7 @@ The controller prints the failure block with `↺` on the merge stage and the st
 
 `--max-merge-failures`, 3 by default, limits these failures in one run. When that many have kept the controller running, the next one stops it: its failure block shows `✗` and the status in bold red, and its `next` sub-line reads as for any other stop. With `--max-merge-failures 0`, the first one stops the controller.
 
-Every other failure stops the controller: a repository setting that blocks every merge (`refused`), a merge timeout (`timed out`), a pull request closed without merging, a build in `merging` with no move to `merging` in the rmap log, an item with no worker session to rebase, a failed command, a broken factory file and a failed `rmap` call.
+Every other failure stops the controller: a repository setting that blocks every merge (`refused`), a merge timeout (`timed out`), a pull request closed without merging, a build in `merging` with no move to `merging` in the rmap log, an item with no worker session to rebase, a failed command other than a worker or reviewer start, a broken factory file and a failed `rmap` call.
 
 ### Approval carry
 

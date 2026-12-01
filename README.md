@@ -61,7 +61,7 @@ On each pass, the controller reads every build in `merging` once. When GitHub re
 
 If an approved build's new head only merges the base branch cleanly, the controller carries the approval to that head. The controller runs `rmap pr carry` and starts no review. A merge that resolves a conflict, or any other change, gets a review as before.
 
-A merge failure that concerns one build does not stop the controller: the pull request's head is not the approved head, the item went back to `fixing`, or the approval is gone. The controller tells the manager, prints the failure and takes the next action of another item. After `--max-merge-failures` such failures in one run, 3 by default, the next one stops the controller. Every other failure stops the controller: a repository setting that blocks every merge, a merge timeout, a failed command, a broken factory file or a failed `rmap` call. The stop line counts every merge failure of the run as failed.
+A merge failure that concerns one build does not stop the controller: the pull request's head is not the approved head, the item went back to `fixing`, or the approval is gone. The controller tells the manager, prints the failure and takes the next action of another item. After `--max-merge-failures` such failures in one run, 3 by default, the next one stops the controller. Every other failure stops the controller: a repository setting that blocks every merge, a merge timeout, a failed command other than a worker or reviewer start, a broken factory file or a failed `rmap` call. The stop line counts every merge failure of the run as failed.
 
 [`docs/controller-log.md`](docs/controller-log.md) lists what the log prints for each merge state.
 
@@ -172,6 +172,10 @@ A turn starts at one rmap event:
 | `review` | The start of the live review session |
 
 While `rmap next` names the same turn, the count holds, even when the session works between two checks. The count starts over at the next turn, such as a second fix round.
+
+Before it dispatches an item, the controller looks for the worker session name in the listing of the last check. A session of that name can be left over from an earlier claim of the same item, after the item went back to open. When rmap recorded that session for the same item, the controller deletes it by the rules of Session cleanup, then claims the item and starts the new session. When the worktree holds an uncommitted change or an unpushed commit, or when rmap recorded no such session for the item, the controller keeps the session, sends the manager one notice that names it and what it holds, leaves the item as it is and dispatches the next ready item.
+
+If `ringleader new` fails for a worker or a reviewer, the controller ends the session in rmap, prints a failure line for the item and moves on to the next action. It sends the manager the failure once for each session name in one run.
 
 If `ringleader restart`, `ringleader new` or `ringleader send` fails, the controller sends the manager a notice and keeps running. A failed nudge counts as the nudge. If a notice to the manager fails, the controller logs the failure. The controller sends the notice again at the next check. If one of the commands of a check fails, the controller stops. If no repo has the `--repo` path, the controller stops.
 
