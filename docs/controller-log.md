@@ -160,7 +160,7 @@ The status is at most 11 characters, except `approval carried`. It carries no SH
 | `rejected` | decision | the owner rejects the decision | yellow |
 | `ruling` | any | a ruling is recorded for the item; the track is the item's current track | gray |
 | `head moved` | build | merge failure: the head is not the approved head | yellow while the controller keeps running, bold red when it stops |
-| `timed out` | build | merge failure: the pull request did not merge in time | bold red |
+| `timed out` | build | merge failure: the pull request did not merge in time, and the item went back to `fixing` | yellow while the controller keeps running, bold red when it stops |
 | `refused` | build | merge failure: a repository setting blocks the merge, the item went back to `fixing`, or the approval is gone | yellow while the controller keeps running, bold red when it stops |
 | `restarted` | any | the controller restarted a worker or reviewer session that exited or stopped on its turn | yellow |
 | `waiting` | any | the controller nudged a worker or reviewer session that waited at its prompt on its turn, or gave up on it | yellow |
@@ -181,7 +181,7 @@ The controller merges a pull request itself and never arms GitHub auto-merge. Th
 
 Before it moves a build to `merging`, the controller reads the item with `rmap item show`. When the item is in `fixing`, the controller reads `rmap next` again. When rmap no longer lists the merge, the controller drops it with no line and no message to the manager. When rmap still lists the merge, the failure prints as `refused` with the error `merge: <item>: rmap lists merge, but the item is fixing; PR <n> was not merged`, and it keeps the controller running as the merge failures below describe.
 
-The controller merges at most one pull request in a pass, because each merge moves the base branch. A build in `merging` for longer than `--merge-timeout` fails as `timed out`.
+The controller merges at most one pull request in a pass, because each merge moves the base branch. A build in `merging` for longer than `--merge-timeout` fails as `timed out`: the controller moves the item to `fixing` with `rmap item advance <item> fixing`, so that the next pass does not try the merge again. When that `rmap` command fails, the controller stops.
 
 The controller also reads the pull request's mergeable state, before it moves a build to `merging` and on each pass for each build in `merging`. The mergeable state `CONFLICTING` comes before the merge timeout:
 
@@ -197,19 +197,20 @@ A hand back does not stop the controller, and the controller takes the next acti
 
 ### Merge failures
 
-Three merge failures concern one build, and the controller keeps running after each of them:
+Four merge failures concern one build, and the controller keeps running after each of them:
 
 | Failure | Status | `next` |
 |---|---|---|
 | the pull request's head is not the approved head | `head moved` | `the new head waits for a review` |
 | the item went back to `fixing` during the merge | `refused` | `the item waits for its fix` |
 | the approval is gone | `refused` | `the item waits for a new approval` |
+| the pull request did not merge within `--merge-timeout` | `timed out` | `the item went back to fixing and waits for its fix` |
 
-The controller prints the failure block with `↺` on the merge stage and the status in yellow, sends the manager the error message, and takes the next action of another item. The item is left to what `rmap next` lists for it. A failure that the controller finds again on a later pass counts again.
+The controller prints the failure block with `↺` on the merge stage and the status in yellow, sends the manager the error message, and takes the next action of another item. The controller moves a build that timed out to `fixing` before it prints the block. It leaves every other item to what `rmap next` lists for it. A failure that the controller finds again on a later pass counts again.
 
-`--max-merge-failures`, 3 by default, limits these failures in one run. When that many have kept the controller running, the next one stops it: its failure block shows `✗` and the status in bold red, and its `next` sub-line reads as for any other stop. With `--max-merge-failures 0`, the first one stops the controller.
+`--max-merge-failures`, 3 by default, limits these failures in one run. When that many have kept the controller running, the next one stops it: its failure block shows `✗` and the status in bold red, and its `next` sub-line reads as for any other stop. For a merge timeout, that `next` sub-line reads `the item went back to fixing; find what held #<n> open, then rerun`. With `--max-merge-failures 0`, the first one stops the controller.
 
-Every other failure stops the controller: a repository setting that blocks every merge (`refused`), a merge timeout (`timed out`), a pull request closed without merging, a build in `merging` with no move to `merging` in the rmap log, an item with no worker session to rebase, a failed command other than a worker or reviewer start, a broken factory file and a failed `rmap` call, after the retries the busy section below describes.
+Every other failure stops the controller: a repository setting that blocks every merge (`refused`), a pull request closed without merging, a build in `merging` with no move to `merging` in the rmap log, an item with no worker session to rebase, a failed command other than a worker or reviewer start, a broken factory file and a failed `rmap` call, after the retries the busy section below describes.
 
 ### Approval carry
 
@@ -434,11 +435,11 @@ Review outcomes that do not stop the controller:
 Failures:
 
 ```
-14:52:57  rm-9a01  build ✓ review ✓ merge ✗  timed out    Show a heartbeat line while the controller waits on long bu…
+14:52:57  rm-9a01  build ✓ review ✓ merge ↺  timed out    Show a heartbeat line while the controller waits on long bu…
           ├─ error        PR 35 did not merge within 3600 seconds
           ├─ pr           #35  build-rm-9a01 @ 4be21c0
           ├─ manager      message sent to kw-manager
-          ╰─ next         find what holds #35 open, then rerun
+          ╰─ next         the item went back to fixing and waits for its fix
 
 14:31:10  rm-77c0  build ✓ review ✓ merge ✗  refused      Print the stop summary when the controller exits
           ├─ error        `gh api repos/KarlHarnois/kogworks/branches/main/protection --jq
