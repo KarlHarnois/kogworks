@@ -1,0 +1,146 @@
+(module
+  "Tells the manager about a session on its turn, and keeps each message the manager did not get to retell it at the next check.")
+
+(use controller/log log-status)
+(use controller/log-mark last-line later-line)
+(use controller/runner ->send-request)
+(use controller/runner-adapter send-command-for)
+
+(use controller/session-command manager-of run-command
+                                runner-of session-route)
+
+(use controller/session-watch session-turn)
+(use controller/signal stop-pending?)
+(use controller/turn-log print-turn)
+(use controller/turn-notice turn-notice)
+
+(export ->unsent-report notify-manager notify-unless-stopped
+        retry-unsent unsent-report)
+
+(defstruct unsent-report
+  :unsent (vec string)
+  :last-line last-line)
+
+(defstruct retried-notice
+  :delivery notice-delivery
+  :last-line last-line)
+
+(defenum notice-delivery
+  sent
+  unsent)
+
+(type notify-unless-stopped
+  (fn ((ref session-route)
+       (ref session-turn)
+       turn-notice
+       (vec string))
+    unsent-report))
+
+(defn notify-unless-stopped (route turn notice unsent)
+  (if (stop-pending?)
+    (->unsent-report :unsent unsent :last-line last-line/silent)
+    (notify-manager route turn notice unsent)))
+
+(type notify-manager
+  (fn ((ref session-route)
+       (ref session-turn)
+       turn-notice
+       (vec string))
+    unsent-report))
+
+(defn notify-manager (route turn notice unsent)
+  (let (delivery (tell-manager route (ref (:message notice)))
+        mark (print-turn route turn
+                         (:status notice)
+                         (str (:lead notice) (manager-note route delivery))))
+    (->unsent-report
+      :unsent (with-undelivered unsent (clone (:message notice)) delivery)
+      :last-line mark)))
+
+(type retry-unsent
+  (fn ((ref session-route)
+       (ref session-turn)
+       (ref (vec string)))
+    unsent-report))
+
+(defn retry-unsent (route turn unsent)
+  (reduce unsent (->unsent-report :unsent (vec) :last-line last-line/silent)
+    (fn (left message)
+      (with-retried left
+                    (clone message)
+                    (retried-delivery route turn message)))))
+
+(type with-retried
+  (fn (unsent-report string retried-notice) unsent-report))
+
+(defn with-retried (left message retried)
+  (->unsent-report :unsent (with-undelivered (clone (:unsent left))
+                                             message
+                                             (clone (:delivery retried)))
+                   :last-line (later-line (clone (:last-line left))
+                                          (clone (:last-line retried)))))
+
+(type retried-delivery
+  (fn ((ref session-route)
+       (ref session-turn)
+       (ref string))
+    retried-notice))
+
+(defn retried-delivery (route turn message)
+  (if (stop-pending?)
+    (->retried-notice :delivery notice-delivery/unsent
+                      :last-line last-line/silent)
+    (sent-retry route turn message)))
+
+(type sent-retry
+  (fn ((ref session-route)
+       (ref session-turn)
+       (ref string))
+    retried-notice))
+
+(defn sent-retry (route turn message)
+  (let (delivery (tell-manager route message))
+    (->retried-notice :delivery (clone delivery)
+                      :last-line (print-retried route turn delivery))))
+
+(type print-retried
+  (fn ((ref session-route) (ref session-turn) notice-delivery)
+    last-line))
+
+(defn print-retried (route turn delivery)
+  (match delivery
+    (sent (print-turn route turn log-status/stuck
+                      (str (:session turn)
+                           " · earlier "
+                           (manager-note route delivery))))
+    (unsent last-line/silent)))
+
+(type with-undelivered
+  (fn ((vec string) string notice-delivery)
+    (vec string)))
+
+(defn with-undelivered (unsent message delivery)
+  (match delivery
+    (sent unsent)
+    (unsent (do (push! unsent message) unsent))))
+
+(type manager-note
+  (fn ((ref session-route) notice-delivery) string))
+
+(defn manager-note (route delivery)
+  (match delivery
+    (sent (str "message sent to " (manager-of route)))
+    (unsent (str "message to " (manager-of route) " failed"))))
+
+(type tell-manager
+  (fn ((ref session-route) (ref string))
+    notice-delivery))
+
+(defn tell-manager (route message)
+  (let (command (send-command-for (runner-of route)
+                                  (->send-request :session (clone (manager-of
+                                                                    route))
+                                                  :message (clone message))))
+    (match (run-command route command)
+      ((ok _) notice-delivery/sent)
+      ((err _) notice-delivery/unsent))))
