@@ -61,7 +61,7 @@ On each pass, the controller reads every build in `merging` once. When GitHub re
 
 If an approved build's new head only merges the base branch cleanly, the controller carries the approval to that head. The controller runs `rmap pr carry` and starts no review. A merge that resolves a conflict, or any other change, gets a review as before.
 
-A merge failure that concerns one build does not stop the controller: the pull request's head is not the approved head, the item went back to `fixing`, or the approval is gone. The controller tells the manager, prints the failure and takes the next action of another item. After `--max-merge-failures` such failures in one run, 3 by default, the next one stops the controller. Every other failure stops the controller: a repository setting that blocks every merge, a merge timeout, a failed command other than a worker or reviewer start, a broken factory file or a failed `rmap` call. The stop line counts every merge failure of the run as failed.
+A merge failure that concerns one build does not stop the controller: the pull request's head is not the approved head, the item went back to `fixing`, or the approval is gone. The controller tells the manager, prints the failure and takes the next action of another item. After `--max-merge-failures` such failures in one run, 3 by default, the next one stops the controller. Every other failure stops the controller: a repository setting that blocks every merge, a merge timeout, a failed command other than a worker or reviewer start, a broken factory file or a failed `rmap` call, after the busy retries below. The stop line counts every merge failure of the run as failed.
 
 [`docs/controller-log.md`](docs/controller-log.md) lists what the log prints for each merge state.
 
@@ -180,6 +180,10 @@ If `ringleader new` fails for a worker or a reviewer, the controller ends the se
 If `ringleader restart`, `ringleader new` or `ringleader send` fails, the controller sends the manager a notice and keeps running. A failed nudge counts as the nudge. If a notice to the manager fails, the controller logs the failure. The controller sends the notice again at the next check. If one of the commands of a check fails, the controller stops. If no repo has the `--repo` path, the controller stops.
 
 The controller does not restart, start, nudge or prompt a session that is off its turn.
+
+## Busy ledger
+
+The controller retries an rmap command that fails with the error code `busy`. rmap returns `busy` when another rmap command holds the ledger past the lock timeout. The controller prints a `retrying` line, skips the rest of the pass, and runs the next pass after `--poll` seconds. If the same command fails with `busy` on 3 passes in a row, the controller stops. It then sends the manager a notice that names the command and the error. A pass that completes resets the count. Any other rmap error stops the controller at once.
 
 ## Status
 

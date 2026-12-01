@@ -1,6 +1,8 @@
 (module
   "Builds the controller log lines from controller values.")
 
+(use controller/busy-retry busy-pass-limit busy-retry)
+
 (use controller/failure action-failure brief-role
                         build-merge-error
                         build-merge-error->message
@@ -12,11 +14,13 @@
                         unknown-agent->text)
 
 (use controller/log ->alive-line ->controller-failure
-                    ->item-line ->pr-summary ->start-line
-                    ->stop-line item-line log-status
-                    pr-summary stage-state sub-line track)
+                    ->item-line ->pr-summary ->retrying-line
+                    ->start-line ->stop-line item-line
+                    log-status pr-summary retrying-line
+                    stage-state sub-line track)
 
 (use controller/merge-target hand-back merge-approval)
+(use controller/rmap-error rmap-error)
 (use controller/runner-adapter runner-error->message)
 (use controller/rules item-kind)
 (use controller/session-watch turn-role)
@@ -24,7 +28,8 @@
 (export ->failure-detail ->log-item alive-of
         controller-failure-of delivery-line failure-detail
         failure-item-id failure-line log-item main-failure
-        session-line short-head start-of stop-of)
+        retrying-of session-line short-head start-of
+        stop-of)
 
 (defstruct log-item
   :id string
@@ -106,6 +111,20 @@
                         :status (controller-failure-status failure)
                         :sub-lines (controller-failure-sub-lines manager
                                                                  failure)))
+
+(type retrying-of
+  (fn ((ref str) (ref busy-retry))
+    retrying-line))
+
+(defn retrying-of (time retry)
+  (let (failure (:failure retry))
+    (->retrying-line :time (str time)
+                     :command (controller-command-text (:action failure))
+                     :error (command-error-text failure)
+                     :exit-code (:code failure)
+                     :exit-command (clone (:command failure))
+                     :passes (:passes (:streak retry))
+                     :limit busy-pass-limit)))
 
 (defn short-head (head)
   (join (collect (map (take (chars (as-str head)) 7)
@@ -434,6 +453,7 @@
 
 (defn stopped-failure-next (failure)
   (match failure
+    ((command-failed report) (command-controller-next report))
     ((merge-failed cause) (merge-error-next cause))
     ((out-of-scope _) (str "fix the error above, then rerun"))
     ((placeholder-left _ _ _)
@@ -522,17 +542,14 @@
     (_ (str "fix the error above, then rerun"))))
 
 (defn command-controller-next (report)
-  (cond
-    ((= (as-str (:action report))
-        (str "next"))
+  (match (:rmap-error report)
+    ((some ledger-busy)
+     (str "another rmap command holds the ledger, so rerun when it ends"))
+    ((some missing-roadmap)
      (str "check the roadmap name in .kogworks/factory.knv, then rerun"))
-    ((= (as-str (:action report))
-        (str "ready"))
-     (str "check the roadmap name in .kogworks/factory.knv, then rerun"))
-    ((= (as-str (:action report))
-        (str "roadmap settings"))
-     (str "check the roadmap, max_active and design_reviewer in .kogworks/factory.json, then rerun"))
-    (else (str "fix the error above, then rerun"))))
+    ((some (refused _))
+     (str "read the rmap error message above and fix its cause, then rerun"))
+    (none (str "fix the error above, then rerun"))))
 
 (defn merge-error-item (cause)
   (match cause
