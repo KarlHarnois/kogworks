@@ -1,0 +1,108 @@
+(module
+  "Settles the failures of a pass against the merge failure limit: reports the kept ones, counts them, and halts on the one that stops the run.")
+
+(use controller/controller-settings controller-settings)
+(use controller/factory factory-config)
+(use controller/kept-failure ->failure-route report-plan)
+
+(use controller/manager-report configured-manager
+                               report-to-manager)
+
+(use controller/pass-failures failure-plan pass-failures
+                              pass-stop->failures
+                              plan-failures
+                              stopping-failure)
+
+(use controller/pass-halt pass-carry pass-halt)
+
+(use controller/pass-result ->halted-pass halted-pass
+                            pass-break signalled-pass)
+
+(use controller/pass-signal failure-halt)
+(use controller/run-state run-state)
+(use controller/signal read-stop-signal)
+
+(export halted-on settle-failures)
+
+(defn halted-on (repo config settings state step)
+  (map-err step
+    (fn (broken)
+      (halted-by-break repo config settings state broken))))
+
+(type settle-failures
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref run-state)
+       (ref pass-failures)
+       pass-carry)
+    (result run-state halted-pass)))
+
+(defn settle-failures (repo config settings state failures carry)
+  (match (read-stop-signal)
+    ((some signal) (err (signalled-pass state failures signal)))
+    (none (settled-plan repo config settings state
+                        (plan-of settings state failures)
+                        carry))))
+
+(type halted-by-break
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref run-state)
+       pass-break)
+    halted-pass))
+
+(defn halted-by-break (repo config settings state broken)
+  (match broken
+    ((signalled signal)
+     (->halted-pass :halt (pass-halt/signalled signal)
+                    :state (clone state)))
+    ((stopped stop carry)
+     (halted-by-stop repo config settings state stop carry))))
+
+(defn halted-by-stop (repo config settings state stop carry)
+  (let (failures (pass-stop->failures stop))
+    (match (read-stop-signal)
+      ((some signal) (signalled-pass state (ref failures) signal))
+      (none (stopped-by-plan repo config settings state
+                             (plan-of settings state (ref failures))
+                             stop carry)))))
+
+(defn stopped-by-plan (repo config settings state plan stop carry)
+  (halted-by config
+             (stopping-failure (ref plan) stop)
+             (reported-state repo config settings state (ref plan))
+             carry))
+
+(defn settled-plan (repo config settings state plan carry)
+  (let (next (reported-state repo config settings state (ref plan)))
+    (match (clone (:stop-failure plan))
+      (none (ok next))
+      ((some failure) (err (halted-by config failure next carry))))))
+
+(defn plan-of (settings state failures)
+  (plan-failures (:counted-failures state)
+                 (:max-merge-failures settings)
+                 failures))
+
+(type reported-state
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref run-state)
+       (ref failure-plan))
+    run-state))
+
+(defn reported-state (repo config settings state plan)
+  (do
+    (report-plan (->failure-route :repo (str repo)
+                                  :remote (clone (:remote (:merge-wait
+                                                            settings)))
+                                  :manager (configured-manager config))
+                 plan)
+    (assoc (clone state) :counted-failures (:counted plan))))
+
+(defn halted-by (config failure state carry)
+  (->halted-pass :halt (failure-halt (report-to-manager config failure) carry)
+                 :state state))

@@ -1,0 +1,111 @@
+(module
+  "Starts a controller run: reads the factory, checks the agents and the manager, and opens the run on its roadmap.")
+
+(use controller/agents check-agents)
+(use controller/factory factory-config read-factory)
+(use controller/controller-settings controller-settings)
+
+(use controller/failure ->failure-report controller-error
+                        failure-report)
+
+(use controller/item-list active-ids read-item-list)
+(use controller/lifecycle empty-progress)
+(use controller/log-report start-progress)
+(use controller/manager ensure-manager)
+(use controller/manager-lookup factory-failure-report)
+(use controller/manager-report report-to-manager)
+(use controller/roadmap-settings apply-roadmap-settings)
+(use controller/rmap-poll poll-max-active)
+(use controller/rules ->roadmap-load)
+
+(use controller/run-end ->roadmap-scope run-end
+                        stopped-roadmap stopped-run)
+
+(use controller/run-opening open-run)
+(use controller/run-state run-state)
+(use controller/signal read-stop-signal)
+
+(export controller-start start-controller)
+
+(defenum controller-start
+  (opened opened-run)
+  (ended run-end))
+
+(defstruct opened-run
+  :config factory-config
+  :state run-state)
+
+(defstruct roadmap-start
+  :active (vec string)
+  :max-active (option int))
+
+(defn start-controller (repo settings)
+  (match (read-factory repo)
+    ((err failure)
+     (start-end (factory-failure-report repo failure)
+                stopped-roadmap/unknown))
+    ((ok config)
+     (match (prepare-start repo config)
+       ((err report) (start-end report (named-roadmap config)))
+       ((ok _) (start-roadmap repo config settings))))))
+
+(defn prepare-start (repo config)
+  (let-try (_ (map-err (check-agents repo config)
+                (fn (failure) (report-to-manager config failure)))
+            _ (apply-roadmap-settings repo config))
+    (map-err (ensure-manager repo config)
+      (fn (failure) (report-to-manager config failure)))))
+
+(defn start-roadmap (repo config settings)
+  (match (read-roadmap-start repo config)
+    ((ok start) (open-controller repo config settings start))
+    ((err failure) (start-end failure (named-roadmap config)))))
+
+(defn start-end (report roadmap)
+  (controller-start/ended (stopped-run (read-stop-signal)
+                                       report
+                                       (empty-progress)
+                                       roadmap)))
+
+(defn named-roadmap (config)
+  (stopped-roadmap/named (clone (:roadmap config))))
+
+(type read-roadmap-start
+  (fn ((ref str) (ref factory-config))
+    (result roadmap-start failure-report)))
+
+(defn read-roadmap-start (repo config)
+  (let-try (items (map-err (read-item-list repo (:roadmap config))
+                    (fn (failure)
+                      (report-to-manager config
+                                         (controller-error/item-list-failed
+                                           failure))))
+            max-active (map-err (poll-max-active repo config)
+                         (fn (failure) (report-to-manager config failure))))
+    (ok (->roadmap-start :active (active-ids items)
+                         :max-active max-active))))
+
+(type open-controller
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       roadmap-start)
+    controller-start))
+
+(defn open-controller (repo config settings start)
+  (let (scope (->roadmap-scope :roadmap (clone (:roadmap config))
+                               :max-active (:max-active start)))
+    (match (start-progress repo (:roadmap config) (:active start))
+      ((err failure)
+       (start-end (report-to-manager config failure)
+                  (stopped-roadmap/scoped scope)))
+      ((ok opening)
+       (controller-start/opened
+         (->opened-run :config (clone config)
+                       :state (open-run config settings
+                                        (start-load start)
+                                        opening scope)))))))
+
+(defn start-load (start)
+  (->roadmap-load :active (len (:active start))
+                  :max-active (:max-active start)))

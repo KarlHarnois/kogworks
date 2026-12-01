@@ -1,0 +1,146 @@
+(module
+  "Runs one controller pass in order: merges, rmap next, sessions, notices, then actions, settling the failures of each part against the merge failure limit.")
+
+(use controller/action-progress ->held-output
+                                with-earlier-items)
+
+(use controller/action-route pass-route)
+(use controller/checked-sessions checked-sessions)
+(use controller/controller-settings controller-settings)
+(use controller/factory factory-config read-factory)
+(use controller/failure-settling halted-on settle-failures)
+(use controller/log-mark last-line)
+(use controller/log-report sent-back-log-item)
+(use controller/manager-lookup factory-failure-report)
+(use controller/manager-report report-to-manager)
+(use controller/merge-check merge-pass)
+(use controller/merge-refusal lines-unless-refused)
+(use controller/pass-actions take-pass-actions)
+(use controller/pass-failures held-failures)
+(use controller/pass-halt ->pass-carry)
+(use controller/pass-merges merge-step)
+(use controller/pass-notices send-pass-notices)
+
+(use controller/pass-result ->halted-pass ->passed
+                            halted-pass pass-break
+                            pass-progress pass-progress-of
+                            passed report->stop)
+
+(use controller/pass-signal checked-step failure-halt)
+(use controller/rules next-line)
+(use controller/run-state run-state state-carry)
+(use controller/pass-sessions watch-sessions)
+(use controller/rmap-poll poll-next)
+
+(export run-pass)
+
+(defn run-pass (repo settings state)
+  (match (read-factory repo)
+    ((err failure)
+     (err (->halted-pass :halt (failure-halt (factory-failure-report repo
+                                                                     failure)
+                                             (state-carry state))
+                         :state (clone state))))
+    ((ok config) (run-pass-steps repo config settings state))))
+
+(type run-pass-steps
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref run-state))
+    (result passed halted-pass)))
+
+(defn run-pass-steps (repo config settings state)
+  (let-try (merged (halted-on
+                     repo config settings state
+                     (merge-step repo config settings (state-carry state)))
+            merge-state (settle-failures repo config
+                                         settings state
+                                         (held-failures (:held merged))
+                                         (state-carry state)))
+    (run-pass-after-merges repo config settings merge-state
+                           merged)))
+
+(type run-pass-after-merges
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       run-state
+       (ref merge-pass))
+    (result passed halted-pass)))
+
+(defn run-pass-after-merges (repo config settings state merged)
+  (let-try (progress (halted-on repo config settings
+                                (ref state)
+                                (steps-after-merges
+                                  repo config settings
+                                  (ref state)
+                                  merged))
+            next (settle-failures repo config settings
+                                  (ref state)
+                                  (held-failures (:held progress))
+                                  (->pass-carry :watch (clone (:watch
+                                                                progress)))))
+    (ok (->passed :progress progress :state next))))
+
+(type steps-after-merges
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref run-state)
+       (ref merge-pass))
+    (result pass-progress pass-break)))
+
+(defn steps-after-merges (repo config settings state merged)
+  (let (carry (state-carry state))
+    (let-try (polled (checked-step (reported config (poll-next repo config))
+                                   carry)
+              lines (lines-unless-refused polled (:refused merged) (ref carry))
+              checked (checked-step (reported config
+                                              (watch-sessions repo
+                                                              config
+                                                              settings
+                                                              (:watch state)
+                                                              (ref lines)))
+                                    carry))
+      (steps-after-sessions repo config settings lines
+                            merged checked))))
+
+(type steps-after-sessions
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref (vec next-line))
+       (ref merge-pass)
+       checked-sessions)
+    (result pass-progress pass-break)))
+
+(defn steps-after-sessions (repo config settings lines merged checked)
+  (let (carry (->pass-carry :watch (clone (:watch checked))))
+    (let-try (notice-line (map-err
+                            (send-pass-notices repo config settings lines)
+                            (fn (report)
+                              (pass-break/stopped (report->stop report)
+                                                  (clone carry))))
+              actions (map-err
+                        (with-earlier-items
+                          (sent-back-output merged)
+                          (take-pass-actions
+                            (pass-route repo config settings (ref checked))
+                            lines
+                            (clone (:skip-ids merged))))
+                        (fn (stop)
+                          (pass-break/stopped stop (clone carry)))))
+      (ok (pass-progress-of actions
+                            (clone (:watch checked))
+                            (clone (:last-line checked))
+                            notice-line)))))
+
+(defn reported (config step)
+  (map-err step
+    (fn (failure) (report-to-manager config failure))))
+
+(defn sent-back-output (merged)
+  (->held-output :items (collect (map (:sent-back merged) sent-back-log-item))
+                 :held (vec)
+                 :last-line last-line/silent))

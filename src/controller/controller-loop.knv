@@ -1,0 +1,86 @@
+(module
+  "Repeats controller passes until a stop signal, a failure, or the end of a one-pass run.")
+
+(use controller/busy-pass-retry halt-retry)
+(use controller/controller-pass run-pass)
+
+(use controller/pass-events print-pass-events
+                            print-pending-events)
+
+(use controller/pass-halt halt-end pass-halt)
+(use controller/pass-signal stop-if-signalled)
+
+(use controller/pass-pause pause-after-pass
+                           pause-before-retry)
+
+(use controller/run-end run-end)
+(use controller/run-state scoped-roadmap)
+
+(export run-controller-loop run-mode)
+
+(defenum run-mode
+  one-pass
+  polling)
+
+(defstruct ended-pass
+  :halt pass-halt
+  :events halt-events)
+
+(defenum halt-events
+  pending
+  printed)
+
+(defn run-controller-loop (repo config settings mode state)
+  (match (run-pass repo settings state)
+    ((ok done)
+     (run-after-pass repo config settings mode
+                     (clone (:state done))
+                     (:progress done)))
+    ((err halted)
+     (run-after-halt repo config settings mode
+                     (clone (:state halted))
+                     (->ended-pass :halt (clone (:halt halted))
+                                   :events halt-events/pending)))))
+
+(defn run-after-pass (repo config settings mode state progress)
+  (match (print-pass-events repo config settings state progress)
+    ((err halt)
+     (run-after-halt repo config settings mode
+                     (clone state)
+                     (->ended-pass :halt halt :events halt-events/printed)))
+    ((ok next-state)
+     (run-unless-signalled repo config settings mode
+                           next-state
+                           (clone (:outcome progress))))))
+
+(defn run-after-halt (repo config settings mode state stop)
+  (match (halt-retry (ref (:busy state))
+                     (ref (:halt stop)))
+    ((some plan)
+     (run-controller-loop repo config settings mode
+                          (pause-before-retry settings state plan)))
+    (none (halt-end (clone (:halt stop))
+                    (halt-progress repo settings state (:events stop))
+                    (:counted-failures state)
+                    (scoped-roadmap state)))))
+
+(defn halt-progress (repo settings state events)
+  (match events
+    (pending (print-pending-events repo settings state))
+    (printed (clone (:progress state)))))
+
+(defn run-unless-signalled (repo config settings mode state outcome)
+  (match (stop-if-signalled)
+    ((err halt)
+     (halt-end halt
+               (clone (:progress state))
+               (:counted-failures state)
+               (scoped-roadmap state)))
+    ((ok _)
+     (run-completed-pass repo config settings mode state outcome))))
+
+(defn run-completed-pass (repo config settings mode state outcome)
+  (match mode
+    (one-pass run-end/finished)
+    (polling (run-controller-loop repo config settings mode
+                                  (pause-after-pass settings outcome state)))))
