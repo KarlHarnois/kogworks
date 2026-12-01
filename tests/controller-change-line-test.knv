@@ -1,0 +1,77 @@
+(use support/factories/log-items a-log-item)
+(use support/factories/log-model a-pr-summary)
+(use controller/change-line event-line)
+(use controller/events closed-status lifecycle-change)
+(use controller/logged-failure failure-effect)
+(use controller/log log-status stage-state track)
+(use controller/merge-approval merge-approval)
+(use controller/open-reviews review-session)
+(use controller/review-outcomes review-outcome)
+(use controller/rules item-kind)
+
+(defn build-item (approval)
+  (assoc (a-log-item)
+         :id (str "rm-0001")
+         :hand-back none
+         :kind item-kind/build
+         :title (str "Build the thing")
+         :branch none
+         :approval approval
+         :pull-request (some (assoc (a-pr-summary)
+                                    :number 12
+                                    :branch (str "build-rm-0001")
+                                    :head (some (str "abcdef0"))))))
+
+(defn line-status (change item)
+  (match (event-line (str "14:00:00")
+                     review-outcome/unreviewed 0
+                     review-session/active change item)
+    ((some line) (:status line))
+    (none (log-status/failed failure-effect/stop))))
+
+(deftest a-review-start-shows-reviewing-or-verifying
+  (assert (= (line-status (lifecycle-change/review-started (str "rm-0001")
+                                                           (str
+                                                             "review-rm-0001"))
+                          (build-item merge-approval/not-approved))
+             log-status/reviewing))
+  (assert (= (line-status (lifecycle-change/review-started (str "rm-0001")
+                                                           (str
+                                                             "review-rm-0001"))
+                          (build-item merge-approval/approved))
+             log-status/verifying)))
+
+(deftest a-recorded-head-shows-the-new-head
+  (let (item (build-item merge-approval/not-approved)
+        change (lifecycle-change/head-recorded (str "rm-0001")))
+    (assert (= (line-status change item) log-status/new-head))
+    (match (event-line (str "14:00:00")
+                       review-outcome/changes 0
+                       review-session/active change item)
+      ((some line)
+       (assert (= (:track line)
+                  (track/build-track stage-state/done
+                                     stage-state/waiting
+                                     stage-state/waiting))))
+      (none (assert false)))))
+
+(deftest a-recorded-head-outside-a-review-prints-nothing
+  (assert (= (event-line (str "14:00:00")
+                         review-outcome/unreviewed 0
+                         review-session/inactive
+                         (lifecycle-change/head-recorded (str "rm-0001"))
+                         (build-item merge-approval/not-approved))
+             none)))
+
+(deftest an-abandoned-review-shows-abandoned
+  (assert (= (line-status (lifecycle-change/abandoned (str "rm-0001")
+                                                      (str "review-rm-0001"))
+                          (build-item merge-approval/not-approved))
+             log-status/abandoned)))
+
+(deftest a-merge-without-a-pull-request-has-no-number
+  (assert (= (line-status (lifecycle-change/closed (str "rm-0001")
+                                                   closed-status/merged)
+                          (assoc (build-item merge-approval/approved)
+                                 :pull-request none))
+             (log-status/merged none))))
