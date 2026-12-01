@@ -1,0 +1,65 @@
+(use controller/failure controller-error)
+(use controller/log log-status)
+(use controller/runner session-state)
+
+(use controller/session-outcome fault->notice session-fault
+                                session-success
+                                success-status success-text)
+
+(use controller/session-watch turn-kind)
+(use controller/turn-notice ->turn-notice)
+(use support/factories/failures an-action-failure)
+(use support/factories/session-turns a-session-turn)
+
+(defn review-b ()
+  (assoc (a-session-turn)
+         :item (str "rm-5a92")
+         :kind turn-kind/review
+         :session (str "review-b")))
+
+(defn send-failure ()
+  (controller-error/command-failed (assoc (an-action-failure)
+                                          :command (str "ringleader send")
+                                          :code 1
+                                          :detail (str "no session"))))
+
+(deftest a-restart-logs-the-session-as-restarted-with-its-old-state
+  (assert (= (success-status session-success/restarted)
+             log-status/restarted))
+  (assert (= (success-text (ref (review-b))
+                           (ref session-state/stopped)
+                           (ref session-success/restarted))
+             (str "restarted review-b · was stopped"))))
+
+(deftest a-nudge-logs-the-session-as-waiting-with-its-idle-minutes
+  (assert (= (success-status (session-success/nudged 17))
+             log-status/waiting))
+  (assert (= (success-text (ref (review-b))
+                           (ref session-state/waiting)
+                           (ref (session-success/nudged 17)))
+             (str "nudged review-b · idle 17m"))))
+
+(deftest a-failed-restart-logs-the-session-as-stuck
+  (assert (= (fault->notice (ref (review-b))
+                            (ref session-state/exited)
+                            (ref (session-fault/restart-failed (send-failure))))
+             (->turn-notice :message (str "review: rm-5a92: the restart of session review-b failed: `ringleader send` exited 1: no session. Read `rmap item show rm-5a92`.")
+                            :status log-status/stuck
+                            :lead (str "review-b restart failed · ")))))
+
+(deftest a-failed-prompt-after-a-restart-logs-the-session-as-restarted
+  (assert (= (fault->notice (ref (review-b))
+                            (ref session-state/exited)
+                            (ref (session-fault/restart-prompt-failed (send-failure))))
+             (->turn-notice :message (str "review: rm-5a92: session review-b restarted, but its prompt failed: `ringleader send` exited 1: no session. Read `rmap item show rm-5a92`.")
+                            :status log-status/restarted
+                            :lead (str "restarted review-b · was exited, prompt failed · ")))))
+
+(deftest a-failed-nudge-logs-the-session-as-waiting
+  (assert (= (fault->notice (ref (review-b))
+                            (ref session-state/waiting)
+                            (ref (session-fault/nudge-failed 17
+                                                             (send-failure))))
+             (->turn-notice :message (str "review: rm-5a92: the nudge to session review-b failed: `ringleader send` exited 1: no session. Read `rmap item show rm-5a92`.")
+                            :status log-status/waiting
+                            :lead (str "nudged review-b · idle 17m, prompt failed · ")))))
