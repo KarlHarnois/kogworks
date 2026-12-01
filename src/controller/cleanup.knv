@@ -1,23 +1,28 @@
 (module
-  "Deletes the runner sessions of the roadmap's finished items and the review sessions a later review replaced once their grace time is over, and tells the manager of each one it cannot delete.")
+  "Deletes the runner sessions of the roadmap whose rmap session has ended once their keep time is over, and tells the manager of each one it cannot delete.")
 
 (use controller/cleanup-plan ->cleanup-memory
                              ->cleanup-scope cleanup-memory
                              cleanup-requests failure-notice
                              parse-cleanup-ledger)
 
+(use controller/cleanup-notice cleanup-error
+                               cleanup-error->message
+                               refused-message)
+
+(use controller/log-mark last-line)
 (use controller/merge-time read-clock)
 
 (use controller/process ->command command command-detail
                         execute successful?)
 
-(use controller/runner ->send-request delete-force
-                       delete-request delete-result
-                       runner-request)
+(use controller/cleanup-route cleanup-route tell-manager)
+
+(use controller/runner delete-force delete-request
+                       delete-result runner-request)
 
 (use controller/runner-adapter command-for delete-result-of
-                               runner runner-error->message
-                               send-command-for)
+                               runner-error->message)
 
 (use controller/session-watch repo-sessions session-view)
 (use controller/signal stop-pending?)
@@ -25,21 +30,8 @@
 (use controller/worktree check-worktree worktree-check
                          worktree-check->text)
 
-(export ->cleanup-route ->planned-delete clean-sessions
-        cleanup-error cleanup-error->reason cleanup-pass
-        cleanup-route delete-outcome delete-session
-        read-ledger tell-manager)
-
-(defstruct cleanup-route
-  :repo string
-  :runner runner
-  :manager string
-  :roadmap string
-  :keep-seconds int)
-
-(defenum cleanup-error
-  clock-unreadable
-  (read-failed string string))
+(export ->planned-delete clean-sessions cleanup-pass
+        delete-outcome delete-session read-ledger)
 
 (defstruct planned-delete
   :request delete-request
@@ -52,7 +44,8 @@
 
 (defstruct cleanup-pass
   :memory cleanup-memory
-  :deleted (vec string))
+  :deleted (vec string)
+  :last-line last-line)
 
 (type clean-sessions
   (fn ((ref cleanup-route)
@@ -61,12 +54,12 @@
     cleanup-pass))
 
 (defn clean-sessions (route view memory)
-  (match (planned-deletes route (listed-names view memory))
-    ((ok requests)
-     (cleaned-pass route (planned-for view requests) memory))
-    ((err failure)
-     (->cleanup-pass :memory (failed-cleanup route memory failure)
-                     :deleted (vec)))))
+  (let (candidates (candidate-names route view memory))
+    (if (empty? candidates)
+      (->cleanup-pass :memory (clone memory)
+                      :deleted (vec)
+                      :last-line last-line/silent)
+      (cleaned-candidates route view memory candidates))))
 
 (defn read-ledger (route)
   (let (command (export-command))
@@ -85,25 +78,21 @@
     delete-outcome/stopped
     (delete-listed-session route plan)))
 
-(defn cleanup-error->reason (failure)
-  (match failure
-    (clock-unreadable (str "the clock is unreadable."))
-    ((read-failed command detail)
-     (str "`" command "` failed: " detail))))
+(defn cleaned-candidates (route view memory candidates)
+  (match (planned-deletes route candidates)
+    ((ok requests)
+     (cleaned-pass route (planned-for view requests) memory))
+    ((err failure)
+     (->cleanup-pass :memory (failed-cleanup route memory failure)
+                     :deleted (vec)
+                     :last-line last-line/silent))))
 
-(defn tell-manager (route message)
-  (let (command (send-command-for (:runner route)
-                                  (->send-request :session (clone (:manager
-                                                                    route))
-                                                  :message message)))
-    (execute (as-str (:repo route)) command)
-    (do)))
-
-(defn listed-names (view memory)
+(defn candidate-names (route view memory)
   (-> (repo-sessions view)
       (map (fn (session) (clone (:name session))))
       (filter (fn (name)
-                (not (contains? (:refused memory) (clone name)))))
+                (and (not= name (:manager route))
+                     (not (contains? (:refused memory) (clone name))))))
       collect))
 
 (type planned-deletes
@@ -151,7 +140,8 @@
           (->cleanup-pass :memory (->cleanup-memory
                                     :refused (clone (:refused memory))
                                     :failure-notice failure-notice/unsent)
-                          :deleted (vec))
+                          :deleted (vec)
+                          :last-line last-line/silent)
           (fn (pass plan)
             (with-delete-outcome route pass
                                  (:request plan)
@@ -162,9 +152,17 @@
     (deleted (with-deleted pass request))
     (stopped pass)
     ((refused detail)
-     (do
-       (tell-manager route (refused-message request detail))
-       (with-refused pass request)))))
+     (let (message (refused-message request detail))
+       (tell-manager route (clone message))
+       (print-refused-line (with-refused pass request) message)))))
+
+(type print-refused-line
+  (fn (cleanup-pass string) cleanup-pass))
+
+(defn print-refused-line (pass message)
+  (do
+    (eprintln message)
+    (assoc pass :last-line (last-line/printed (now)))))
 
 (defn with-deleted (pass request)
   (let (deleted (clone (:deleted pass)))
@@ -221,12 +219,3 @@
   (if (stop-pending?)
     delete-outcome/stopped
     (delete-outcome/refused detail)))
-
-(defn refused-message (request detail)
-  (str "kogworks controller could not delete session `"
-       (:session request)
-       "`: " detail "; it keeps the session."))
-
-(defn cleanup-error->message (failure)
-  (str "kogworks controller could not clean up finished sessions: "
-       (cleanup-error->reason failure)))

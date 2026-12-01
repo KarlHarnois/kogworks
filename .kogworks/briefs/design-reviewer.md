@@ -28,7 +28,7 @@ This review is the first design review of the pull request. The scope of this re
 
 1. Fetch the base and the pull request head with `git fetch origin`.
 2. Read every changed line with `git diff origin/{{base}}...HEAD`.
-3. Review only the design of the pull request, with the `writing-knave` skill.
+3. Review only the design of the pull request, with the `writing-knave` skill and the Architecture section of `AGENTS.md`.
 4. Do not review the behavior against the acceptance criteria. Another reviewer owns that.
 <!-- /first-review -->
 <!-- repeat-review -->
@@ -43,7 +43,7 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 5. If `git merge-tree` exits 0, read the repeat diff with `git diff <tree id> HEAD`.
 6. If `git merge-tree` exits 1, read `git diff {{last-design-head}} HEAD` instead. Leave out of the repeat diff every change that `git diff {{last-design-head}} "$base"` also shows.
 7. If `git merge-tree` exits with any other code, read `git diff {{last-design-head}} HEAD` and record the failure as a review note.
-8. Review only the repeat diff for new design problems, with the `writing-knave` skill.
+8. Review only the repeat diff for new design problems, with the `writing-knave` skill and the Architecture section of `AGENTS.md`.
 9. Do not review the behavior against the acceptance criteria. Another reviewer owns that.
 
 **A design problem in a repeat design review is any of these:**
