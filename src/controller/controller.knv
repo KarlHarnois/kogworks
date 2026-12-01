@@ -102,11 +102,6 @@
 (use controller/rmap-poll poll-max-active poll-next
                           poll-ready)
 
-(use controller/overlap overlap-hold)
-
-(use controller/overlap-pass check-overlaps checked-overlaps
-                             held-skip-ids)
-
 (use controller/item review-kind)
 (use controller/review review-mode show-item)
 (use controller/review-gate review-gate)
@@ -188,7 +183,6 @@
 
 (defstruct pass-progress
   :outcome pass-outcome
-  :holds (vec overlap-hold)
   :watch session-watch
   :items (vec log-item)
   :held (vec build-merge-error)
@@ -206,7 +200,6 @@
   :remote (option string))
 
 (defstruct run-state
-  :holds (vec overlap-hold)
   :watch session-watch
   :progress log-progress
   :roadmap-scope roadmap-scope
@@ -253,7 +246,6 @@
   (signalled stop-signal))
 
 (defstruct pass-carry
-  :holds (vec overlap-hold)
   :watch session-watch)
 
 (defenum halt-events
@@ -469,8 +461,7 @@
                                     load))
         (run-controller-loop
           repo config settings mode
-          (->run-state :holds (vec)
-                       :watch (->session-watch :checked-at none
+          (->run-state :watch (->session-watch :checked-at none
                                                :watched (vec)
                                                :cleanup (fresh-cleanup-memory)
                                                :listing none
@@ -560,7 +551,6 @@
   (let (mark (print-retrying (:remote settings)
                              (ref (:retry plan)))
         printed (assoc state
-                       :holds (clone (:holds (:carry plan)))
                        :watch (clone (:watch (:carry plan)))
                        :busy (some (clone (:streak (:retry plan))))
                        :quiet (quiet-after-line (clone (:quiet state))
@@ -659,11 +649,9 @@
     ((err failure)
      (err (failure-halt (->failure-report :manager (configured-manager config)
                                           :error failure)
-                        (->pass-carry :holds (clone (:holds progress))
-                                      :watch (clone (:watch progress))))))
+                        (->pass-carry :watch (clone (:watch progress))))))
     ((ok printed)
-     (ok (->run-state :holds (clone (:holds progress))
-                      :watch (clone (:watch progress))
+     (ok (->run-state :watch (clone (:watch progress))
                       :progress (clone (:progress printed))
                       :counted-failures (:counted-failures state)
                       :roadmap-scope (clone (:roadmap-scope state))
@@ -893,8 +881,7 @@
                  :state state))
 
 (defn progress-carry (progress)
-  (->pass-carry :holds (clone (:holds progress))
-                :watch (clone (:watch progress))))
+  (->pass-carry :watch (clone (:watch progress))))
 
 (defn merge-step (repo config settings state)
   (match (read-stop-signal)
@@ -919,15 +906,8 @@
                 (fn (report) (report->break report state)))
             watch (checked-step
                     (pass-sessions repo config settings (:watch state) lines)
-                    state)
-            overlaps (checked-step (check-overlaps repo
-                                                   (:merge-wait settings)
-                                                   (configured-manager config)
-                                                   (:holds state)
-                                                   lines)
-                                   state))
-    (run-pass-from repo config settings lines merged watch
-                   overlaps)))
+                    state))
+    (run-pass-from repo config settings lines merged watch)))
 
 (type pass-sessions
   (fn ((ref str)
@@ -1022,8 +1002,7 @@
     (none (pass-halt/failed report carry))))
 
 (defn state-carry (state)
-  (->pass-carry :holds (clone (:holds state))
-                :watch (clone (:watch state))))
+  (->pass-carry :watch (clone (:watch state))))
 
 (defn signal-or-step (step)
   (match (read-stop-signal)
@@ -1063,14 +1042,14 @@
        (ref controller-settings)
        (ref (vec next-line))
        (ref merge-pass)
-       checked-sessions checked-overlaps)
+       checked-sessions)
     (result pass-progress pass-break)))
 
-(defn run-pass-from (repo config settings lines merged checked overlaps)
+(defn run-pass-from (repo config settings lines merged checked)
   (let-try (now (map-err (pass-clock config)
-                  (fn (report) (stopped-with-carry report checked overlaps)))
+                  (fn (report) (stopped-with-carry report checked)))
             sent (map-err (pass-notices repo config settings lines now)
-                   (fn (report) (stopped-with-carry report checked overlaps))))
+                   (fn (report) (stopped-with-carry report checked))))
     (let (manager (configured-manager config)
           delivered (deliver-due-notices repo config settings lines now))
       (with-notices (with-earlier-items
@@ -1079,17 +1058,16 @@
                         repo config manager settings
                         (start-guard-of repo config settings checked)
                         lines
-                        (held-skip-ids merged overlaps)))
+                        (clone (:skip-ids merged))))
                     (later-line sent delivered)
-                    checked overlaps))))
+                    checked))))
 
-(defn stopped-with-carry (report checked overlaps)
+(defn stopped-with-carry (report checked)
   (pass-break/stopped (report->stop report)
-                      (checked-carry checked overlaps)))
+                      (checked-carry checked)))
 
-(defn checked-carry (checked overlaps)
-  (->pass-carry :holds (clone (:holds overlaps))
-                :watch (clone (:watch checked))))
+(defn checked-carry (checked)
+  (->pass-carry :watch (clone (:watch checked))))
 
 (defn pass-notices (repo config settings lines now)
   (map-err (send-notices (ref (notice-route-of repo config settings now))
@@ -1141,11 +1119,10 @@
                   :clock (->notice-clock :now now
                                          :stall (:stall-seconds settings))))
 
-(defn with-notices (outcome notice-line checked overlaps)
+(defn with-notices (outcome notice-line checked)
   (match outcome
     ((ok actions)
      (ok (->pass-progress :outcome (clone (:outcome actions))
-                          :holds (clone (:holds overlaps))
                           :watch (with-start-notes (clone (:watch checked))
                                                    (:start-notes actions))
                           :items (clone (:items actions))
@@ -1153,12 +1130,10 @@
                           :marks (->pass-marks
                                    :session-line (clone (:last-line checked))
                                    :notice-line notice-line
-                                   :action-line (later-line
-                                                  (clone (:last-line overlaps))
-                                                  (clone (:last-line actions)))
+                                   :action-line (clone (:last-line actions))
                                    :event-line last-line/silent))))
     ((err stop)
-     (err (pass-break/stopped stop (checked-carry checked overlaps))))))
+     (err (pass-break/stopped stop (checked-carry checked))))))
 
 (type start-guard-of
   (fn ((ref str)
