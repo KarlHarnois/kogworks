@@ -8,7 +8,9 @@
 
 (def grace-seconds 600)
 
-(def later-review-start-seconds 1796057356)
+(def review-end-seconds 1796057355)
+
+(def fixing-review-end-seconds 1796095065)
 
 (def superseded-sessions
   (vec "build-rm-2def" "review-rm-2def-1111111"
@@ -25,14 +27,11 @@
                     (listed-names listed)
                     (scope-at now)))
 
-(defn planned-superseded (listed now)
-  (cleanup-requests (unwrap-ok (parse-cleanup-ledger (unwrap-ok (slurp "tests/fixtures/rmap/export-superseded.json"))
-                                                     (str "fake-roadmap")))
-                    (listed-names listed)
-                    (scope-at now)))
-
-(defn planned-same-name (listed now)
-  (cleanup-requests (unwrap-ok (parse-cleanup-ledger (unwrap-ok (slurp "tests/fixtures/rmap/export-same-name-review.json"))
+(defn planned-from (fixture listed now)
+  (cleanup-requests (unwrap-ok (parse-cleanup-ledger (unwrap-ok (slurp (as-str
+                                                                         (str "tests/fixtures/rmap/export-"
+                                                                              fixture
+                                                                              ".json"))))
                                                      (str "fake-roadmap")))
                     (listed-names listed)
                     (scope-at now)))
@@ -62,8 +61,11 @@
 
 (defn after-grace () (+ last-close-seconds grace-seconds))
 
-(defn after-later-review ()
-  (+ later-review-start-seconds grace-seconds))
+(defn after-fixing-review-end ()
+  (+ fixing-review-end-seconds grace-seconds))
+
+(defn after-review-end ()
+  (+ review-end-seconds grace-seconds))
 
 (defn unforced (session)
   (->delete-request :session (str session)
@@ -92,7 +94,7 @@
   (assert (= (planned (vec "build-rm-f2d2") (after-grace))
              (vec (unforced "build-rm-f2d2")))))
 
-(deftest keeps-the-sessions-of-an-open-item
+(deftest keeps-a-session-whose-rmap-session-is-live
   (assert (= (planned (vec "build-rm-c8ab") (after-grace))
              (vec))))
 
@@ -110,34 +112,41 @@
              (err (str "invalid JSON: invalid token `null` at 0")))))
 
 (deftest deletes-a-review-session-a-later-review-replaced
-  (assert (= (planned-superseded superseded-sessions
-                                 (after-later-review))
+  (assert (= (planned-from "superseded" superseded-sessions
+                           (after-review-end))
              (vec (forced "review-rm-2def-1111111")))))
 
-(deftest keeps-the-latest-review-whose-name-a-replaced-record-also-carries
-  (assert (= (planned-same-name (vec "build-rm-40b9" "review-rm-40b9-1111111")
-                                (+ later-review-start-seconds
-                                   (* 10 grace-seconds)))
+(deftest deletes-the-ended-review-of-an-item-sent-back-to-fixing
+  (assert (= (planned-from "fixing"
+                           (vec "build-rm-ed8e" "review-rm-ed8e-1111111")
+                           (after-fixing-review-end))
+             (vec (forced "review-rm-ed8e-1111111")))))
+
+(deftest deletes-an-abandoned-worker-session-of-an-open-item
+  (assert (= (planned-from "clash-dropped"
+                           (vec "build-rm-bf02")
+                           (after-fixing-review-end))
+             (vec (unforced "build-rm-bf02")))))
+
+(deftest keeps-a-session-while-another-rmap-session-of-its-name-is-live
+  (assert (= (planned-from "same-name-review"
+                           (vec "build-rm-40b9" "review-rm-40b9-1111111")
+                           (+ review-end-seconds (* 10 grace-seconds)))
              (vec))))
 
-(deftest keeps-a-replaced-review-session-within-the-grace-time-of-the-later-review
-  (assert (= (planned-superseded superseded-sessions
-                                 (dec (after-later-review)))
+(deftest keeps-an-ended-review-session-within-the-keep-time
+  (assert (= (planned-from "superseded" superseded-sessions
+                           (dec (after-review-end)))
              (vec))))
 
 (deftest rejects-a-closed-item-without-an-id
   (assert (= (malformed-ledger "\"id\":\"rm-792c\"" "\"id\":null")
              (err (str "`items[1].id` is not text")))))
 
-(deftest rejects-a-closed-item-without-a-close-time
-  (assert (= (malformed-ledger "\"closed_at\":\"2026-11-30T09:27:17.401Z\""
-                               "\"closed_at\":null")
-             (err (str "`items[1].closed_at` is not text")))))
-
-(deftest rejects-a-closed-item-with-an-unreadable-close-time
-  (assert (= (malformed-ledger "\"closed_at\":\"2026-11-30T09:27:17.401Z\""
-                               "\"closed_at\":\"yesterday\"")
-             (err (str "`items[1].closed_at` is not an RFC 3339 time: `yesterday`")))))
+(deftest rejects-a-session-with-an-unreadable-end-time
+  (assert (= (malformed-ledger "\"ended_at\":\"2026-11-30T09:27:17.401Z\""
+                               "\"ended_at\":\"yesterday\"")
+             (err (str "`sessions[0].ended_at` is not an RFC 3339 time: `yesterday`")))))
 
 (deftest rejects-a-session-without-a-name
   (assert (= (malformed-ledger "\"name\":\"build-rm-792c\""
@@ -149,11 +158,6 @@
                "\"item_id\":\"rm-792c\",\"kind\":\"work\",\"name\":\"build-rm-792c\""
                "\"item_id\":null,\"kind\":\"work\",\"name\":\"build-rm-792c\"")
              (err (str "`sessions[0].item_id` is not text")))))
-
-(deftest rejects-a-session-with-an-unreadable-start-time
-  (assert (= (malformed-ledger "\"started_at\":\"2026-11-30T09:27:12.975Z\""
-                               "\"started_at\":\"soon\"")
-             (err (str "`sessions[0].started_at` is not an RFC 3339 time: `soon`")))))
 
 (deftest rejects-a-session-without-a-kind
   (assert (= (malformed-ledger "\"kind\":\"work\",\"name\":\"build-rm-792c\""
