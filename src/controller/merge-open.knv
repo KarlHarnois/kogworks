@@ -1,9 +1,9 @@
 (module
   "Checks the open pull request of a merging build: resolves a conflict, sends failed checks back, updates a branch behind its base, or merges it.")
 
-(use controller/merge-behind update-behind)
 (use controller/merge-checks failed-checks send-checks-back)
 (use controller/merge-conflict resolve-conflict)
+(use controller/merge-refresh refresh-outcome update-branch)
 (use controller/merge-run merge-run run-merge)
 (use controller/merge-readiness merge-readiness)
 (use controller/merge-state conflicting? timed-out-error)
@@ -51,7 +51,7 @@
                                        readiness turn)
   (if (empty? (failed-checks state))
     (merge-unless-timed-out repo config settings item target
-                            state readiness turn)
+                            readiness turn)
     (map-ok (send-checks-back repo (:runner config) item target state)
       (fn (back)
         (handed-back-check target back (:budget turn))))))
@@ -68,37 +68,32 @@
                                                         :hand-back back))
                 :budget budget))
 
-(defn merge-unless-timed-out (repo config settings item
-                                   target state readiness
-                                   turn)
+(defn merge-unless-timed-out (repo config settings item target readiness turn)
   (let-try (start (merge-start-seconds repo item target))
     (if (merge-timed-out? start
                           (:now turn)
                           (:timeout-seconds settings))
       (err (timed-out-error item target settings))
-      (merge-if-ready repo config settings item target state
+      (merge-if-ready repo config settings item target
                       readiness
                       (:budget turn)))))
 
-(defn merge-if-ready (repo config settings item target state readiness budget)
+(defn merge-if-ready (repo config settings item target readiness budget)
   (match readiness
     (ready (merge-within-budget repo config settings item
                                 target budget))
-    (behind (map-ok (update-behind repo
-                                   (:runner config)
-                                   settings item target
-                                   state)
-                    (fn (found) (behind-check target found budget))))
+    (behind (update-behind repo config settings item target budget))
     (not-ready (ok (waiting-check budget)))))
 
-(defn behind-check (target found budget)
-  (match found
-    ((some conflict-resolution/updated)
-     (->item-check :progress build-progress/updated
-                   :budget budget))
-    ((some (conflict-resolution/handed-back back))
-     (handed-back-check target back budget))
-    (none (waiting-check budget))))
+(defn update-behind (repo config settings item target budget)
+  (match (update-branch repo (:runner config) settings item target)
+    (refreshed (ok (->item-check :progress build-progress/updated
+                                 :budget budget)))
+    (skipped (ok (waiting-check budget)))
+    ((refresh-outcome/sent-back back)
+     (ok (->item-check :progress (build-progress/handed-back back)
+                       :budget budget)))
+    ((failed failure) (err failure))))
 
 (defn merge-within-budget (repo config settings item target budget)
   (match budget
