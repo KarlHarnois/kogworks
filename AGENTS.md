@@ -12,6 +12,8 @@ The factory definition is `.kogworks/factory.knv`. It holds the line `(use kogwo
 
 Run every command before you push. If a command fails, fix the cause and rerun the command, at most twice. If the command still fails, stop and ask the user.
 
+**`knave test` needs `rmap` on the `PATH`.** If `rmap` is not on the `PATH`, the tests that run the real rmap fail. Only the generated `Knave` workflow skips those tests. The `factory` job of `.github/workflows/kogworks.yml` installs rmap from `KarlHarnois/rmap` `main` and runs them.
+
 ```sh
 knave check
 knave fmt --check

@@ -73,6 +73,7 @@ Below 110 columns the track shows glyphs only:
 | Alive | `time  controller  no change for <n>m` followed by a `running` and a `merged` sub-line |
 | Stop | `time  ■ controller stopped  <counts>` followed by sub-lines |
 | Controller failure | `time  controller  <status>` followed by sub-lines |
+| Retrying | `time  controller  <command> retrying` followed by an `error`, an `exit` and a `next` sub-line |
 | Skipped event | `time  controller  skipped event <id>: <reason>`, with no sub-lines |
 
 Columns are two spaces apart. The time is local wall-clock time as `HH:MM:SS`.
@@ -231,6 +232,16 @@ Under a failure, in this order:
 
 `next` gives a specific step for an error that the controller recognizes. For any other error it reads `fix the error above, then rerun`.
 
+When an rmap command fails with an error code, `next` follows the code:
+
+| rmap error code | `next` |
+|---|---|
+| `busy` | `another rmap command holds the ledger, so rerun when it ends` |
+| `roadmap-not-found` | `check the roadmap name in .kogworks/factory.knv, then rerun` |
+| any other code | `read the rmap error message above and fix its cause, then rerun` |
+
+An rmap failure that holds no error code, such as output that is not JSON, reads `fix the error above, then rerun`.
+
 Under `changes`:
 
 | Label | Value |
@@ -268,25 +279,25 @@ The controller sends the notice to the manager first, then prints this `waiting`
 
 The line prints even when a `changes` line for the same item printed just before.
 
-When the stall time passes and the action still waits, the controller sends the notice again and prints the same line again with the wait in the sub-line. `<n>` is the whole minutes since the controller first saw the action.
+When the stall time passes after the last notice that `rmap next` shows and the action still waits, the controller sends the notice again and prints the same line again with the notice number in the sub-line. `<n>` is the number of the notice just sent: the count in `rmap next` plus one.
 
 | Label | Value on a repeat |
 |---|---|
-| `manager` | the action in words, then `· waiting <n>m`, then `· message sent again to <manager session>` when the send succeeded, or `· message not delivered to <manager session>` when it did not |
-| `user` | the command, then `· waiting <n>m` |
+| `manager` | the action in words, then `· notice <n>`, then `· message sent again to <manager session>` when the send succeeded, or `· message not delivered to <manager session>` when it did not |
+| `user` | the command, then `· notice <n>` |
 
 ```
 04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
           ╰─ manager      send fixes · message sent to kw-manager
 04:27:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
-          ╰─ manager      send fixes · waiting 15m · message sent again to kw-manager
+          ╰─ manager      send fixes · notice 2 · message sent again to kw-manager
 ```
 
 A repeat that the manager did not get:
 
 ```
 04:27:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
-          ╰─ manager      send fixes · waiting 15m · message not delivered to kw-manager
+          ╰─ manager      send fixes · notice 2 · message not delivered to kw-manager
 ```
 
 A notice for the user that the manager did not get, first and on a repeat:
@@ -296,11 +307,11 @@ A notice for the user that the manager did not get, first and on a repeat:
           ├─ user         rmap decision show rm-4ea7
           ╰─ manager      message not delivered to kw-manager
 05:55:12  rm-4ea7  raise ✓ decide ▸          waiting      Nitpicks never block a review, and the manager triages each
-          ├─ user         rmap decision show rm-4ea7 · waiting 15m
+          ├─ user         rmap decision show rm-4ea7 · notice 2
           ╰─ manager      message not delivered to kw-manager
 ```
 
-A send that is not delivered is tried again on the next pass. That retry prints nothing unless it is also a stall repeat. The text sent to the manager does not change.
+The controller records a notice with `rmap item notify` or `rmap decision notify --notice` only after the send succeeds. A send that is not delivered is recorded nowhere, so the controller tries it again on the next pass and prints the line again. When the notify command fails after a sent notice, the line carries an `error` sub-line with the command, its exit code and its error, and the controller stops as for any other failed rmap write.
 
 For a decision, the ID column holds the decision's ID and the title is the decision's title. The track shows `raise ▸ decide ○` while the manager must put the decision to the owner, and `raise ✓ decide ▸` while the owner must settle it:
 
@@ -420,6 +431,19 @@ Failures:
           ╰─ next         check the roadmap name in .kogworks/factory.knv, then rerun
 ```
 
+## Retrying line
+
+When an rmap command fails with the error code `busy` during a pass, the controller prints the retrying line and skips the rest of the pass. It runs the next pass after `--poll` seconds, also under `--once`. The `next` sub-line counts the busy passes of that command in a row:
+
+```
+09:01:12  controller  rmap next retrying
+          ├─ error        {"error":{"code":"busy","message":"database is locked"},"schema_version":4}
+          ├─ exit 3       rmap next --roadmap factory-mvp --json
+          ╰─ next         another rmap command holds the ledger, so the controller tries again next pass (busy pass 1 of 3)
+```
+
+A busy failure of another command starts the count at 1. A pass that completes resets the count. When the same command fails with `busy` on the third pass in a row, the controller prints the failure line with the `busy` hint, sends the manager its notice and stops. A busy failure at start, before the first pass, stops the controller.
+
 ## Alive line
 
 The controller prints the alive line when 5 minutes pass with no other line. It prints it again after every further 5 quiet minutes. The time is measured from the last line printed, and the check also runs while the controller waits for a merge.
@@ -524,6 +548,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 | `<max>` in `<n>/<max> active` | `rmap list --json`, field `max_active` of the roadmap |
 | Status, kind and title on a `waiting` line for a notice | `rmap next --roadmap <name> --json`, fields `status`, `kind` and `title` of the item's line |
 | ID, title and track on a `waiting` line for a decision | `rmap next --roadmap <name> --json`, fields `decision` and `title` of the decision's line, and `actor` of its action |
+| Notice number on a repeated `waiting` line | `rmap next --roadmap <name> --json`, fields `notices[].kind`, `notices[].count` and `notices[].notified_at` of the line |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
 | Minutes of a running item in the alive line and the stop block | the `at` time of the event that set its status, against the wall clock |
 | Failures | the controller's own errors |
