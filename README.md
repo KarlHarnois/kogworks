@@ -69,8 +69,8 @@ When 5 minutes pass with no other line, the controller prints a line that says n
 
 ```
 16:22:57  controller  no change for 5m
-          ├─ running      rm-4b4f fixing 7m · rm-e06e fixing 8m · rm-bfd7 building 7m · rm-dfeb building 5m
-          ╰─ merged       2 since 16:11
+          ├─ running  rm-4b4f fixing 7m · rm-e06e fixing 8m · rm-bfd7 building 7m · rm-dfeb building 5m
+          ╰─ merged   2 since 16:11
 ```
 
 ## Session cleanup
