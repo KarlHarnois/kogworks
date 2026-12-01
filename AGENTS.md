@@ -31,6 +31,8 @@ knave test
 
 `knave task check-file-lengths` fails when a `.knv` file under `src/` passes 150 lines, unless `tasks/file-lengths-baseline.txt` lists the file with a count it does not pass. NEVER add a file to the baseline or raise its count. When you split a listed file to 150 lines or fewer, delete its line from the baseline. When you delete or rename a listed file, delete its line from the baseline. When you shorten a listed file that still passes 150 lines, lower its count to the new line count.
 
+**A file that reaches 150 lines has more than one responsibility or leaks its internal details to its callers, so treat it as a design problem, not a space problem.** Step back, then extract each responsibility that does not belong into its own module, or hide the leaked details behind its interface.
+
 **After `knave build`, `knave task sync-readme-help` rewrites the Usage section of `README.md` from `kogworks --help`.** If the task changes `README.md`, commit `README.md` with your change. NEVER edit the Usage section by hand: the `Kogworks` workflow fails when the section differs from the help output.
 
 ## Architecture
@@ -61,6 +63,25 @@ knave test
 ## Controller actions
 
 **When you add a controller action, add one entry for the action to the `actions` table in `tests/controller-convergence-test.knv`.** The test stops the controller after each command of the action. It then checks that the next start converges.
+
+## Tests
+
+**A test factory is a function in `tests/support/factories/` that returns one record or one rmap JSON document with default values.**
+
+**Build a record or an rmap JSON document in a test only through its test factory.** Change a field with `assoc` on the factory's result. The test factories cover two kinds of value:
+
+- every record that tests build in two or more files
+- every rmap JSON document that a test writes by hand and feeds to the fake rmap or to a parser
+
+**If a test builds a record in a second file and the record has no test factory, add one.**
+
+**If rmap output gains a field or a record gains a field, add the field to its test factory.** NEVER add the field to each test.
+
+**Set every value that a test asserts on, even when the factory default holds that value.**
+
+**If a test feeds a malformed or partial rmap document to a parser, the test MAY hold that text inline.**
+
+**Keep captured rmap output in `tests/fixtures/rmap/` as a snapshot file.** Capture each snapshot from a scratch ledger. NEVER capture a snapshot from the ledger of this repository.
 
 ## State
 
