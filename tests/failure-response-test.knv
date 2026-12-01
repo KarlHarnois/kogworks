@@ -1,0 +1,105 @@
+(use support/factories/failures a-failure-report
+                                a-session-start-failure
+                                an-action-failure)
+
+(use controller/failure build-merge-error command-effect
+                        controller-error)
+
+(use controller/failure-response failure-response
+                                 manager-notice reach
+                                 reread-response
+                                 respond-after-reread
+                                 respond-to-failure)
+
+(use controller/json parse-json)
+(use controller/logged-failure build-merge-error->failure)
+(use controller/pass-failures ->pass-stop)
+
+(use controller/rules ->item-action action-kind
+                      parse-next-response)
+
+(def refusal-exit 1)
+
+(defn fixture-lines (name)
+  (unwrap-ok (parse-next-response (ref (unwrap-ok (parse-json (as-str (fixture-text
+                                                                        name))))))))
+
+(defn fixture-text (name)
+  (str (trim (as-str (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/refusal/merge/"
+                                                    name))))))))
+
+(defn merge-action ()
+  (->item-action :item (fixture-text "id")
+                 :kind action-kind/merge))
+
+(defn start-failed-report ()
+  (assoc (a-failure-report)
+         :error (controller-error/start-failed (assoc (a-session-start-failure)
+                                                      :session (str "build-rm-0001")))))
+
+(defn advance-refusal-report ()
+  (assoc (a-failure-report)
+         :error (controller-error/command-failed
+                  (assoc (an-action-failure)
+                         :effect command-effect/ledger-change
+                         :action (str "merge")
+                         :item (some (str "rm-0009"))
+                         :command (str "rmap item advance rm-0009 merging")
+                         :code refusal-exit
+                         :detail (fixture-text "refusal.err")))))
+
+(defn fixing-report ()
+  (assoc (a-failure-report)
+         :error (build-merge-error->failure (fixing-cause))))
+
+(defn fixing-cause ()
+  (build-merge-error/item-fixing (str "rm-0009") (str "#7")))
+
+(defn head-changed-cause ()
+  (build-merge-error/head-changed (str "rm-0009")
+                                  (str "#7")
+                                  (str "aaaaaaa")
+                                  (str "bbbbbbb")))
+
+(deftest a-failed-start-skips-and-tells-the-manager-the-first-time
+  (assert (= (respond-to-failure (ref (start-failed-report))
+                                 (ref (vec)))
+             (failure-response/skip-start (str "build-rm-0001")
+                                          manager-notice/tell))))
+
+(deftest a-failed-start-skips-without-telling-the-manager-again
+  (assert (= (respond-to-failure (ref (start-failed-report))
+                                 (ref (vec (str "build-rm-0001"))))
+             (failure-response/skip-start (str "build-rm-0001")
+                                          manager-notice/already-told))))
+
+(deftest a-stale-read-rereads-rmap-next
+  (assert (= (respond-to-failure (ref (advance-refusal-report))
+                                 (ref (vec)))
+             failure-response/recheck)))
+
+(deftest a-one-build-merge-failure-keeps-the-pass-running
+  (assert (= (respond-to-failure (ref (assoc (a-failure-report)
+                                             :error (build-merge-error->failure
+                                                      (head-changed-cause))))
+                                 (ref (vec)))
+             (failure-response/finish (reach/kept (head-changed-cause))))))
+
+(deftest any-other-failure-stops-the-pass
+  (assert (= (respond-to-failure (ref (a-failure-report))
+                                 (ref (vec)))
+             (failure-response/finish (reach/stopped (->pass-stop
+                                                       :held (vec)
+                                                       :failure (clone (:error (a-failure-report)))))))))
+
+(deftest a-stale-action-still-listed-after-the-reread-is-kept-or-stops
+  (assert (= (respond-after-reread (ref (fixing-report))
+                                   (ref (merge-action))
+                                   (ref (fixture-lines "next-before.json")))
+             (reread-response/finish (reach/kept (fixing-cause))))))
+
+(deftest a-stale-action-gone-after-the-reread-is-dropped
+  (assert (= (respond-after-reread (ref (fixing-report))
+                                   (ref (merge-action))
+                                   (ref (fixture-lines "next-after.json")))
+             reread-response/dropped)))
