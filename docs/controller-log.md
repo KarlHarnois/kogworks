@@ -149,7 +149,6 @@ The status is at most 11 characters, except `approval carried`. It carries no SH
 | `new head` | build | a new head is recorded during a review | yellow |
 | `approval carried` | build | rmap carries the approved head's verdicts to a new head that only merges the base cleanly | green |
 | `abandoned` | build | a review session ends with no verdict | yellow |
-| `waiting` | build | the build reaches the design-review limit and the controller raises a decision for the owner | yellow |
 | `waiting` | any | the controller starts a worker or reviewer session that ringleader does not list | yellow |
 | `waiting` | any | an action of the item first waits on the manager or the user, or still waits when the stall time passes | yellow |
 | `merging` | build | the item moves to `merging` | gray |
@@ -321,17 +320,11 @@ The track follows the item's status in `rmap`:
 | `merging` | build and review done, merge active |
 | `reported` | write done and accept active |
 
-Under `waiting` for a build that reaches the design-review limit:
-
-| Label | Value |
-|---|---|
-| `decision` | the decision, the count of design reviews that asked for changes since the latest design approval, and the design-review limit |
-| `reviewer` | the latest design review that asked for changes, with its head |
+A build that rmap holds at a design-review stop shows the `waiting` line for the user, as `rmap next` lists it:
 
 ```
-15:12:40  rm-2f77  build ✓ review ✓ merge ○  waiting      Stop the design rounds
-          ├─ decision     rm-0b5d for the owner: 3 design reviews asked for changes, the limit is 3
-          ╰─ reviewer     design-rm-2f77-3333333 at 3333333, the latest design review that asked for changes
+15:12:40  rm-2f77  build ✓ review ▸ merge ○  waiting      Stop the design rounds
+          ╰─ user         rmap item show rm-2f77
 ```
 
 When the controller starts a missing session, the `waiting` line carries one `worker` or `reviewer` sub-line:
