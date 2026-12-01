@@ -2,10 +2,9 @@
   "Fails on an import cycle in src/, and on a pure module that imports a module with effects outside the baseline.")
 
 (use imports/import-finding import-finding import-findings)
-
-(use imports/import-rules error->message import-error
-                          text->import-rules)
-
+(use imports/collection appended)
+(use imports/import-error error->message import-error)
+(use imports/import-rules text->import-rules)
 (use imports/module-import text->module-imports)
 
 (def source-directory "src/")
@@ -20,18 +19,26 @@
   :name string
   :text string)
 
+(defenum check-error
+  (unreadable string string)
+  (unreadable-tree string string)
+  (invalid-rules import-error))
+
 (deftask check-imports ()
   "Fails on an import cycle in src/, or on a pure module that imports a module with effects."
   (match (judge-imports)
     ((ok found) (report (ref found)))
-    ((err failure) (eprintln (error->message failure)) (exit 1))))
+    ((err failure)
+     (eprintln (check-error->message failure))
+     (exit 1))))
 
 (type judge-imports
   (fn ()
-    (result (vec import-finding) import-error)))
+    (result (vec import-finding) check-error)))
 
 (defn judge-imports ()
-  (let-try (sources (read-sources (knave-files-under source-directory))
+  (let-try (paths (source-paths)
+            sources (read-sources paths)
             effect-text (read-file effect-modules-path)
             baseline-text (read-file baseline-path)
             rules (text->import-rules (as-str effect-text)
@@ -39,6 +46,23 @@
     (ok (import-findings (module-names (ref sources))
                          (all-imports (ref sources))
                          rules))))
+
+(defn check-error->message (failure)
+  (match failure
+    ((unreadable path cause)
+     (str "cannot read " path ": " cause))
+    ((unreadable-tree directory cause)
+     (str "cannot list the modules under " directory ": " cause))
+    ((invalid-rules cause) (error->message cause))))
+
+(type source-paths
+  (fn ()
+    (result (vec string) check-error)))
+
+(defn source-paths ()
+  (map-err (knave-files-under source-directory)
+    (fn (cause)
+      (check-error/unreadable-tree (str source-directory) cause))))
 
 (defn module-names (sources)
   (collect (map (iter sources)
@@ -55,7 +79,7 @@
 
 (type read-sources
   (fn ((vec string))
-    (result (vec source-module) import-error)))
+    (result (vec source-module) check-error)))
 
 (defn read-sources (paths)
   (loop (index 0
@@ -67,7 +91,7 @@
 
 (type read-source
   (fn ((ref str))
-    (result source-module import-error)))
+    (result source-module check-error)))
 
 (defn read-source (path)
   (let-try (text (read-file path))
@@ -80,12 +104,12 @@
 
 (type read-file
   (fn ((ref str))
-    (result string import-error)))
+    (result string check-error)))
 
 (defn read-file (path)
   (map-err (slurp path)
     (fn (cause)
-      (import-error/unreadable (str path) (str cause)))))
+      (check-error/unreadable (str path) (str cause)))))
 
 (defn report (found)
   (if (empty? found)
@@ -126,30 +150,32 @@
           ", which is no module in " source-directory))))
 
 (type knave-files-under
-  (fn ((ref str)) (vec string)))
+  (fn ((ref str))
+    (result (vec string) string)))
 
 (def knave-files-under
   (rust "{{
-  fn walk(path: &std::path::Path, found: &mut Vec<String>) {{
-    let Ok(entries) = std::fs::read_dir(path) else {{
-      return;
-    }};
-    for entry in entries.flatten() {{
-      let path = entry.path();
+  fn walk(path: &std::path::Path, found: &mut Vec<String>) -> Result<(), String> {{
+    let entries = std::fs::read_dir(path)
+      .map_err(|error| format!(\"{{}}: {{}}\", path.display(), error))?;
+    for entry in entries {{
+      let path = entry
+        .map_err(|error| format!(\"{{}}: {{}}\", path.display(), error))?
+        .path();
       if path.is_dir() {{
-        walk(&path, found);
+        walk(&path, found)?;
       }} else if path.extension().is_some_and(|extension| extension == \"knv\") {{
         found.push(path.display().to_string());
       }}
     }}
+    Ok(())
   }}
 
   let mut found = Vec::new();
-  walk(std::path::Path::new({0}), &mut found);
-  found.sort();
-  found
+  walk(std::path::Path::new({0}), &mut found).map(|()| {{
+    found.sort();
+    found
+  }})
 }}"
-    (fn ((ref str)) (vec string))))
-
-(defn appended (items item)
-  (let (all items) (push! all item) all))
+    (fn ((ref str))
+      (result (vec string) string))))
