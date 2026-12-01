@@ -78,7 +78,7 @@
                              merge-target)
 
 (use controller/merge-time read-clock)
-(use controller/notice ->notice-clock notice)
+(use controller/notice ->notice-clock)
 
 (use controller/notice-delivery ->notice-route notice-route
                                 send-notices)
@@ -152,7 +152,6 @@
 
 (defstruct pass-progress
   :outcome pass-outcome
-  :notices (vec notice)
   :watch session-watch
   :items (vec log-item)
   :marks pass-marks)
@@ -193,7 +192,6 @@
   :remote (option string))
 
 (defstruct run-state
-  :notices (vec notice)
   :watch session-watch
   :progress log-progress
   :roadmap-scope roadmap-scope
@@ -237,7 +235,6 @@
   (signalled stop-signal))
 
 (defstruct pass-carry
-  :notices (vec notice)
   :watch session-watch)
 
 (defenum halt-events
@@ -445,7 +442,6 @@
                                     load))
         (run-controller-loop repo config settings mode
                              (->run-state
-                               :notices (vec)
                                :watch (->session-watch :checked-at none
                                                        :watched (vec)
                                                        :cleanup (fresh-cleanup-memory)
@@ -529,7 +525,6 @@
   (let (mark (print-retrying (:remote settings)
                              (ref (:retry plan)))
         printed (assoc state
-                       :notices (clone (:notices (:carry plan)))
                        :watch (clone (:watch (:carry plan)))
                        :busy (some (clone (:streak (:retry plan))))
                        :quiet (quiet-after-line (clone (:quiet state))
@@ -624,11 +619,9 @@
     ((err failure)
      (err (failure-halt (->failure-report :manager (configured-manager config)
                                           :error failure)
-                        (->pass-carry :notices (clone (:notices progress))
-                                      :watch (clone (:watch progress))))))
+                        (->pass-carry :watch (clone (:watch progress))))))
     ((ok printed)
-     (ok (->run-state :notices (clone (:notices progress))
-                      :watch (clone (:watch progress))
+     (ok (->run-state :watch (clone (:watch progress))
                       :progress (clone (:progress printed))
                       :roadmap-scope (clone (:roadmap-scope state))
                       :busy none
@@ -738,9 +731,7 @@
             watch (checked-step
                     (pass-sessions repo config settings (:watch state) lines)
                     state))
-    (checked-halt (run-pass-from repo config settings
-                                 (:notices state)
-                                 lines merged watch))))
+    (checked-halt (run-pass-from repo config settings lines merged watch))))
 
 (type pass-sessions
   (fn ((ref str)
@@ -852,8 +843,7 @@
     (none (pass-halt/failed report carry))))
 
 (defn state-carry (state)
-  (->pass-carry :notices (clone (:notices state))
-                :watch (clone (:watch state))))
+  (->pass-carry :watch (clone (:watch state))))
 
 (defn pass-merges (repo config settings)
   (map-err (check-merges repo config
@@ -886,32 +876,40 @@
   (fn ((ref str)
        (ref factory-config)
        (ref controller-settings)
-       (ref (vec notice))
        (ref (vec next-line))
        (ref merge-pass)
        checked-sessions)
     (result pass-progress pass-halt)))
 
-(defn run-pass-from (repo config settings notices lines merged checked)
+(defn run-pass-from (repo config settings lines merged checked)
   (let-try (now (map-err (pass-clock config)
-                  (fn (report)
-                    (pass-halt/failed report
-                                      (->pass-carry :notices (clone notices)
-                                                    :watch (clone (:watch checked)))))))
-    (let (sent (send-notices (notice-route-of repo config settings)
-                             notices lines)
-          manager (configured-manager config)
+                  (fn (report) (failed-with-carry report checked)))
+            sent (map-err (pass-notices repo config settings lines now)
+                   (fn (report) (failed-with-carry report checked))))
+    (let (manager (configured-manager config)
           delivered (deliver-due-notices repo config settings lines now))
-      (with-notices
-        (with-earlier-items (sent-back-output merged)
-                            (continue-from-next
-                              repo config manager settings
-                              (start-guard-of repo config settings checked)
-                              lines
-                              (clone (:skip-ids merged))))
-        (assoc sent
-               :last-line (later-line (clone (:last-line sent)) delivered))
-        checked))))
+      (with-notices (with-earlier-items
+                      (sent-back-output merged)
+                      (continue-from-next
+                        repo config manager settings
+                        (start-guard-of repo config settings checked)
+                        lines
+                        (clone (:skip-ids merged))))
+                    (later-line sent delivered)
+                    checked))))
+
+(defn failed-with-carry (report checked)
+  (pass-halt/failed report (checked-carry checked)))
+
+(defn checked-carry (checked)
+  (->pass-carry :watch (clone (:watch checked))))
+
+(defn pass-notices (repo config settings lines now)
+  (map-err (send-notices (ref (notice-route-of repo config settings now))
+                         lines)
+           (fn (failure)
+             (->failure-report :manager (configured-manager config)
+                               :error failure))))
 
 (defn pass-clock (config)
   (map-err (read-clock)
@@ -943,34 +941,32 @@
 (type notice-route-of
   (fn ((ref str)
        (ref factory-config)
-       (ref controller-settings))
+       (ref controller-settings)
+       int)
     notice-route))
 
-(defn notice-route-of (repo config settings)
+(defn notice-route-of (repo config settings now)
   (->notice-route :repo (str repo)
                   :manager (clone (:manager config))
                   :runner (:runner config)
                   :remote (clone (:remote settings))
-                  :clock (->notice-clock :now (elapsed-seconds settings)
+                  :clock (->notice-clock :now now
                                          :stall (:stall-seconds settings))))
 
-(defn with-notices (outcome sent checked)
+(defn with-notices (outcome notice-line checked)
   (match outcome
     ((ok actions)
      (ok (->pass-progress :outcome (clone (:outcome actions))
-                          :notices (clone (:notices sent))
                           :watch (with-start-notes (clone (:watch checked))
                                                    (:start-notes actions))
                           :items (clone (:items actions))
                           :marks (->pass-marks
                                    :session-line (clone (:last-line checked))
-                                   :notice-line (clone (:last-line sent))
+                                   :notice-line notice-line
                                    :action-line (clone (:last-line actions))
                                    :event-line last-line/silent))))
     ((err report)
-     (err (pass-halt/failed (clone report)
-                            (->pass-carry :notices (clone (:notices sent))
-                                          :watch (clone (:watch checked))))))))
+     (err (pass-halt/failed (clone report) (checked-carry checked))))))
 
 (type start-guard-of
   (fn ((ref str)
