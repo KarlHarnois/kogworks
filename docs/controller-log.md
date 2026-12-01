@@ -175,6 +175,8 @@ The controller merges a pull request itself and never arms GitHub auto-merge. Th
 - Any other merge state: the controller prints nothing and reads the pull request again on the next pass. A running check and an unknown state each wait this way.
 - A merge that GitHub refuses as not mergeable yet waits for the next pass too.
 
+Before it moves a build to `merging`, the controller reads the item with `rmap item show`. When the item is in `fixing`, the controller reads `rmap next` again. When rmap no longer lists the merge, the controller drops it with no line and no message to the manager. When rmap still lists the merge, the failure prints as `refused` with the error `merge: <item>: rmap lists merge, but the item is fixing; PR <n> was not merged`, and it keeps the controller running as the merge failures below describe.
+
 The controller merges at most one pull request in a pass, because each merge moves the base branch. A build in `merging` for longer than `--merge-timeout` fails as `timed out`.
 
 The controller also reads the pull request's mergeable state, before it moves a build to `merging` and on each pass for each build in `merging`. The mergeable state `CONFLICTING` comes before the merge timeout:
