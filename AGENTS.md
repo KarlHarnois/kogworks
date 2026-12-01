@@ -64,6 +64,23 @@ knave test
 
 **When you add a controller action, add one entry for the action to the `actions` table in `tests/controller-convergence-test.knv`.** The test stops the controller after each command of the action. It then checks that the next start converges.
 
+## Tests
+
+**A test factory is a function in `tests/support/factories/` that returns one record or one rmap JSON document with default values.**
+
+**Build a record or an rmap JSON document in a test only through its test factory.** Change a field with `assoc` on the factory's result. The test factories cover two kinds of value:
+
+- every record that tests build in two or more files
+- every rmap JSON document that a test feeds to the fake rmap or to a parser
+
+**If a test builds a record in a second file and the record has no test factory, add one.**
+
+**If rmap output gains a field or a record gains a field, add the field to its test factory.** NEVER add the field to each test.
+
+**Set every value that a test asserts on, even when the factory default holds that value.**
+
+**If a test feeds a malformed or partial rmap document to a parser, the test MAY hold that text inline.**
+
 ## State
 
 **rmap is the single source of truth for roadmap state.** Roadmap state is every record in this list:
