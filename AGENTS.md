@@ -46,9 +46,9 @@ knave test
 - Pure modules hold the decisions.
 - Keep commands, files and the clock at the edges, behind the existing ports.
 - A pure module NEVER imports a module with effects.
-- A function takes only the data it uses.
 - NEVER store a struct field that other fields of the struct can compute.
 - Test a pure module without fakes.
+- PREFER a few shared data types that many functions operate on OVER a new type for each concept. NEVER add a type only to narrow what one function receives.
 
 **A module with effects is a module that does any of these, directly or through a function it calls.** Every other module is pure.
 
