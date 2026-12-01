@@ -432,14 +432,14 @@ Failures:
           ├─ exit 1       ringleader new --name review-rm-77c0-a81f0c2 --repo . --agent claude --prompt <filled brief>
           ├─ cleanup      rmap session end review-rm-77c0-a81f0c2 --reason abandoned
           ├─ manager      message sent to kw-manager
-          ╰─ next         fix the error above, then rerun
+          ╰─ next         the controller ended the session in rmap and told the manager
 
 14:40:22  rm-9a01  build ↺ review ○ merge ○  failed       Show a heartbeat line while the controller waits on long bu…
           ├─ error        agent "opencode" is not installed
           ├─ exit 127     ringleader new --name build-rm-9a01 --repo . --agent opencode --prompt <filled brief>
           ├─ cleanup      rmap session end build-rm-9a01 --reason abandoned
           ├─ manager      message sent to kw-manager
-          ╰─ next         fix the error above, then rerun
+          ╰─ next         the controller ended the session in rmap and told the manager
 
 14:02:12  controller  rmap next failed
           ├─ error        roadmap "factory-mvp" not found
@@ -489,7 +489,7 @@ When the controller stops, it prints the stop line with the counts of merged, ac
 
 `failed` counts every merge failure of the run, whether or not it stopped the controller, and the failure that stopped it.
 
-A stop by SIGINT or SIGTERM shows the stop line alone. The stop block has no failure block and counts no failed item for the signal. It still counts the merge failures that kept the controller running. If standard error is a terminal, the controller first prints a line break. The stop line then starts at the first column, below the `^C` that the terminal echoes. The controller exits with 130 for SIGINT and 143 for SIGTERM.
+A stop by SIGINT or SIGTERM shows the stop line alone. The stop block has no failure block and counts no failed item for the signal. It still counts the merge failures that kept the controller running, and the merge failures that the interrupted pass found, with no message to the manager and no failure block for them. If standard error is a terminal, the controller first prints a line break. The stop line then starts at the first column, below the `^C` that the terminal echoes. The controller exits with 130 for SIGINT and 143 for SIGTERM.
 
 ## Color
 
