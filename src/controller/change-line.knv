@@ -1,0 +1,144 @@
+(module
+  "Builds the log line that one lifecycle change of an item shows.")
+
+(use controller/events advanced-status closed-status
+                       lifecycle-change reported-status
+                       review-verdict)
+
+(use controller/hand-back-record hand-back-reason->text)
+
+(use controller/lifecycle-track accepted-track carried-track
+                                changes-track claim-track
+                                fixing-track merged-track
+                                merging-track
+                                review-reset-track
+                                review-track)
+
+(use controller/log ->item-line log-status stage-state
+                    sub-line track)
+
+(use controller/log-lines short-head)
+(use controller/merge-approval merge-approval)
+(use controller/open-reviews review-session)
+(use controller/rules item-kind)
+
+(export event-line)
+
+(defn event-line (time last-review fixing-round session change log-item)
+  (match change
+    ((claimed item) (claim-line time log-item))
+    ((reported item status)
+     (reported-line time status log-item))
+    ((review-started item _session) (review-line time log-item))
+    ((reviewed item verdict _mark)
+     (reviewed-line time verdict log-item))
+    ((advanced item status)
+     (advanced-line time last-review fixing-round status
+                    log-item))
+    ((head-recorded item) (head-line time session log-item))
+    ((approval-carried _item carry)
+     (carried-line time carry log-item))
+    ((abandoned item _session) (abandoned-line time log-item))
+    ((closed item status) (closed-line time status log-item))
+    ((judged _) none)))
+
+(defn claim-line (time log-item)
+  (some (item-line-of time log-item
+                      (claim-track (:kind log-item))
+                      (claim-status (:kind log-item)))))
+
+(defn reported-line (time status log-item)
+  (match status
+    (reported-status/reported (some (item-line-of
+                                      time log-item
+                                      (track/write-track stage-state/done
+                                                         stage-state/active)
+                                      log-status/reported)))
+    (reported-status/in-review none)))
+
+(defn review-line (time log-item)
+  (some (item-line-of time log-item
+                      (review-track)
+                      (review-status log-item))))
+
+(defn reviewed-line (time verdict log-item)
+  (match verdict
+    (review-verdict/changes (some (item-line-of time
+                                                log-item
+                                                (changes-track)
+                                                log-status/changes)))
+    (approve none)))
+
+(defn advanced-line (time last-review fixing-round status log-item)
+  (match status
+    (advanced-status/fixing
+      (some (assoc (item-line-of time log-item
+                                 (fixing-track last-review)
+                                 (log-status/fixing fixing-round))
+                   :sub-lines (hand-back-sub-lines log-item))))
+    (merging (some (item-line-of time log-item
+                                 (merging-track)
+                                 log-status/merging)))))
+
+(defn hand-back-sub-lines (log-item)
+  (match (:hand-back log-item)
+    (none (vec))
+    ((some back)
+     (vec (sub-line/error (hand-back-reason->text (:reason back)))
+          (sub-line/worker (str "message sent to " (:session back)))))))
+
+(defn head-line (time session log-item)
+  (match session
+    (review-session/active (some (item-line-of time log-item
+                                               (review-reset-track)
+                                               log-status/new-head)))
+    (inactive none)))
+
+(defn carried-line (time carry log-item)
+  (some (assoc (item-line-of time log-item
+                             (carried-track)
+                             log-status/approval-carried)
+               :sub-lines (vec (sub-line/carried (str (short-head (:from carry))
+                                                      " to "
+                                                      (short-head (:to carry))))))))
+
+(defn abandoned-line (time log-item)
+  (some (item-line-of time log-item
+                      (review-reset-track)
+                      log-status/abandoned)))
+
+(defn closed-line (time status log-item)
+  (match status
+    (closed-status/merged (some (item-line-of time log-item
+                                              (merged-track)
+                                              (merged-status log-item))))
+    (accepted (some (item-line-of time log-item
+                                  (accepted-track)
+                                  log-status/accepted)))
+    (other none)))
+
+(defn item-line-of (time log-item track status)
+  (->item-line :time (str time)
+               :id (clone (:id log-item))
+               :track track
+               :status status
+               :title (clone (:title log-item))
+               :sub-lines (vec)))
+
+(defn claim-status (kind)
+  (match kind
+    (build log-status/building)
+    (research log-status/researching)
+    (design log-status/designing)
+    (_ log-status/working)))
+
+(defn review-status (log-item)
+  (match (:approval log-item)
+    (merge-approval/approved log-status/verifying)
+    (merge-approval/not-approved log-status/reviewing)))
+
+(defn merged-status (log-item)
+  (match (:pull-request log-item)
+    (none (log-status/merged none))
+    ((some summary)
+     (log-status/merged (some (:number summary))))))
