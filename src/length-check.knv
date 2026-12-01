@@ -1,124 +1,109 @@
 (module
   "Judges the line count of each .knv file under src/ against the line limit and the baseline of files that already pass it.")
 
-(export ->allowance ->file-length allowance error->message
-        file-length findings length-error length-finding
-        line-limit text->baseline)
+(use length-baseline allowance allowance-for appended)
 
-(def line-limit 150)
+(export ->file-length ->length-settings file-length
+        finding->message findings length-finding
+        length-settings)
 
 (defenum length-finding
   (unlisted file-length)
   (grown file-length allowance)
-  (shrunk file-length))
+  (shrunk file-length)
+  (missing allowance))
 
 (defstruct file-length
   :path string
   :lines int)
 
-(defstruct allowance
-  :path string
-  :lines int)
+(defstruct length-settings
+  :line-limit int
+  :baseline-path string)
 
-(defenum length-error
-  (unreadable string string)
-  (malformed-baseline string))
+(defn findings (lengths baseline settings)
+  (reduce (iter baseline) (findings-of-measured lengths baseline settings)
+    (fn (found allowance)
+      (with-missing found lengths allowance))))
 
-(defn findings (lengths baseline)
-  (reduce (iter (missing-files lengths baseline))
-          (findings-of-measured lengths baseline)
-          (fn (found missing)
-            (appended found (clone missing)))))
+(defn finding->message (finding settings)
+  (match finding
+    ((unlisted length)
+     (str (:path length)
+          ": "
+          (:lines length)
+          " lines, limit "
+          (:line-limit settings)))
+    ((grown length allowance)
+     (str (:path length)
+          ": "
+          (:lines length)
+          " lines, limit "
+          (:lines allowance)
+          " from "
+          (:baseline-path settings)))
+    ((shrunk length)
+     (str (:path length)
+          ": "
+          (:lines length)
+          " lines, limit "
+          (:line-limit settings)
+          ", so remove its line from "
+          (:baseline-path settings)))
+    ((missing allowance)
+     (str (:path allowance)
+          ": listed in "
+          (:baseline-path settings)
+          " but gone, so remove its line from "
+          (:baseline-path settings)))))
 
-(type text->baseline
-  (fn ((ref str))
-    (result (vec allowance) length-error)))
-
-(defn text->baseline (text)
-  (let (entries (collect (filter (lines text)
-                           (fn (line) (not (empty? (trim line)))))))
-    (loop (index 0
-           baseline (vec))
-      (if (>= index (len entries))
-        (ok baseline)
-        (let-try (allowance (line->allowance (at entries index)))
-          (recur (inc index) (appended baseline allowance)))))))
-
-(defn error->message (failure)
-  (match failure
-    ((unreadable path cause)
-     (str "cannot read " path ": " cause))
-    ((malformed-baseline line)
-     (str "a baseline line must be a path and a line count, got: "
-          line))))
-
-(type line->allowance
-  (fn ((ref str))
-    (result allowance length-error)))
-
-(defn line->allowance (line)
-  (let (parts (collect (filter (split (trim line) " ")
-                         (fn (part) (not (empty? part))))))
-    (if (= (len parts) 2)
-      (allowance-of-parts line (at parts 0) (at parts 1))
-      (err (length-error/malformed-baseline (str line))))))
-
-(defn allowance-of-parts (line path count-text)
-  (match (parse count-text)
-    ((ok lines)
-     (ok (->allowance :path (str path) :lines lines)))
-    ((err _) (err (length-error/malformed-baseline (str line))))))
-
-(defn findings-of-measured (lengths baseline)
+(defn findings-of-measured (lengths baseline settings)
   (reduce (iter lengths) (vec)
     (fn (found length)
-      (match (finding-of length baseline)
+      (match (finding-of length baseline settings)
         ((some finding) (appended found finding))
         (none found)))))
 
 (type finding-of
   (fn ((ref file-length)
-       (ref (vec allowance)))
+       (ref (vec allowance))
+       (ref length-settings))
     (option length-finding)))
 
-(defn finding-of (length baseline)
+(defn finding-of (length baseline settings)
   (match (allowance-for baseline (as-str (:path length)))
-    ((some allowance) (listed-finding length allowance))
-    (none (unlisted-finding length))))
+    ((some allowance)
+     (listed-finding length allowance settings))
+    (none (unlisted-finding length settings))))
 
-(type allowance-for
-  (fn ((ref (vec allowance)) (ref str))
-    (option (ref allowance))))
-
-(defn allowance-for (baseline path)
-  (find (iter baseline)
-    (fn (allowance)
-      (= (:path allowance) path))))
-
-(defn unlisted-finding (length)
-  (if (> (:lines length) line-limit)
+(defn unlisted-finding (length settings)
+  (if (> (:lines length) (:line-limit settings))
     (some (length-finding/unlisted (clone length)))
     none))
 
-(defn listed-finding (length allowance)
+(defn listed-finding (length allowance settings)
   (cond
     ((> (:lines length) (:lines allowance))
      (some (length-finding/grown (clone length) (clone allowance))))
-    ((<= (:lines length) line-limit)
+    ((<= (:lines length) (:line-limit settings))
      (some (length-finding/shrunk (clone length))))
     (else none)))
 
-(defn missing-files (lengths baseline)
-  (collect (map (filter (iter baseline)
-                  (fn (allowance)
-                    (not (measured? lengths (:path allowance)))))
-                (fn (allowance)
-                  (length-finding/shrunk (->file-length :path (clone (:path allowance))
-                                                        :lines 0))))))
+(type with-missing
+  (fn ((vec length-finding)
+       (ref (vec file-length))
+       (ref allowance))
+    (vec length-finding)))
+
+(defn with-missing (found lengths allowance)
+  (if (measured? lengths (as-str (:path allowance)))
+    found
+    (appended found (length-finding/missing (clone allowance)))))
+
+(type measured?
+  (fn ((ref (vec file-length)) (ref str))
+    bool))
 
 (defn measured? (lengths path)
   (any? (iter lengths)
     (fn (length) (= (:path length) path))))
-
-(defn appended (items item)
-  (let (all items) (push! all item) all))

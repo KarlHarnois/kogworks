@@ -1,29 +1,42 @@
 (module
   "Fails when a .knv file under src/ passes the line limit or its baseline count, so each module keeps to one concern.")
 
-(use length-check ->file-length error->message file-length
-                  findings length-error length-finding
-                  line-limit text->baseline)
+(use length-baseline appended error->message length-error
+                     text->baseline)
+
+(use length-check ->file-length ->length-settings
+                  file-length finding->message findings
+                  length-finding length-settings)
 
 (def source-directory "src")
 
-(def baseline-path "tasks/file-lengths-baseline.txt")
-
 (deftask check-file-lengths ()
   "Fails when a .knv file in src/ passes 150 lines or its baseline count."
-  (match (judge-files)
-    ((ok found) (report (ref found)))
-    ((err failure) (eprintln (error->message failure)) (exit 1))))
+  (let (settings (->length-settings :line-limit 150
+                                    :baseline-path (str "tasks/file-lengths-baseline.txt")))
+    (match (judge-files (ref settings))
+      ((ok found) (report (ref found) (ref settings)))
+      ((err failure) (eprintln (error->message failure)) (exit 1)))))
 
 (type judge-files
-  (fn ()
+  (fn ((ref length-settings))
     (result (vec length-finding) length-error)))
 
-(defn judge-files ()
-  (let-try (lengths (measure-files (knave-files-under source-directory))
-            baseline-text (read-file baseline-path)
+(defn judge-files (settings)
+  (let-try (paths (source-files)
+            lengths (measure-files paths)
+            baseline-text (read-file (as-str (:baseline-path settings)))
             baseline (text->baseline (as-str baseline-text)))
-    (ok (findings lengths baseline))))
+    (ok (findings lengths baseline settings))))
+
+(type source-files
+  (fn ()
+    (result (vec string) length-error)))
+
+(defn source-files ()
+  (map-err (knave-files-under source-directory)
+    (fn (cause)
+      (length-error/unreadable (str source-directory) cause))))
 
 (type measure-files
   (fn ((vec string))
@@ -50,71 +63,56 @@
     (fn (cause)
       (length-error/unreadable (str path) (str cause)))))
 
-(defn report (found)
+(defn report (found settings)
   (if (empty? found)
     (println "Each .knv file in " source-directory
-             "/ is within " line-limit
-             " lines or its count in " baseline-path ".")
-    (fail-with found)))
+             "/ is within "
+             (:line-limit settings)
+             " lines or its count in "
+             (:baseline-path settings)
+             ".")
+    (fail-with found settings)))
 
 (type fail-with
-  (fn ((ref (vec length-finding))) unit))
+  (fn ((ref (vec length-finding))
+       (ref length-settings))
+    unit))
 
-(defn fail-with (found)
+(defn fail-with (found settings)
   (eprintln "These .knv files break the line limit of "
-            line-limit
+            (:line-limit settings)
             ". Split each long one along a seam:")
   (for-each (iter found)
     (fn (finding)
-      (eprintln "  " (finding->message finding))))
+      (eprintln "  " (finding->message finding settings))))
   (exit 1))
 
-(defn finding->message (finding)
-  (match finding
-    ((unlisted length)
-     (str (:path length)
-          ": "
-          (:lines length)
-          " lines, limit " line-limit))
-    ((grown length allowance)
-     (str (:path length)
-          ": "
-          (:lines length)
-          " lines, limit "
-          (:lines allowance)
-          " from " baseline-path))
-    ((shrunk length)
-     (str (:path length)
-          ": "
-          (:lines length)
-          " lines, limit " line-limit
-          ", so remove its line from " baseline-path))))
-
 (type knave-files-under
-  (fn ((ref str)) (vec string)))
+  (fn ((ref str))
+    (result (vec string) string)))
 
 (def knave-files-under
   (rust "{{
-  fn walk(path: &std::path::Path, found: &mut Vec<String>) {{
-    let Ok(entries) = std::fs::read_dir(path) else {{
-      return;
-    }};
-    for entry in entries.flatten() {{
-      let path = entry.path();
+  fn walk(path: &std::path::Path, found: &mut Vec<String>) -> std::io::Result<()> {{
+    for entry in std::fs::read_dir(path)? {{
+      let path = entry?.path();
       if path.is_dir() {{
-        walk(&path, found);
+        walk(&path, found)?;
       }} else if path.extension().is_some_and(|extension| extension == \"knv\") {{
         found.push(path.display().to_string());
       }}
     }}
+    Ok(())
   }}
 
   let mut found = Vec::new();
-  walk(std::path::Path::new({0}), &mut found);
-  found.sort();
-  found
+  match walk(std::path::Path::new({0}), &mut found) {{
+    Ok(()) => {{
+      found.sort();
+      Ok(found)
+    }}
+    Err(failure) => Err(failure.to_string()),
+  }}
 }}"
-    (fn ((ref str)) (vec string))))
-
-(defn appended (items item)
-  (let (all items) (push! all item) all))
+    (fn ((ref str))
+      (result (vec string) string))))
