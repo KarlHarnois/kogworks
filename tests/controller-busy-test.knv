@@ -50,6 +50,34 @@
        "`rmap next --roadmap fake-roadmap --json` exited 3: "
        "{\"error\":{\"code\":\"busy\",\"message\":\"database is locked\"},\"schema_version\":4}\n"))
 
+(def merge-then-dispatch-next
+  (str "{\"next\":[{\"item\":\"rm-0009\",\"kind\":\"build\",\"status\":\"in_review\",\"title\":\"Fake item\",\"actions\":["
+       "{\"action\":\"merge\",\"actor\":\"controller\"}]}]}"))
+
+(def fixing-item
+  (str
+    "{\"item\":{\"id\":\"rm-0009\",\"title\":\"Merge the approved head\","
+    "\"kind\":\"build\",\"status\":\"fixing\","
+    "\"session\":{\"name\":\"build-rm-0009\",\"branch\":\"build-rm-0009\"}},"
+    "\"pull_request\":{\"number\":12,"
+    "\"head\":\"abcdef0123456789abcdef0123456789abcdef01\",\"approved\":true,"
+    "\"approval\":{\"head\":\"abcdef0123456789abcdef0123456789abcdef01\"}}}"))
+
+(def fixing-notice
+  "ringleader send fake-manager merge: rm-0009: rmap lists merge, but the item is fixing")
+
+(defn setup-fixing-then-busy-claim (name)
+  (let (root (str "target/knave/controller-tests/" name))
+    (let-try (busy (read-text busy-error)
+              _ (prepare-repo (as-str root))
+              _ (write-fakes (as-str root)
+                             (assoc (default-settings (clone merge-then-dispatch-next)
+                                                      (clone build-ready))
+                                    :item-json (clone fixing-item)
+                                    :claim-exit 3
+                                    :claim-error (str (trim (as-str busy))))))
+      (ok root))))
+
 (defn setup (name stop-after)
   (let (root (str "target/knave/controller-tests/" name))
     (let-try (_ (prepare-repo (as-str root))
@@ -81,6 +109,14 @@
   (run-controller (as-str (str root "/bin"))
                   (as-str (str root "/repo"))
                   (vec (str "--poll") (str "0"))))
+
+(defn run-with-limit (root limit)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll")
+                       (str "0")
+                       (str "--max-merge-failures")
+                       limit)))
 
 (defn sequence-text (root)
   (unwrap-ok (read-text (as-str (str root "/sequence")))))
@@ -174,3 +210,13 @@
       (assert (= (count-of (as-str (sequence-text root))
                            (as-str send-fixes-notice))
                  1)))))
+
+(deftest keeps-the-merge-failure-count-across-a-busy-retry
+  (let (root (unwrap-ok (setup-fixing-then-busy-claim "busy-after-kept-merge"))
+        output (unwrap-ok (run-with-limit root (str "1")))
+        text (stderr-text output))
+    (assert (= (exit-code output) 1))
+    (assert (= (count-of (as-str text) "retrying") 1))
+    (assert (= (count-of (as-str (sequence-text root)) fixing-notice)
+               2))
+    (assert (contains? text "· 3 failed ·"))))

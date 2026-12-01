@@ -34,9 +34,9 @@
 (use controller/kept-failure ->failure-route manager-session
                              report-plan send-to-manager)
 
-(use controller/pass-failures ->pass-stop held-failures
-                              pass-failures pass-stop
-                              pass-stop->failures
+(use controller/pass-failures ->pass-stop failure-plan
+                              held-failures pass-failures
+                              pass-stop pass-stop->failures
                               plan-failures)
 
 (use controller/factory factory-config read-factory
@@ -826,12 +826,19 @@
      (halted-by-stop repo config settings state stop carry))))
 
 (defn halted-by-stop (repo config settings state stop carry)
-  (match (settle-failures repo config settings state
-                          (pass-stop->failures stop)
-                          (clone carry))
-    ((err halted) halted)
-    ((ok next)
-     (halted-by config (clone (:failure stop)) next carry))))
+  (let (failures (pass-stop->failures stop))
+    (match (read-stop-signal)
+      ((some signal) (signalled-pass state (ref failures) signal))
+      (none (stopped-by-plan repo config settings state
+                             (plan-of settings state (ref failures))
+                             stop carry)))))
+
+(defn stopped-by-plan (repo config settings state plan stop carry)
+  (halted-by config
+             (unwrap-or (clone (:stop-failure plan))
+                        (clone (:failure stop)))
+             (reported-state repo config settings state (ref plan))
+             carry))
 
 (type settle-failures
   (fn ((ref str)
@@ -843,18 +850,48 @@
     (result run-state halted-pass)))
 
 (defn settle-failures (repo config settings state failures carry)
-  (let (plan (plan-failures (:counted-failures state)
-                            (:max-merge-failures settings)
-                            failures)
-        next (assoc (clone state) :counted-failures (:counted plan)))
-    (do
-      (report-plan (->failure-route :repo (str repo)
-                                    :remote (clone (:remote settings))
-                                    :manager (configured-manager config))
-                   (ref plan))
-      (match (clone (:stop-failure plan))
-        (none (ok next))
-        ((some failure) (err (halted-by config failure next carry)))))))
+  (match (read-stop-signal)
+    ((some signal) (err (signalled-pass state failures signal)))
+    (none (settled-plan repo config settings state
+                        (plan-of settings state failures)
+                        carry))))
+
+(defn settled-plan (repo config settings state plan carry)
+  (let (next (reported-state repo config settings state (ref plan)))
+    (match (clone (:stop-failure plan))
+      (none (ok next))
+      ((some failure) (err (halted-by config failure next carry))))))
+
+(defn plan-of (settings state failures)
+  (plan-failures (:counted-failures state)
+                 (:max-merge-failures settings)
+                 failures))
+
+(type reported-state
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref run-state)
+       (ref failure-plan))
+    run-state))
+
+(defn reported-state (repo config settings state plan)
+  (do
+    (report-plan (->failure-route :repo (str repo)
+                                  :remote (clone (:remote settings))
+                                  :manager (configured-manager config))
+                 plan)
+    (assoc (clone state) :counted-failures (:counted plan))))
+
+(type signalled-pass
+  (fn ((ref run-state) (ref pass-failures) stop-signal)
+    halted-pass))
+
+(defn signalled-pass (state failures signal)
+  (->halted-pass :halt (pass-halt/signalled signal)
+                 :state (assoc (clone state)
+                               :counted-failures (+ (:counted-failures state)
+                                                    (len (:held failures))))))
 
 (defn halted-by (config failure state carry)
   (->halted-pass :halt (failure-halt (->failure-report :manager (configured-manager
@@ -891,9 +928,9 @@
             watch (checked-step
                     (pass-sessions repo config settings (:watch state) lines)
                     state))
-    (unless-signalled (run-pass-from repo config settings
-                                     (:notices state)
-                                     lines merged watch))))
+    (run-pass-from repo config settings
+                   (:notices state)
+                   lines merged watch)))
 
 (type pass-sessions
   (fn ((ref str)
@@ -987,8 +1024,8 @@
     (none (ok (do)))))
 
 (defn checked-step (step state)
-  (unless-signalled (map-err step
-                      (fn (report) (report->break report state)))))
+  (signal-or-step (map-err step
+                    (fn (report) (report->break report state)))))
 
 (defn failure-halt (report carry)
   (match (read-stop-signal)
@@ -999,7 +1036,7 @@
   (->pass-carry :notices (clone (:notices state))
                 :watch (clone (:watch state))))
 
-(defn unless-signalled (step)
+(defn signal-or-step (step)
   (match (read-stop-signal)
     ((some signal) (err (pass-break/signalled signal)))
     (none step)))
