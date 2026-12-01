@@ -1,0 +1,109 @@
+(use brief/store save-brief)
+(use fixtures/controller-fixture read-text reset-dir)
+
+(def root "target/knave/brief-tests")
+
+(def session "build-rm-0001")
+
+(def repository-script
+  (str "set -e\n" "root=$1\n"
+       "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1\n"
+       "export GIT_AUTHOR_NAME=fake GIT_AUTHOR_EMAIL=fake@example.com\n"
+       "export GIT_COMMITTER_NAME=fake GIT_COMMITTER_EMAIL=fake@example.com\n"
+       "mkdir -p \"$root\"\n" "cd \"$root\"\n"
+       "git init -q -b main repo\n" "cd repo\n"
+       "git commit -q --allow-empty -m base\n"
+       "git worktree add -q ../worktree -b build-rm-0001\n"))
+
+(def run-shell
+  (rust "std::process::Command::new(\"sh\")
+      .arg(\"-c\")
+      .arg({0})
+      .arg(\"brief-fixture\")
+      .arg({1})
+      .output()
+      .map_err(|error| error.to_string())
+      .and_then(|output| if output.status.success() {{ Ok(()) }} else {{
+        Err(String::from_utf8_lossy(output.stderr.as_slice()).into_owned())
+      }})"
+    (fn ((ref str) (ref str))
+      (result unit string))))
+
+(def run-brief-in
+  (rust "(|| -> Result<std::process::Output, String> {{
+    let binary = std::fs::canonicalize(\"./target/knave/kogworks/kogworks\")
+      .map_err(|error| error.to_string())?;
+    std::process::Command::new(binary)
+      .arg(\"brief\")
+      .arg({1})
+      .current_dir({0})
+      .output()
+      .map_err(|error| error.to_string())
+  }})()"
+    (fn ((ref str) (ref str))
+      (result process-output string))))
+
+(def exit-code
+  (rust "{0}.status.code().map(i64::from).unwrap_or(-1)"
+    (fn ((ref process-output)) int)))
+
+(def stdout-text
+  (rust "String::from_utf8_lossy({0}.stdout.as_slice()).into_owned()"
+    (fn ((ref process-output)) string)))
+
+(def stderr-text
+  (rust "String::from_utf8_lossy({0}.stderr.as_slice()).into_owned()"
+    (fn ((ref process-output)) string)))
+
+(deftype process-output (rust "std::process::Output"))
+
+(defn prepare (name)
+  (let (directory (str root "/" name))
+    (let-try (_ (reset-dir (as-str directory))
+              _ (run-shell (as-str repository-script) (as-str directory)))
+      (ok directory))))
+
+(defn fixture-brief ()
+  (unwrap-ok (read-text "tests/fixtures/briefs/saved-worker-brief.md")))
+
+(deftest prints-the-saved-brief-exactly-as-rendered
+  (let (directory (unwrap-ok (prepare "saved")))
+    (unwrap-ok (save-brief (as-str (str directory "/repo"))
+                           session
+                           (as-str (fixture-brief))))
+    (let (output (unwrap-ok (run-brief-in (as-str (str directory "/repo"))
+                                          session)))
+      (assert (= (exit-code output) 0))
+      (assert (= (stdout-text output) (fixture-brief)))
+      (assert (empty? (stderr-text output))))))
+
+(deftest prints-a-brief-that-another-worktree-saved
+  (let (directory (unwrap-ok (prepare "worktree")))
+    (unwrap-ok (save-brief (as-str (str directory "/repo"))
+                           session
+                           (as-str (fixture-brief))))
+    (let (output (unwrap-ok (run-brief-in (as-str (str directory "/worktree"))
+                                          session)))
+      (assert (= (exit-code output) 0))
+      (assert (= (stdout-text output) (fixture-brief))))))
+
+(deftest saves-the-brief-in-the-common-git-directory
+  (let (directory (unwrap-ok (prepare "common-dir")))
+    (unwrap-ok (save-brief (as-str (str directory "/worktree"))
+                           session
+                           (as-str (fixture-brief))))
+    (assert (= (read-text (as-str (str directory
+                                       "/repo/.git/kogworks/briefs/build-rm-0001.md")))
+               (ok (fixture-brief))))))
+
+(deftest names-the-session-and-exits-1-without-a-saved-brief
+  (let (directory (unwrap-ok (prepare "missing")))
+    (let (output (unwrap-ok (run-brief-in (as-str (str directory "/repo"))
+                                          "build-rm-0404")))
+      (assert (= (exit-code output) 1))
+      (assert (empty? (stdout-text output)))
+      (assert (contains?
+                (stderr-text output)
+                "kogworks brief: no saved brief for session build-rm-0404 at "))
+      (assert (contains? (stderr-text output)
+                         "/kogworks/briefs/build-rm-0404.md")))))
