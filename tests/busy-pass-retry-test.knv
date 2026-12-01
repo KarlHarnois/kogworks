@@ -1,0 +1,60 @@
+(use support/factories/failures a-failure-report
+                                an-action-failure)
+
+(use support/factories/session-watches a-session-watch)
+(use controller/busy-retry ->busy-streak)
+(use controller/busy-pass-retry halt-retry retried-state)
+(use controller/failure controller-error)
+(use controller/lifecycle empty-progress)
+(use controller/pass-halt ->pass-carry pass-halt)
+(use controller/quiet-clock heard-at)
+(use controller/rmap-error rmap-error)
+(use controller/run-end ->roadmap-scope)
+(use controller/run-state ->run-state)
+(use controller/stop-signal stop-signal)
+
+(def busy-command "rmap next --json")
+
+(defn busy-halt ()
+  (pass-halt/failed (assoc (a-failure-report)
+                           :error (controller-error/command-failed
+                                    (assoc (an-action-failure)
+                                           :command (str busy-command)
+                                           :rmap-error (some rmap-error/ledger-busy))))
+                    (->pass-carry :watch (a-session-watch))))
+
+(defn first-streak ()
+  (->busy-streak :command (str busy-command) :passes 1))
+
+(defn a-run-state ()
+  (->run-state :watch (a-session-watch)
+               :progress (empty-progress)
+               :roadmap-scope (->roadmap-scope :roadmap (str "fake-roadmap")
+                                               :max-active none)
+               :quiet (heard-at 0)
+               :counted-failures 0
+               :busy none))
+
+(deftest a-busy-ledger-retries-the-pass
+  (assert (= (map-some (halt-retry (ref none)
+                                   (ref (busy-halt)))
+                       (fn (plan)
+                         (clone (:streak (:retry plan)))))
+             (some (first-streak)))))
+
+(deftest a-stop-signal-does-not-retry-the-pass
+  (assert (= (map-some (halt-retry (ref none)
+                                   (ref (pass-halt/signalled
+                                          stop-signal/sigint)))
+                       (fn (plan)
+                         (clone (:streak (:retry plan)))))
+             none)))
+
+(deftest a-retried-pass-keeps-the-busy-streak-and-the-waited-clock
+  (let (plan (unwrap (halt-retry (ref none)
+                                 (ref (busy-halt))))
+        state (retried-state (a-run-state)
+                             (ref plan)
+                             (heard-at 30)))
+    (assert (= (:busy state) (some (first-streak))))
+    (assert (= (:quiet state) (heard-at 30)))))

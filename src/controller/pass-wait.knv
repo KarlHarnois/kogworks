@@ -1,81 +1,67 @@
 (module
-  "Waits between controller passes, prints the alive line when the log goes quiet, and ends the wait on a stop signal.")
+  "Decides each step of the wait between controller passes: sleep, print the alive line, or end the wait.")
 
-(use controller/controller-settings controller-settings)
-(use controller/lifecycle log-progress)
-
-(use controller/log-report ->alive-clock alive-clock
-                           print-alive)
+(use controller/action-progress pass-outcome)
 
 (use controller/quiet-clock poll-wait poll-wait-of
                             quiet-check quiet-check-of
-                            quiet-clock quiet-minutes)
+                            quiet-clock)
 
-(use controller/action-progress pass-outcome)
-(use controller/run-clock elapsed-seconds quiet-after-mark)
-(use controller/signal read-stop-signal)
-
-(use controller/stop-wait ->stop-wait wait-end
-                          wait-unless-stopped)
-
-(export wait-after)
+(export pass-wait wait-after wait-step wait-step-of
+        with-alive-line with-sleep)
 
 (def millis-per-second 1000)
 
-(def stop-check-millis 250)
+(defstruct pass-wait
+  :clock quiet-clock
+  :left wait-left)
 
-(type wait-after
-  (fn ((ref controller-settings)
-       pass-outcome quiet-clock
-       (ref log-progress))
-    quiet-clock))
+(defenum wait-left
+  (polling int)
+  keeping-alive)
 
-(defn wait-after (settings outcome clock progress)
-  (match outcome
-    (pass-outcome/idle (wait-between-passes
-                         settings clock progress
-                         (* millis-per-second (:poll-seconds settings))))
-    (_ (keep-alive settings clock progress))))
+(defenum wait-step
+  (finished quiet-clock)
+  alive-due
+  (sleep-for int))
 
-(defn wait-between-passes (settings clock progress remaining)
-  (match (poll-wait-of clock
-                       (elapsed-seconds (:started settings))
-                       remaining)
-    (poll-over clock)
-    (alive-line (wait-between-passes settings
-                                     (print-alive-at settings clock progress)
-                                     progress remaining))
-    ((wait-for slice)
-     (sleep-in-wait settings clock progress remaining slice))))
+(defn wait-after (outcome clock poll-seconds)
+  (->pass-wait :clock clock
+               :left (match outcome
+                       (pass-outcome/idle (wait-left/polling
+                                            (* millis-per-second poll-seconds)))
+                       (_ wait-left/keeping-alive))))
 
-(defn sleep-in-wait (settings clock progress remaining slice)
-  (match (wait-unless-stopped (->stop-wait :total-millis slice
-                                           :slice-millis stop-check-millis)
-                              read-stop-signal)
-    (elapsed (wait-between-passes settings clock progress
-                                  (- remaining slice)))
-    ((stopped _) clock)))
+(type wait-step-of
+  (fn ((ref pass-wait) int) wait-step))
 
-(defn keep-alive (settings clock progress)
-  (match (quiet-check-of clock (elapsed-seconds (:started settings)))
-    (quiet clock)
-    (alive (print-alive-at settings clock progress))))
+(defn wait-step-of (wait now)
+  (match (:left wait)
+    ((polling remaining)
+     (polling-step (:clock wait) now remaining))
+    (keeping-alive (keep-alive-step (:clock wait) now))))
 
-(type print-alive-at
-  (fn ((ref controller-settings) quiet-clock (ref log-progress))
-    quiet-clock))
+(defn with-alive-line (wait clock)
+  (match (:left wait)
+    ((polling remaining)
+     (->pass-wait :clock clock
+                  :left (wait-left/polling remaining)))
+    (keeping-alive (->pass-wait :clock clock :left (wait-left/polling 0)))))
 
-(defn print-alive-at (settings clock progress)
-  (let (mark (print-alive (:remote (:merge-wait settings))
-                          progress
-                          (alive-clock-at settings (ref clock))))
-    (quiet-after-mark clock mark (:started settings))))
+(defn with-sleep (wait slice)
+  (match (:left wait)
+    ((polling remaining)
+     (->pass-wait :clock (clone (:clock wait))
+                  :left (wait-left/polling (- remaining slice))))
+    (keeping-alive (clone wait))))
 
-(type alive-clock-at
-  (fn ((ref controller-settings) (ref quiet-clock))
-    alive-clock))
+(defn polling-step (clock now remaining)
+  (match (poll-wait-of clock now remaining)
+    (poll-over (wait-step/finished (clone clock)))
+    (alive-line wait-step/alive-due)
+    ((wait-for slice) (wait-step/sleep-for slice))))
 
-(defn alive-clock-at (settings clock)
-  (->alive-clock
-    :quiet-minutes (quiet-minutes clock (elapsed-seconds (:started settings)))
-    :started (clone (:start-time settings))))
+(defn keep-alive-step (clock now)
+  (match (quiet-check-of clock now)
+    (quiet (wait-step/finished (clone clock)))
+    (alive wait-step/alive-due)))
