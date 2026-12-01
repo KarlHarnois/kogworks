@@ -334,8 +334,6 @@ When the controller starts a missing session, the `waiting` line carries one `wo
           ╰─ worker       started build-rm-2f77 · was missing
 ```
 
-The controller prints the `waiting` line once, when it raises the decision. While the decision waits, the notice for the decision prints on later passes.
-
 Under `fixing (n)`, only when no review verdict came before it: `moved`, reading `in_review to fixing with no review verdict`.
 
 Under `fixing (n)`, when the controller sent the build back because its pull request conflicts with the base branch or a check failed on its head:
@@ -526,7 +524,6 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 | ID, title and track on a `waiting` line for a decision | `rmap next --roadmap <name> --json`, fields `decision` and `title` of the decision's line, and `actor` of its action |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
 | Minutes of a running item in the alive line and the stop block | the `at` time of the event that set its status, against the wall clock |
-| The decision under `waiting` | `rmap decision propose --roadmap <roadmap> --item <build> --file - --json`, field `decision.id` |
 | Failures | the controller's own errors |
 
 The controller keeps the ID of the latest event at start, then of the last event it has printed, and asks only for later events.
