@@ -1,6 +1,7 @@
 (module
-  "Updates the branch of every other approved build right after a merge, and sends back each build whose update conflicts.")
+  "Updates the branch of every other approved build right after a merge, sends back each build whose update conflicts, and tells the manager about any other refused update.")
 
+(use controller/factory factory-config)
 (use controller/item-list item-status)
 (use controller/merge-commands update-branch-command)
 
@@ -15,10 +16,11 @@
                              merge-approval merge-settings
                              merge-target read-merge-target)
 
-(use controller/process successful?)
+(use controller/process command-detail successful?)
 (use controller/rules item-kind)
-(use controller/runner runner)
 (use controller/refresh-outcome refresh-outcome)
+(use controller/update-refusal ->update-refusal)
+(use controller/update-refusal-notice tell-refused-update)
 
 (export refresh-builds refresh-candidate-ids refresh-outcome
         update-branch)
@@ -37,24 +39,23 @@
 
 (defn refresh-builds (repo config settings ids)
   (collect (map (iter ids)
-             (fn (item)
-               (refresh-build repo (:runner config) settings item)))))
+             (fn (item) (refresh-build repo config settings item)))))
 
 (type update-branch
   (fn ((ref str)
-       runner
+       (ref factory-config)
        (ref merge-settings)
        (ref string)
        (ref merge-target))
     refresh-outcome))
 
-(defn update-branch (repo runner settings item target)
+(defn update-branch (repo config settings item target)
   (let (command (update-branch-command (:pull-request target))
         outcome (execute-github repo command
                                 (:retry-delay-seconds settings)))
     (if (successful? outcome)
       (record-moved-head repo settings item target)
-      (send-back-if-conflicting repo runner settings item
+      (send-back-if-conflicting repo config settings item
                                 target outcome))))
 
 (defn refreshable-listing? (item)
@@ -69,20 +70,20 @@
 
 (type refresh-build
   (fn ((ref str)
-       runner
+       (ref factory-config)
        (ref merge-settings)
        (ref string))
     refresh-outcome))
 
-(defn refresh-build (repo runner settings item)
+(defn refresh-build (repo config settings item)
   (match (read-merge-target repo item)
     ((ok target)
-     (refresh-target repo runner settings item target))
+     (refresh-target repo config settings item target))
     ((err _) refresh-outcome/skipped)))
 
-(defn refresh-target (repo runner settings item target)
+(defn refresh-target (repo config settings item target)
   (if (approved-build? target)
-    (update-branch repo runner settings item target)
+    (update-branch repo config settings item target)
     refresh-outcome/skipped))
 
 (defn approved-build? (target)
@@ -102,19 +103,24 @@
     ((ok _) refresh-outcome/refreshed)
     ((err failure) (refresh-outcome/failed failure))))
 
-(defn send-back-if-conflicting (repo runner settings item target outcome)
+(defn send-back-if-conflicting (repo config settings item target outcome)
   (match (read-merge-state repo settings item target)
     ((ok state)
-     (send-back-conflicting repo runner item target state
+     (send-back-conflicting repo config item target state
                             outcome))
     ((err _) refresh-outcome/skipped)))
 
-(defn send-back-conflicting (repo runner item target state outcome)
+(defn send-back-conflicting (repo config item target state outcome)
   (if (conflicting? state)
-    (resolution->outcome
-      target
-      (send-refused-back repo runner item target state outcome))
-    refresh-outcome/skipped))
+    (resolution->outcome target
+                         (send-refused-back repo
+                                            (:runner config)
+                                            item target
+                                            state outcome))
+    (tell-refused-update repo config target
+                         (->update-refusal :base (clone (:base state))
+                                           :code (:code outcome)
+                                           :detail (command-detail outcome)))))
 
 (defn resolution->outcome (target resolution)
   (match resolution

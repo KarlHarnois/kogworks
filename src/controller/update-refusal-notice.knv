@@ -1,0 +1,63 @@
+(module
+  "Tells the manager once per head that GitHub refused to update a pull request branch, and records the notice with rmap item notify.")
+
+(use controller/factory factory-config)
+
+(use controller/merge-target ledger-change-failure
+                             merge-target run-merge-step)
+
+(use controller/process ->command execute successful?)
+(use controller/refresh-outcome refresh-outcome)
+(use controller/runner ->send-request)
+(use controller/runner-adapter send-command-for)
+
+(use controller/update-refusal refusal-notice-due?
+                               refusal-notice-kind
+                               update-refusal
+                               update-refusal->message)
+
+(export tell-refused-update)
+
+(type tell-refused-update
+  (fn ((ref str)
+       (ref factory-config)
+       (ref merge-target)
+       update-refusal)
+    refresh-outcome))
+
+(defn tell-refused-update (repo config target refusal)
+  (if (refusal-notice-due? target)
+    (send-refusal-notice repo config target refusal)
+    refresh-outcome/skipped))
+
+(defn send-refusal-notice (repo config target refusal)
+  (let (message (update-refusal->message target refusal)
+        command (send-command-for (:runner config)
+                                  (->send-request :session (clone (:manager
+                                                                    config))
+                                                  :message message)))
+    (if (successful? (execute repo command))
+      (record-refusal-notice repo config target)
+      refresh-outcome/skipped)))
+
+(defn record-refusal-notice (repo config target)
+  (match (run-merge-step repo
+                         (:id target)
+                         (notify-command target (:manager config))
+                         ledger-change-failure)
+    ((ok _) refresh-outcome/skipped)
+    ((err failure) (refresh-outcome/failed failure))))
+
+(defn notify-command (target manager)
+  (->command :program (str "rmap")
+             :args (vec (str "item")
+                        (str "notify")
+                        (clone (:id target))
+                        (str "--session")
+                        (clone manager)
+                        (str "--notice")
+                        (str refusal-notice-kind))
+             :label (str "rmap item notify "
+                         (:id target)
+                         " --session " manager " --notice "
+                         refusal-notice-kind)))
