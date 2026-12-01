@@ -182,7 +182,7 @@ Before it moves a build to `merging`, the controller reads the item with `rmap i
 
 The controller merges at most one pull request in a pass, because each merge moves the base branch. A build in `merging` for longer than `--merge-timeout` fails as `timed out`: the controller moves the item to `fixing` with `rmap item advance <item> fixing`, so that the next pass does not try the merge again. When that `rmap` command fails, the controller stops.
 
-When the head of a build in `merging` is no longer the approved head, for example because GitHub merged the base branch into it, the controller records the new head with `rmap pr head`, which returns the build to `in_review`. It then runs the approval carry check below with the approved head and the new head. When the check holds, the controller carries the approval, and a later pass merges the build with no new review. Otherwise the new head waits for a review. Neither case stops the controller.
+When the head of a build in `merging` is no longer the approved head, for example because GitHub merged the base branch into it, the controller records the new head with `rmap pr head`, which returns the build to `in_review`. It then runs the approval carry check below with the approved head, the new head and the pull request's base branch as `<base>`. When the check holds, the controller carries the approval, and a later pass merges the build with no new review. Otherwise the new head waits for a review. Neither case stops the controller.
 
 The controller also reads the pull request's mergeable state, before it moves a build to `merging` and on each pass for each build in `merging`. The mergeable state `CONFLICTING` comes before the merge timeout:
 
@@ -214,7 +214,7 @@ Every other failure stops the controller: a repository setting that blocks every
 
 ### Approval carry
 
-When `rmap next` asks for a review of a build, the controller first checks the new head. The check passes when the new head only merges the base branch cleanly into the approved head. The approved head is the head of the pull request's latest review, when that review approves. The controller runs `git fetch origin <base> <new head>` and then checks, with git, that:
+When `rmap next` asks for a review of a build, the controller first checks the new head against the repository's default branch as `<base>`. The check passes when the new head only merges the base branch cleanly into the approved head. The approved head is the head of the pull request's latest review, when that review approves. The controller runs `git fetch origin <base> <new head>` and then checks, with git, that:
 
 1. the new head has exactly two parents,
 2. one parent is the approved head,
