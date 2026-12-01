@@ -39,7 +39,6 @@ knave test
 
 - A module has one responsibility.
 - A module exports only the names that callers outside the module use.
-- If callers do not need a field of a type, hide the field behind a function.
 - A module imports as few modules as it can.
 - NEVER write an import cycle.
 - Pure modules hold the decisions.
