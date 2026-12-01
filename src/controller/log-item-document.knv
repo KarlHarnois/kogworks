@@ -1,0 +1,106 @@
+(module
+  "Reads what the controller log shows of an item from its rmap item show document.")
+
+(use controller/json json json-field json-text)
+(use controller/log ->pr-summary)
+(use controller/log-lines ->log-item short-head)
+(use controller/merge-target merge-approval)
+(use controller/rules item-kind item-kind-of)
+
+(export fallback-log-item log-item-of-document
+        parse-int-text)
+
+(defn log-item-of-document (item document)
+  (match (json-field document "item")
+    (none (fallback-log-item item))
+    ((some record) (log-item-of-record item record document))))
+
+(defn fallback-log-item (item)
+  (->log-item :id (str item)
+              :hand-back none
+              :kind item-kind/unknown
+              :title (str item)
+              :branch none
+              :approval merge-approval/not-approved
+              :pull-request none))
+
+(defn parse-int-text (text)
+  (the (result int parse-int-error)
+       (parse (as-str text))))
+
+(defn log-item-of-record (item record document)
+  (->log-item :id (str item)
+              :hand-back none
+              :kind (item-kind-of (optional-text record "kind" "build"))
+              :title (optional-text record "title" item)
+              :branch (session-branch record)
+              :approval (pull-approval document)
+              :pull-request (pull-summary record document)))
+
+(defn pull-approval (document)
+  (match (json-field document "pull_request")
+    (none merge-approval/not-approved)
+    ((some pull) (optional-approval pull))))
+
+(defn optional-approval (pull)
+  (match (json-field pull "approved")
+    (none merge-approval/not-approved)
+    ((some found) (approval-value found))))
+
+(defn approval-value (found)
+  (match found
+    ((boolean flag) (flag-approval flag))
+    (_ merge-approval/not-approved)))
+
+(defn flag-approval (flag)
+  (if flag
+    merge-approval/approved merge-approval/not-approved))
+
+(defn session-branch (item)
+  (match (json-field item "session")
+    (none none)
+    ((some session) (optional-text-option session "branch"))))
+
+(defn pull-summary (item document)
+  (match (json-field document "pull_request")
+    (none none)
+    ((some pull) (pull-summary-of item pull))))
+
+(defn pull-summary-of (item pull)
+  (match (optional-number-text pull "number")
+    (none none)
+    ((some number-text)
+     (pull-summary-from-text item pull number-text))))
+
+(defn pull-summary-from-text (item pull number-text)
+  (match (parse-int-text (str number-text))
+    ((ok number)
+     (some (->pr-summary :number number
+                         :branch (unwrap-or (session-branch item) (str))
+                         :head (head-option pull))))
+    ((err _) none)))
+
+(defn head-option (pull)
+  (match (optional-text-option pull "head")
+    (none none)
+    ((some head) (some (short-head head)))))
+
+(defn optional-text (value key default)
+  (match (json-field value key)
+    (none (str default))
+    ((some found) (unwrap-or (json-text found) (str default)))))
+
+(defn optional-text-option (value key)
+  (match (json-field value key)
+    (none none)
+    ((some found) (json-text found))))
+
+(defn optional-number-text (value key)
+  (match (json-field value key)
+    (none none)
+    ((some found) (number-text-found found))))
+
+(defn number-text-found (found)
+  (match found
+    ((number text) (some (clone text)))
+    (_ none)))

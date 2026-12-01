@@ -4,41 +4,38 @@
 (use controller/busy-retry busy-pass-limit busy-retry)
 
 (use controller/failure action-failure brief-role
-                        build-merge-error
-                        build-merge-error->message
-                        controller-error
-                        factory-error->message
-                        failure-effect logged-failure
-                        logged-failure->effect
-                        logged-failure->error merge-error
+                        build-merge-error controller-error
+                        factory-error->message merge-error
                         unknown-agent->text)
+
+(use controller/logged-failure failure-effect logged-failure
+                               logged-failure->effect
+                               logged-failure->error)
 
 (use controller/log ->alive-line ->controller-failure
                     ->item-line ->pr-summary ->retrying-line
                     ->start-line ->stop-line item-line
-                    log-status pr-summary retrying-line
-                    stage-state sub-line track)
+                    log-status retrying-line stage-state
+                    sub-line track)
 
-(use controller/merge-target hand-back merge-approval)
 (use controller/rmap-error rmap-error)
 (use controller/runner-adapter runner-error->message)
 (use controller/rules item-kind)
 (use controller/session-watch turn-role)
+
+(use controller/merge-error-lines merge-error-item
+                                  merge-error-log-text
+                                  merge-error-pr
+                                  merge-error-status
+                                  short-head)
+
+(use controller/log-item ->log-item log-item)
 
 (export ->failure-detail ->log-item alive-of
         controller-failure-of delivery-line failure-detail
         failure-item-id failure-line log-item main-failure
         retrying-of session-line short-head start-of
         stop-of)
-
-(defstruct log-item
-  :id string
-  :kind item-kind
-  :title string
-  :branch (option string)
-  :approval merge-approval
-  :pull-request (option pr-summary)
-  :hand-back (option hand-back))
 
 (defstruct failure-detail
   :failure logged-failure
@@ -126,11 +123,6 @@
                      :passes (:passes (:streak retry))
                      :limit busy-pass-limit)))
 
-(defn short-head (head)
-  (join (collect (map (take (chars (as-str head)) 7)
-                   (fn (character) (str character))))
-        ""))
-
 (defn failure-item-id (failure)
   (match failure
     ((command-failed report) (clone (:item report)))
@@ -151,21 +143,6 @@
     (match (logged-failure->error (:failure detail))
       ((merge-failed cause) (merge-error-status cause effect))
       (_ (log-status/failed effect)))))
-
-(defn merge-error-status (cause effect)
-  (match cause
-    ((one-build found) (build-merge-error-status found effect))
-    ((timed-out _ _ _) log-status/timed-out)
-    ((settings-refused _ _) (log-status/refused effect))
-    ((no-worker _) (log-status/refused effect))
-    ((no-merge-start _ _) (log-status/failed effect))
-    ((pr-closed _ _) (log-status/failed effect))))
-
-(defn build-merge-error-status (cause effect)
-  (match cause
-    ((head-changed _ _ _ _) (log-status/head-moved effect))
-    ((item-fixing _ _) (log-status/refused effect))
-    ((not-approved _ _ _) (log-status/refused effect))))
 
 (defn failure-track (kind detail)
   (track-for-effect (stopped-failure-track kind
@@ -324,70 +301,6 @@
     ((placeholder-left _ _ _) (clone (:pull-request log-item)))
     (_ none)))
 
-(type merge-error-pr
-  (fn ((ref log-item) (ref merge-error))
-    (option pr-summary)))
-
-(defn merge-error-pr (log-item cause)
-  (match cause
-    ((one-build found) (build-merge-error-pr log-item found))
-    ((settings-refused _ _) (clone (:pull-request log-item)))
-    ((no-worker _) (clone (:pull-request log-item)))
-    ((timed-out _ pull-request _)
-     (pr-from-text log-item
-                   (clone pull-request)
-                   (item-head log-item)))
-    ((no-merge-start _ pull-request)
-     (pr-from-text log-item
-                   (clone pull-request)
-                   (item-head log-item)))
-    ((pr-closed _ pull-request)
-     (pr-from-text log-item
-                   (clone pull-request)
-                   (item-head log-item)))))
-
-(type build-merge-error-pr
-  (fn ((ref log-item) (ref build-merge-error))
-    (option pr-summary)))
-
-(defn build-merge-error-pr (log-item cause)
-  (match cause
-    ((head-changed _ pull-request _ _)
-     (pr-from-text log-item (clone pull-request) none))
-    ((item-fixing _ pull-request)
-     (pr-from-text log-item
-                   (clone pull-request)
-                   (item-head log-item)))
-    ((not-approved _ pull-request _)
-     (pr-from-text log-item
-                   (clone pull-request)
-                   (item-head log-item)))))
-
-(defn item-head (log-item)
-  (match (:pull-request log-item)
-    (none none)
-    ((some summary) (clone (:head summary)))))
-
-(type pr-from-text
-  (fn ((ref log-item) string (option string))
-    (option pr-summary)))
-
-(defn pr-from-text (log-item pull-request head)
-  (match (parse-pull-request pull-request)
-    ((ok number)
-     (some (->pr-summary :number number
-                         :branch (item-branch log-item)
-                         :head head)))
-    ((err _) none)))
-
-(defn parse-pull-request (text)
-  (the (result int parse-int-error)
-       (parse (as-str text))))
-
-(defn item-branch (log-item)
-  (unwrap-or (clone (:branch log-item))
-             (str)))
-
 (defn cleanup-session (failure)
   (match failure
     ((start-failed start) (some (clone (:session start))))
@@ -432,47 +345,12 @@
        "` exited "
        (:code report)))
 
-(defn merge-error-log-text (cause)
-  (match cause
-    ((one-build found) (build-merge-error-log-text found))
-    ((settings-refused _ detail) (clone detail))
-    ((no-worker _)
-     (str "the item has no worker session to rebase"))
-    ((timed-out _ pull-request seconds)
-     (str "PR " pull-request " did not merge within "
-          seconds " seconds"))
-    ((no-merge-start _ pull-request)
-     (str "PR " pull-request
-          " has no move to merging in the rmap log"))
-    ((pr-closed _ pull-request)
-     (str "PR " pull-request " was closed without merging"))))
-
-(defn build-merge-error-log-text (cause)
-  (match cause
-    ((head-changed _ pull-request approved observed)
-     (str "PR " pull-request " head is "
-          (short-head observed)
-          ", not the approved "
-          (short-head approved)))
-    ((item-fixing _ _) (build-merge-error->message cause))
-    ((not-approved _ pull-request head)
-     (str "PR " pull-request " is not approved at head "
-          (short-head head)))))
-
 (defn failure-next (detail)
   (match (:failure detail)
     ((stopped failure) (stopped-failure-next failure))
     ((kept cause) (kept-failure-next cause))
     ((skipped _)
      (str "the controller ended the session in rmap and told the manager"))))
-
-(defn kept-failure-next (cause)
-  (match cause
-    ((head-changed _ _ _ _)
-     (str "the new head waits for a review"))
-    ((item-fixing _ _) (str "the item waits for its fix"))
-    ((not-approved _ _ _)
-     (str "the item waits for a new approval"))))
 
 (defn stopped-failure-next (failure)
   (match failure
@@ -482,35 +360,6 @@
     ((placeholder-left _ _ _)
      (str "fix the brief placeholder, then rerun"))
     (_ (str "fix the error above, then rerun"))))
-
-(defn merge-error-next (cause)
-  (match cause
-    ((one-build found) (stopped-build-merge-error-next found))
-    ((timed-out _ pull-request _)
-     (str "find what holds #" pull-request " open, then rerun"))
-    ((settings-refused _ detail) (settings-next detail))
-    ((no-worker _)
-     (str "rebase the pull request by hand or give the item a worker session, then rerun"))
-    ((no-merge-start item _)
-     (str "check `rmap log --item " item "`, then rerun"))
-    ((pr-closed _ pull-request)
-     (str "reopen #" pull-request
-          " or close the item, then rerun"))))
-
-(defn stopped-build-merge-error-next (cause)
-  (match cause
-    ((head-changed _ _ _ _)
-     (str "rerun, the new head needs a review"))
-    ((item-fixing _ _) (str "fix the error above, then rerun"))
-    ((not-approved _ _ _)
-     (str "fix the error above, then rerun"))))
-
-(defn settings-next (detail)
-  (cond
-    ((contains? (clone detail) "required status check")
-     (str
-       "add a required status check to the main branch protection, then rerun"))
-    (else (str "fix the error above, then rerun"))))
 
 (defn controller-failure-status (failure)
   (match failure
@@ -574,21 +423,6 @@
      (str "read the rmap error message above and fix its cause, then rerun"))
     (none (str "fix the error above, then rerun"))))
 
-(defn merge-error-item (cause)
-  (match cause
-    ((one-build found) (build-merge-error-item found))
-    ((settings-refused item _) (clone item))
-    ((no-worker item) (clone item))
-    ((timed-out item _ _) (clone item))
-    ((no-merge-start item _) (clone item))
-    ((pr-closed item _) (clone item))))
-
-(defn build-merge-error-item (cause)
-  (match cause
-    ((head-changed item _ _ _) (clone item))
-    ((item-fixing item _) (clone item))
-    ((not-approved item _ _) (clone item))))
-
 (defn push-line! (lines line)
   (do (push! lines line) lines))
 
@@ -618,3 +452,40 @@
   (match role
     (turn-role/worker (sub-line/worker text))
     (turn-role/reviewer (sub-line/reviewer text))))
+
+(defn kept-failure-next (cause)
+  (match cause
+    ((head-changed _ _ _ _)
+     (str "the new head waits for a review"))
+    ((item-fixing _ _) (str "the item waits for its fix"))
+    ((not-approved _ _ _)
+     (str "the item waits for a new approval"))))
+
+(defn merge-error-next (cause)
+  (match cause
+    ((one-build found) (stopped-build-merge-error-next found))
+    ((timed-out _ pull-request _)
+     (str "find what holds #" pull-request " open, then rerun"))
+    ((settings-refused _ detail) (settings-next detail))
+    ((no-worker _)
+     (str "rebase the pull request by hand or give the item a worker session, then rerun"))
+    ((no-merge-start item _)
+     (str "check `rmap log --item " item "`, then rerun"))
+    ((pr-closed _ pull-request)
+     (str "reopen #" pull-request
+          " or close the item, then rerun"))))
+
+(defn stopped-build-merge-error-next (cause)
+  (match cause
+    ((head-changed _ _ _ _)
+     (str "rerun, the new head needs a review"))
+    ((item-fixing _ _) (str "fix the error above, then rerun"))
+    ((not-approved _ _ _)
+     (str "fix the error above, then rerun"))))
+
+(defn settings-next (detail)
+  (cond
+    ((contains? (clone detail) "required status check")
+     (str
+       "add a required status check to the main branch protection, then rerun"))
+    (else (str "fix the error above, then rerun"))))

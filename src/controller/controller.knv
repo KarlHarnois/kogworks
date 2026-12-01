@@ -26,10 +26,12 @@
 
 (use controller/failure ->action-failure ->failure-report
                         ->manager-contact build-merge-error
-                        build-merge-error-of command-effect
-                        controller-error error->message
-                        failure-report logged-failure
+                        command-effect controller-error
+                        error->message failure-report
                         manager-contact)
+
+(use controller/logged-failure build-merge-error-of
+                               logged-failure)
 
 (use controller/kept-failure ->failure-route manager-session
                              report-plan send-to-manager)
@@ -42,12 +44,7 @@
 (use controller/factory factory-config read-factory
                         read-manager read-runner)
 
-(use controller/fields field-error->message)
-
-(use controller/item-list active-count active-ids
-                          read-item-list)
-
-(use controller/json json-error->message parse-json)
+(use controller/item-list active-ids read-item-list)
 (use controller/lifecycle empty-progress log-progress)
 (use controller/log ->stop-load active-reading)
 (use controller/log-lines log-item)
@@ -95,7 +92,7 @@
 
 (use controller/rmap-error rmap-error-of)
 
-(use controller/process ->command canonical-path command
+(use controller/process ->command canonical-path
                         command-detail execute successful?)
 
 (use controller/remote read-remote)
@@ -131,13 +128,25 @@
                       action-kind action-kind->text
                       controller-actions-skipping
                       first-dispatch-skipping item-action
-                      lists-action? next-line
-                      parse-next-response
-                      parse-ready-response roadmap-load
-                      roadmap-max-active with-unique-id)
+                      lists-action? next-line roadmap-load
+                      with-unique-id)
 
 (use controller/stop-wait ->stop-wait wait-end
                           wait-unless-stopped)
+
+(use controller/rmap-reads poll-max-active poll-next
+                           poll-ready read-active-count)
+
+(use controller/action-progress ->action-progress
+                                ->held-output
+                                action-progress
+                                carried-progress
+                                failed-build-progress
+                                held-outcome? held-progress
+                                idle-progress pass-outcome
+                                with-earlier-items
+                                with-held-output
+                                with-start-note)
 
 (export controller-and-exit)
 
@@ -175,18 +184,6 @@
   :held (vec build-merge-error)
   :marks pass-marks)
 
-(defstruct action-progress
-  :outcome pass-outcome
-  :items (vec log-item)
-  :held (vec build-merge-error)
-  :last-line last-line
-  :start-notes (vec start-note))
-
-(defstruct held-output
-  :items (vec log-item)
-  :held (vec build-merge-error)
-  :last-line last-line)
-
 (defstruct checked-sessions
   :watch session-watch
   :last-line last-line)
@@ -195,12 +192,6 @@
   (review item-detail)
   verify
   (design item-detail))
-
-(defenum pass-outcome
-  dispatched
-  merge-started
-  held
-  idle)
 
 (defstruct controller-settings
   :poll-seconds int
@@ -1201,68 +1192,6 @@
                                 repo config manager settings
                                 guard passed outcome)))))))
 
-(type with-held-output
-  (fn (held-output (ref (option (result action-progress pass-stop))))
-    held-output))
-
-(defn with-held-output (held outcome)
-  (match outcome
-    ((some (ok progress))
-     (->held-output :items (joined-items (clone (:items held))
-                                         (:items progress))
-                    :held (joined-held (clone (:held held))
-                                       (:held progress))
-                    :last-line (later-line (clone (:last-line held))
-                                           (clone (:last-line progress)))))
-    (_ held)))
-
-(type with-earlier-items
-  (fn (held-output (result action-progress pass-stop))
-    (result action-progress pass-stop)))
-
-(defn with-earlier-items (held result)
-  (match result
-    ((ok progress) (ok (after-held held progress)))
-    ((err stop) (err (stop-after-held held stop)))))
-
-(type after-held
-  (fn ((ref held-output) action-progress) action-progress))
-
-(defn after-held (held progress)
-  (assoc progress
-         :items (joined-items (clone (:items held))
-                              (:items progress))
-         :held (joined-held (clone (:held held))
-                            (:held progress))
-         :last-line (later-line (clone (:last-line held))
-                                (clone (:last-line progress)))))
-
-(type stop-after-held
-  (fn ((ref held-output) pass-stop) pass-stop))
-
-(defn stop-after-held (held stop)
-  (assoc stop
-         :held (joined-held (clone (:held held))
-                            (:held stop))))
-
-(type joined-items
-  (fn ((vec log-item) (ref (vec log-item)))
-    (vec log-item)))
-
-(defn joined-items (earlier later)
-  (reduce later earlier pushed-clone))
-
-(type joined-held
-  (fn ((vec build-merge-error)
-       (ref (vec build-merge-error)))
-    (vec build-merge-error)))
-
-(defn joined-held (earlier later)
-  (reduce later earlier pushed-clone))
-
-(defn pushed-clone (values value)
-  (do (push! values (clone value)) values))
-
 (defn action-outcome-at (repo config manager settings guard
                               skipped actions index)
   (if (>= index (len actions))
@@ -1270,14 +1199,6 @@
     (some (settled-action-outcome repo config manager
                                   settings guard skipped
                                   (at actions index)))))
-
-(defn held-outcome? (outcome)
-  (match outcome
-    ((some (ok progress)) (held? (:outcome progress)))
-    (_ false)))
-
-(defn held? (outcome)
-  (match outcome (pass-outcome/held true) (_ false)))
 
 (defn finish-actions (repo config manager settings guard skipped outcome)
   (match outcome
@@ -1333,13 +1254,6 @@
   (match (build-merge-error-of (:error report))
     ((some cause) (ok (failed-build-progress cause)))
     (none (err (report->stop report)))))
-
-(defn failed-build-progress (cause)
-  (->action-progress :outcome pass-outcome/held
-                     :items (vec)
-                     :held (vec cause)
-                     :last-line last-line/silent
-                     :start-notes (vec)))
 
 (defn failed-start-session (failure)
   (match failure
@@ -1542,13 +1456,6 @@
                             resolution)))
     (review-gate/pending (ok (held-progress last-line/silent)))))
 
-(defn held-progress (mark)
-  (->action-progress :outcome pass-outcome/held
-                     :items (vec)
-                     :held (vec)
-                     :last-line mark
-                     :start-notes (vec)))
-
 (defn conflict-progress (item target resolution)
   (->action-progress :outcome pass-outcome/held
                      :items (vec (assoc (merge-log-item (clone item) target)
@@ -1582,13 +1489,6 @@
                                            (ref (:role seat))
                                            (ref detail))
                    (clone (:review-mode seat)))))
-
-(defn carried-progress ()
-  (->action-progress :outcome pass-outcome/dispatched
-                     :items (vec)
-                     :held (vec)
-                     :last-line last-line/silent
-                     :start-notes (vec)))
 
 (defn start-review-report (repo config manager action mode)
   (review-report manager action
@@ -1664,13 +1564,6 @@
                   (with-unique-id skipped (:id item))
                   items))
 
-(defn with-start-note (note result)
-  (map-ok result
-    (fn (progress)
-      (let (notes (clone (:start-notes progress)))
-        (push! notes note)
-        (assoc progress :start-notes notes)))))
-
 (defn dispatch-checked (repo config manager settings guard skipped item)
   (let (outcome (dispatch-ready repo config (clone manager) item))
     (settle-refusal repo config manager settings guard
@@ -1682,13 +1575,6 @@
   (->item-action :item (clone (:id item))
                  :kind action-kind/dispatch))
 
-(defn idle-progress ()
-  (->action-progress :outcome pass-outcome/idle
-                     :items (vec)
-                     :held (vec)
-                     :last-line last-line/silent
-                     :start-notes (vec)))
-
 (defn dispatch-ready (repo config manager item)
   (match (dispatch repo config item)
     ((ok _)
@@ -1699,109 +1585,6 @@
                             :start-notes (vec))))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))))
-
-(defn poll-next (repo config)
-  (let (command (next-command (:roadmap config)))
-    (let (outcome (execute repo command))
-      (if (successful? outcome)
-        (check-next-output command (:stdout outcome))
-        (err (command-failed (str "next") command outcome))))))
-
-(defn check-next-output (command text)
-  (let (document (parse-document (str "next") command text))
-    (match document
-      ((err failure) (err failure))
-      ((ok value) (check-next-document command value)))))
-
-(defn check-next-document (command document)
-  (match (parse-next-response document)
-    ((ok lines) (ok lines))
-    ((err reason)
-     (err (output-failed (str "next") command reason)))))
-
-(defn poll-ready (repo config)
-  (let (command (ready-command (:roadmap config)))
-    (let (outcome (execute repo command))
-      (if (successful? outcome)
-        (check-ready-output command (:stdout outcome))
-        (err (command-failed (str "ready") command outcome))))))
-
-(defn check-ready-output (command text)
-  (let (document (parse-document (str "ready") command text))
-    (match document
-      ((err failure) (err failure))
-      ((ok value) (check-ready-document command value)))))
-
-(defn check-ready-document (command document)
-  (match (parse-ready-response document)
-    ((ok items) (ok items))
-    ((err reason)
-     (err (output-failed (str "ready") command reason)))))
-
-(defn poll-max-active (repo config)
-  (let (command (roadmap-list-command)
-        outcome (execute repo command))
-    (if (successful? outcome)
-      (check-roadmap-list-output command
-                                 (:stdout outcome)
-                                 (:roadmap config))
-      (err (command-failed (str "roadmap list") command outcome)))))
-
-(type check-roadmap-list-output
-  (fn ((ref command)
-       (ref string)
-       (ref string))
-    (result (option int) controller-error)))
-
-(defn check-roadmap-list-output (command text roadmap)
-  (let-try (document (parse-document (str "roadmap list") command text))
-    (map-err (roadmap-max-active document (as-str roadmap))
-      (fn (failure)
-        (output-failed (str "roadmap list")
-                       command
-                       (field-error->message failure))))))
-
-(defn roadmap-list-command ()
-  (->command :program (str "rmap")
-             :args (vec (str "list") (str "--json"))
-             :label (str "rmap list --json")))
-
-(defn parse-document (action command text)
-  (match (parse-json (as-str text))
-    ((ok document) (ok document))
-    ((err failure)
-     (err (output-failed action command (json-error->message failure))))))
-
-(type output-failed
-  (fn (string (ref command) string) controller-error))
-
-(defn output-failed (action command reason)
-  (controller-error/command-failed (->action-failure
-                                     :effect command-effect/no-ledger-change
-                                     :action action
-                                     :item none
-                                     :command (clone (:label command))
-                                     :code 0
-                                     :detail (str "invalid JSON: " reason)
-                                     :rmap-error none)))
-
-(defn command-failed (action command outcome)
-  (controller-error/command-failed (->action-failure
-                                     :effect command-effect/no-ledger-change
-                                     :action action
-                                     :item none
-                                     :command (clone (:label command))
-                                     :code (:code outcome)
-                                     :detail (command-detail outcome)
-                                     :rmap-error (rmap-error-of outcome))))
-
-(defn ready-command (roadmap)
-  (->command :program (str "rmap")
-             :args (vec (str "ready")
-                        (str "--roadmap")
-                        (clone roadmap)
-                        (str "--json"))
-             :label (str "rmap ready --roadmap " roadmap " --json")))
 
 (defn out-of-scope-error (config action)
   (let (command (next-command (:roadmap config)))
@@ -1839,15 +1622,6 @@
     ((scoped scope)
      (->stop-load :active (read-active-count repo (:roadmap scope))
                   :max-active (:max-active scope)))))
-
-(defn read-active-count (repo roadmap)
-  (match (poll-active-count repo roadmap)
-    ((ok active) (active-reading/counted active))
-    ((err _) active-reading/unread)))
-
-(defn poll-active-count (repo roadmap)
-  (map-ok (read-item-list repo roadmap)
-    (fn (items) (active-count items))))
 
 (defn start-failure (config failure)
   (->failure-report :manager (configured-manager config)
