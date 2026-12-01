@@ -31,16 +31,16 @@ knave test
 
 `knave task check-file-lengths` fails when a `.knv` file under `src/` passes 150 lines, unless `tasks/file-lengths-baseline.txt` lists the file with a count it does not pass. NEVER add a file to the baseline or raise its count. When you split a listed file to 150 lines or fewer, delete its line from the baseline. When you delete or rename a listed file, delete its line from the baseline. When you shorten a listed file that still passes 150 lines, lower its count to the new line count.
 
+**A file that reaches 150 lines has more than one responsibility or leaks its internal details to its callers, so treat it as a design problem, not a space problem.** Step back, then extract each responsibility that does not belong into its own module, or hide the leaked details behind its interface.
+
 **After `knave build`, `knave task sync-readme-help` rewrites the Usage section of `README.md` from `kogworks --help`.** If the task changes `README.md`, commit `README.md` with your change. NEVER edit the Usage section by hand: the `Kogworks` workflow fails when the section differs from the help output.
 
 ## Architecture
 
 **Follow these rules in every module under `src/`.** The `writing-knave` skill holds the other design rules.
 
-- A module owns one struct or one enum and the functions on it.
 - A module has one responsibility.
 - A module exports only the names that callers outside the module use.
-- If callers do not need a field of a type, hide the field behind a function.
 - A module imports as few modules as it can.
 - NEVER write an import cycle.
 - Pure modules hold the decisions.
