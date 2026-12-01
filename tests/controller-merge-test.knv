@@ -75,7 +75,7 @@
 
 (def killed-code -1)
 
-(defn setup-closed-then-head-move (name)
+(defn setup-closed-then-unapproved (name)
   (let-try (root (setup-two name
                             (assoc (merge-settings)
                                    :items-json (merging-items (vec (clone
@@ -85,11 +85,11 @@
                           (str "view-" merge-pr ".json")
                           (view-json approved-head "UNKNOWN"
                                      "UNKNOWN" "CLOSED"))
-            _ (write-file root (str "view-" second-pr ".json") moved-view))
+            _ (item-file root second-item (second-unapproved-json)))
     (ok root)))
 
-(defn unapproved-item-json ()
-  (item-json (str "merging") false))
+(defn second-unapproved-json ()
+  (item-json-for second-item (str "merging") false second-pr))
 
 (defn review-and-merge-items ()
   (item-list->json (vec (listed-item merge-item "merging")
@@ -205,19 +205,22 @@
 
 (defn setup-log-fail-later (name)
   (let-try (root (setup-merging name
-                                (merging-settings (clone moved-view))
-                                (merging-item-json))
+                                (merging-settings (clone clean-view))
+                                (unapproved-item-json))
             _ (write-file root (str "log-fail-later") (str "1")))
     (ok root)))
 
-(defn setup-two-head-moves (name)
+(defn unapproved-item-json ()
+  (item-json (str "merging") false))
+
+(defn setup-two-unapproved (name)
   (let-try (root (setup-two name
                             (assoc (merge-settings)
                                    :items-json (merging-items (vec (clone
                                                                      merge-item)
                                                                    (clone second-item)))))
-            _ (write-file root (str "view-" merge-pr ".json") moved-view)
-            _ (write-file root (str "view-" second-pr ".json") moved-view))
+            _ (item-file root merge-item (unapproved-item-json))
+            _ (item-file root second-item (second-unapproved-json)))
     (ok root)))
 
 (defn old-log ()
@@ -494,11 +497,10 @@
          :id (str id)
          :status (str status)))
 
-(defn setup-repeated-head-move (name)
+(defn setup-repeated-unapproved (name)
   (setup-merging name
-                 (assoc (merging-settings (clone moved-view))
-                        :later-view-json (clone moved-view))
-                 (merging-item-json)))
+                 (merging-settings (clone clean-view))
+                 (unapproved-item-json)))
 
 (defn dispatching-settings (view)
   (assoc (merging-settings view)
@@ -850,21 +852,19 @@
     (assert (= (occurrences (stderr-text output) (str "merged #12"))
                1))))
 
-(deftest keeps-running-when-the-head-moved
+(deftest records-the-moved-head-and-keeps-running
   (let (root (unwrap-ok (setup-merging "merge-head-moved"
                                        (dispatching-settings (clone moved-view))
                                        (merging-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 0))
     (assert (= (merge-count root) 0))
-    (assert (stderr-has? output
-                         (str
-                           "PR 12 head is 1234567, not the approved abcdef0")))
-    (assert (stderr-has? output (str "the new head waits for a review")))
-    (assert (told-manager? root
-                           (str "PR 12 head is 1234567890abcdef1234567890abcdef12345678")))
+    (assert (contains? (sequence-text root)
+                       (as-str
+                         (str "rmap pr head " merge-item " " moved-head "\n"))))
+    (assert (not (contains? (sequence-text root) "rmap pr carry")))
+    (assert (= (manager-messages root) 0))
     (assert (dispatched-another-item? root))
-    (assert (not (stderr-has? output (str "disarmed"))))
     (assert (not (contains? (sequence-text root) "item close")))))
 
 (deftest keeps-running-when-the-item-returns-to-fixing
@@ -924,7 +924,8 @@
   (let (root (unwrap-ok (setup-log-fail-later "merge-kept-then-log-fails"))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (stderr-has? output (str "the new head waits for a review")))
+    (assert (stderr-has? output
+                         (str "the item waits for a new approval")))
     (assert (stderr-has? output (str "log refused later")))
     (assert (stderr-has? output (str "· 2 failed ·")))))
 
@@ -943,19 +944,19 @@
     (assert (stderr-has? output (str "· 2 failed ·")))))
 
 (deftest reports-a-second-held-merge-failure-after-the-limit-stops
-  (let (root (unwrap-ok (setup-two-head-moves "merge-limit-two-head-moves"))
+  (let (root (unwrap-ok (setup-two-unapproved "merge-limit-two-head-moves"))
         output (unwrap-ok (poll-with-limit root (str "0"))))
     (assert (= (exit-code output) 1))
     (assert (= (manager-messages root) 1))
     (assert (contains? (sequence-text root)
                        (as-str (str "ringleader send fake-manager merge: "
                                     second-item))))
-    (assert (stderr-has? output (str "PR 13 head is 1234567")))
+    (assert (stderr-has? output (str "PR 13 is not approved at head")))
     (assert (stderr-has? output (str "· 2 failed ·")))))
 
-(deftest reports-a-head-move-found-after-a-stopping-merge-failure
-  (let (root (unwrap-ok (setup-closed-then-head-move
-                          "merge-closed-then-head-moved"))
+(deftest reports-a-lost-approval-found-after-a-stopping-merge-failure
+  (let (root (unwrap-ok (setup-closed-then-unapproved
+                          "merge-closed-then-unapproved"))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
     (assert (stderr-has? output
@@ -963,8 +964,9 @@
     (assert (contains? (sequence-text root)
                        (as-str (str "ringleader send fake-manager merge: "
                                     second-item
-                                    ": PR 13 head is"))))
-    (assert (stderr-has? output (str "the new head waits for a review")))
+                                    ": PR 13 is not approved at head"))))
+    (assert (stderr-has? output
+                         (str "the item waits for a new approval")))
     (assert (stderr-has? output (str "· 2 failed ·")))))
 
 (deftest counts-a-held-merge-failure-in-a-signal-stop
@@ -993,19 +995,18 @@
                               (str "reports no required status check"))))))
 
 (deftest stops-at-the-merge-failure-after-the-limit
-  (let (root (unwrap-ok (setup-repeated-head-move "merge-failure-limit"))
+  (let (root (unwrap-ok (setup-repeated-unapproved "merge-failure-limit"))
         output (unwrap-ok (poll-with-limit root (str "2"))))
     (assert (= (exit-code output) 1))
     (assert (= (manager-messages root) 3))
     (assert (= (occurrences (stderr-text output)
-                            (str "the new head waits for a review"))
+                            (str "the item waits for a new approval"))
                2))
-    (assert (stderr-has? output
-                         (str "rerun, the new head needs a review")))
+    (assert (stderr-has? output (str "fix the error above, then rerun")))
     (assert (stderr-has? output (str "· 3 failed ·")))))
 
 (deftest stops-at-the-fourth-merge-failure-by-default
-  (let (root (unwrap-ok (setup-repeated-head-move
+  (let (root (unwrap-ok (setup-repeated-unapproved
                           "merge-failure-default-limit"))
         output (unwrap-ok (poll root)))
     (assert (= (exit-code output) 1))
@@ -1013,11 +1014,12 @@
     (assert (stderr-has? output (str "· 4 failed ·")))))
 
 (deftest stops-at-the-first-merge-failure-with-a-limit-of-zero
-  (let (root (unwrap-ok (setup-repeated-head-move "merge-failure-zero-limit"))
+  (let (root (unwrap-ok (setup-repeated-unapproved "merge-failure-zero-limit"))
         output (unwrap-ok (poll-with-limit root (str "0"))))
     (assert (= (exit-code output) 1))
     (assert (= (manager-messages root) 1))
-    (assert (not (stderr-has? output (str "the new head waits for a review"))))
+    (assert (not (stderr-has? output
+                              (str "the item waits for a new approval"))))
     (assert (stderr-has? output (str "· 1 failed ·")))))
 
 (deftest stops-when-the-view-is-refused

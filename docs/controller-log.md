@@ -40,11 +40,11 @@ At 118 columns:
 14:20:30  rm-d210  write ▸ accept ○          designing    Lay out the stop summary for narrow terminals
 14:21:47  rm-35cb  build ✓ review ▸ merge ○  reviewing    Add kogworks check and remove the module and format commands
 14:22:30  rm-35cb  build ✓ review ✓ merge ▸  merging      Add kogworks check and remove the module and format commands
-14:23:02  rm-35cb  build ✓ review ✓ merge ↺  head moved   Add kogworks check and remove the module and format commands
-          ├─ error    PR 34 head is 4f5a6b7, not the approved 9f1c2ab
+14:23:02  rm-35cb  build ✓ review ✓ merge ↺  refused      Add kogworks check and remove the module and format commands
+          ├─ error    PR 34 is not approved at head 9f1c2ab
           ├─ pr       #34  build-rm-35cb
           ├─ manager  message sent to kw-manager
-          ╰─ next     the new head waits for a review
+          ╰─ next     the item waits for a new approval
 14:25:40  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
           ├─ running  rm-9a01 building 4m · its session keeps running
           ├─ running  rm-d210 designing 3m · its session keeps running
@@ -159,7 +159,6 @@ The status is at most 11 characters, except `approval carried`. It carries no SH
 | `accepted` | decision | the owner accepts the decision | green |
 | `rejected` | decision | the owner rejects the decision | yellow |
 | `ruling` | any | a ruling is recorded for the item; the track is the item's current track | gray |
-| `head moved` | build | merge failure: the head is not the approved head | yellow while the controller keeps running, bold red when it stops |
 | `timed out` | build | merge failure: the pull request did not merge in time, and the item went back to `fixing` | yellow while the controller keeps running, bold red when it stops |
 | `refused` | build | merge failure: a repository setting blocks the merge, the item went back to `fixing`, or the approval is gone | yellow while the controller keeps running, bold red when it stops |
 | `restarted` | any | the controller restarted a worker or reviewer session that exited or stopped on its turn | yellow |
@@ -183,6 +182,8 @@ Before it moves a build to `merging`, the controller reads the item with `rmap i
 
 The controller merges at most one pull request in a pass, because each merge moves the base branch. A build in `merging` for longer than `--merge-timeout` fails as `timed out`: the controller moves the item to `fixing` with `rmap item advance <item> fixing`, so that the next pass does not try the merge again. When that `rmap` command fails, the controller stops.
 
+When the head of a build in `merging` is no longer the approved head, for example because GitHub merged the base branch into it, the controller records the new head with `rmap pr head`, which returns the build to `in_review`. It then runs the approval carry check below with the approved head, the new head and the pull request's base branch as `<base>`. When the check holds, the controller carries the approval, and a later pass merges the build with no new review. Otherwise the new head waits for a review. Neither case stops the controller.
+
 The controller also reads the pull request's mergeable state, before it moves a build to `merging` and on each pass for each build in `merging`. The mergeable state `CONFLICTING` comes before the merge timeout:
 
 1. The controller runs `gh pr update-branch <n>`.
@@ -197,11 +198,10 @@ A hand back does not stop the controller, and the controller takes the next acti
 
 ### Merge failures
 
-Four merge failures concern one build, and the controller keeps running after each of them:
+Three merge failures concern one build, and the controller keeps running after each of them:
 
 | Failure | Status | `next` |
 |---|---|---|
-| the pull request's head is not the approved head | `head moved` | `the new head waits for a review` |
 | the item went back to `fixing` during the merge | `refused` | `the item waits for its fix` |
 | the approval is gone | `refused` | `the item waits for a new approval` |
 | the pull request did not merge within `--merge-timeout` | `timed out` | `the item went back to fixing and waits for its fix` |
@@ -214,7 +214,7 @@ Every other failure stops the controller: a repository setting that blocks every
 
 ### Approval carry
 
-When `rmap next` asks for a review of a build, the controller first checks the new head. The check passes when the new head only merges the base branch cleanly into the approved head. The approved head is the head of the pull request's latest review, when that review approves. The controller runs `git fetch origin <base> <new head>` and then checks, with git, that:
+When `rmap next` asks for a review of a build, the controller first checks the new head against the repository's default branch as `<base>`. The check passes when the new head only merges the base branch cleanly into the approved head. The approved head is the head of the pull request's latest review, when that review approves. The controller runs `git fetch origin <base> <new head>` and then checks, with git, that:
 
 1. the new head has exactly two parents,
 2. one parent is the approved head,
@@ -571,7 +571,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 14:02:11  ● controller started  factory-mvp · manager kw-manager · 3/6 active
           rm-35cb  ├─ pr       #34  build-rm-35cb
           rm-35cb  ├─ manager  message sent to kw-manager
-          rm-35cb  ╰─ next     the new head waits for a review
+          rm-35cb  ╰─ next     the item waits for a new approval
 05:41:07  rm-43da  build ▸ review ○ merge ○  ruling       Stop a merge wait from blocking the controller's other act…
           rm-43da  ╰─ ruling  --merge-poll is removed, since no merge sleeps anymore
 14:25:40  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
