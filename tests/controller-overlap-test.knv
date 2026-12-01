@@ -1,0 +1,205 @@
+(use fixtures/controller-fixture exit-code read-text
+                                 run-controller stderr-text)
+
+(use fixtures/hand-back-fixture ->value-file gh-fixture
+                                item-log-file merge-settings
+                                occurrences rmap-fixture run
+                                sequence-text setup
+                                write-items)
+
+(def earlier-build "rm-945e")
+
+(def later-build "rm-2c37")
+
+(def disjoint-build "rm-45e9")
+
+(defstruct overlap-run
+  :code int
+  :log string
+  :sequence string)
+
+(defn waiting-root (name)
+  (setup-state name "waiting"
+               (vec later-build earlier-build)
+               (vec "116" "117")))
+
+(defn run-two-passes (root)
+  (let (output (unwrap-ok (run-polling root)))
+    (->overlap-run :code (exit-code output)
+                   :log (stderr-text output)
+                   :sequence (sequence-text root))))
+
+(defn run-polling (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll") (str "0"))))
+
+(defn run-root (root)
+  (let (output (unwrap-ok (run root)))
+    (->overlap-run :code (exit-code output)
+                   :log (stderr-text output)
+                   :sequence (sequence-text root))))
+
+(defn setup-state (name state items numbers)
+  (unwrap-ok (setup name
+                    (state-settings state)
+                    (files-for items numbers))))
+
+(defn state-settings (state)
+  (merge-settings (str "overlap/" state "-next")
+                  (str "overlap/" state "-items")))
+
+(defn files-for (items numbers)
+  (let (files (ledger-files items))
+    (reduce (pull-request-files numbers) files
+      (fn (all file)
+        (do (push! all (clone file)) all)))))
+
+(defn ledger-files (items)
+  (reduce items (vec)
+    (fn (files item)
+      (do
+        (push! files
+               (overlap-file (str "item-" item ".json") (str "item-" item)))
+        (push! files
+               (overlap-file (str "reports-" item ".json")
+                             (str "reports-" item)))
+        files))))
+
+(defn pull-request-files (numbers)
+  (reduce numbers (vec (item-log-file))
+    (fn (files number)
+      (do
+        (push! files
+               (->value-file :name (str "files-" number ".txt")
+                             :text (files-fixture number)))
+        (push! files
+               (->value-file :name (str "view-" number ".json")
+                             :text (gh-fixture "pr-view-113-mergeable")))
+        files))))
+
+(defn busy-fixture ()
+  (unwrap-ok (read-text "tests/fixtures/rmap/busy-error.json")))
+
+(defn files-fixture (number)
+  (unwrap-ok (read-text (as-str (str "tests/fixtures/gh/files/pr-"
+                                     number ".txt")))))
+
+(defn move-to-state (root state)
+  (unwrap-ok (write-items
+               root
+               (vec (overlap-file (str "next.json") (str state "-next"))
+                    (overlap-file (str "items.json") (str state "-items"))))))
+
+(defn overlap-file (name fixture)
+  (->value-file :name name
+                :text (rmap-fixture (str "overlap/" fixture))))
+
+(defn review-started? (run item)
+  (contains? (as-str (:sequence run))
+             (as-str (str "rmap review start " item " "))))
+
+(deftest reviews-only-the-earlier-of-two-overlapping-pull-requests
+  (let (run (run-root (waiting-root "overlap-waiting")))
+    (assert (= (:code run) 0))
+    (assert (review-started? run earlier-build))
+    (assert (not (review-started? run later-build)))))
+
+(deftest prints-the-pull-request-and-the-shared-files-a-review-waits-on
+  (let (run (run-root (waiting-root "overlap-waiting-line")))
+    (assert (contains? (as-str (:log run))
+                       (as-str (str later-build))))
+    (assert (contains?
+              (as-str (:log run))
+              "waits on #117 (rm-945e) · tests/controller-loop-test.knv"))))
+
+(deftest reads-the-changed-files-of-each-open-pull-request
+  (let (run (run-root (waiting-root "overlap-changed-files")))
+    (assert (contains? (as-str (:sequence run))
+                       "gh api --paginate repos/{owner}/{repo}/pulls/116/files --jq .[].filename"))
+    (assert (contains? (as-str (:sequence run))
+                       "gh api --paginate repos/{owner}/{repo}/pulls/117/files --jq .[].filename"))))
+
+(deftest reviews-a-pull-request-that-overlaps-no-other
+  (let (run (run-root (setup-state "overlap-disjoint"
+                                   "disjoint"
+                                   (vec disjoint-build later-build)
+                                   (vec "121" "116"))))
+    (assert (= (:code run) 0))
+    (assert (review-started? run disjoint-build))
+    (assert (not (contains? (as-str (:log run)) "waits on")))))
+
+(deftest starts-the-waiting-review-once-the-overlapping-pull-request-merges
+  (let (root (waiting-root "overlap-release"))
+    (let (held (run-root root))
+      (do
+        (move-to-state root "merged")
+        (let (released (run-root root))
+          (do
+            (assert (not (review-started? held later-build)))
+            (assert (= (:code released) 0))
+            (assert (review-started? released later-build))))))))
+
+(deftest prints-the-waiting-line-once-while-the-wait-lasts
+  (let (root (unwrap-ok (setup "overlap-print-once"
+                               (assoc (state-settings "waiting") :stop-after 3)
+                               (files-for (vec later-build earlier-build)
+                                          (vec "116" "117")))))
+    (let (run (run-two-passes root))
+      (do
+        (assert (= (occurrences (:sequence run)
+                                (str "gh api --paginate repos/{owner}/{repo}/pulls/116/files --jq .[].filename"))
+                   2))
+        (assert (= (occurrences (:log run) (str "waits on #117"))
+                   1))))))
+
+(deftest stops-on-a-failed-changed-files-read
+  (let (root (waiting-root "overlap-files-fail"))
+    (do
+      (unwrap-ok (write-items root
+                              (vec (->value-file :name (str "files-116-error")
+                                                 :text (str "HTTP 502: Server Error")))))
+      (let (run (run-root root))
+        (do
+          (assert (= (:code run) 1))
+          (assert (contains? (as-str (:sequence run))
+                             (as-str (str
+                                       "ringleader send fake-manager review: "
+                                       later-build
+                                       ": `gh api --paginate repos/{owner}/{repo}/pulls/116/files --jq .[].filename`"))))
+          (assert (not (contains? (as-str (:sequence run))
+                                  "rmap review start"))))))))
+
+(deftest retries-a-busy-report-list-on-the-next-pass
+  (let (root (unwrap-ok (setup "overlap-busy-reports"
+                               (assoc (state-settings "waiting") :stop-after 3)
+                               (files-for (vec later-build earlier-build)
+                                          (vec "116" "117")))))
+    (do
+      (unwrap-ok (write-items root
+                              (vec (->value-file :name (str "reports-"
+                                                            later-build
+                                                            "-busy.json")
+                                                 :text (busy-fixture)))))
+      (let (run (run-two-passes root))
+        (do
+          (assert (contains? (as-str (:log run)) "retrying"))
+          (assert (contains? (as-str (:log run)) "waits on #117"))
+          (assert (review-started? run earlier-build)))))))
+
+(deftest keeps-the-printed-holds-across-a-busy-retry
+  (let (root (unwrap-ok (setup "overlap-busy-review"
+                               (assoc (state-settings "waiting")
+                                      :stop-after 3
+                                      :review-exit 3
+                                      :review-error (str (trim (as-str (busy-fixture)))))
+                               (files-for (vec later-build earlier-build)
+                                          (vec "116" "117")))))
+    (let (run (run-two-passes root))
+      (do
+        (assert (contains? (as-str (:log run)) "retrying"))
+        (assert (= (occurrences (:sequence run)
+                                (str "rmap review start " earlier-build))
+                   2))
+        (assert (= (occurrences (:log run) (str "waits on #117"))
+                   1))))))

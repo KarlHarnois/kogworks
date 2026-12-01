@@ -36,12 +36,9 @@
 (use controller/factory factory-config read-factory
                         read-manager read-runner)
 
-(use controller/fields field-error->message)
-
 (use controller/item-list active-count active-ids
                           read-item-list)
 
-(use controller/json json-error->message parse-json)
 (use controller/lifecycle empty-progress log-progress)
 (use controller/log ->stop-load active-reading)
 (use controller/log-lines log-item)
@@ -89,11 +86,20 @@
 
 (use controller/rmap-error rmap-error-of)
 
-(use controller/process ->command canonical-path command
+(use controller/process ->command canonical-path
                         command-detail execute successful?)
 
 (use controller/remote read-remote)
+
+(use controller/rmap-poll poll-max-active poll-next
+                          poll-ready)
+
 (use controller/approval-carry carry-approval carry-outcome)
+(use controller/overlap overlap-hold)
+
+(use controller/overlap-pass check-overlaps checked-overlaps
+                             held-skip-ids)
+
 (use controller/item item-detail review-kind)
 
 (use controller/review design-seat review-approval
@@ -124,10 +130,8 @@
                       action-kind action-kind->text
                       controller-actions-skipping
                       first-dispatch-skipping item-action
-                      lists-action? next-line
-                      parse-next-response
-                      parse-ready-response roadmap-load
-                      roadmap-max-active with-unique-id)
+                      lists-action? next-line roadmap-load
+                      with-unique-id)
 
 (use controller/runner ->send-request)
 
@@ -155,6 +159,7 @@
 
 (defstruct pass-progress
   :outcome pass-outcome
+  :holds (vec overlap-hold)
   :watch session-watch
   :items (vec log-item)
   :marks pass-marks)
@@ -191,6 +196,7 @@
   :remote (option string))
 
 (defstruct run-state
+  :holds (vec overlap-hold)
   :watch session-watch
   :progress log-progress
   :roadmap-scope roadmap-scope
@@ -234,6 +240,7 @@
   (signalled stop-signal))
 
 (defstruct pass-carry
+  :holds (vec overlap-hold)
   :watch session-watch)
 
 (defenum halt-events
@@ -441,6 +448,7 @@
                                     load))
         (run-controller-loop repo config settings mode
                              (->run-state
+                               :holds (vec)
                                :watch (->session-watch :checked-at none
                                                        :watched (vec)
                                                        :cleanup (fresh-cleanup-memory)
@@ -524,6 +532,7 @@
   (let (mark (print-retrying (:remote settings)
                              (ref (:retry plan)))
         printed (assoc state
+                       :holds (clone (:holds (:carry plan)))
                        :watch (clone (:watch (:carry plan)))
                        :busy (some (clone (:streak (:retry plan))))
                        :quiet (quiet-after-line (clone (:quiet state))
@@ -618,9 +627,11 @@
     ((err failure)
      (err (failure-halt (->failure-report :manager (configured-manager config)
                                           :error failure)
-                        (->pass-carry :watch (clone (:watch progress))))))
+                        (->pass-carry :holds (clone (:holds progress))
+                                      :watch (clone (:watch progress))))))
     ((ok printed)
-     (ok (->run-state :watch (clone (:watch progress))
+     (ok (->run-state :holds (clone (:holds progress))
+                      :watch (clone (:watch progress))
                       :progress (clone (:progress printed))
                       :roadmap-scope (clone (:roadmap-scope state))
                       :busy none
@@ -729,8 +740,15 @@
                   (pass-halt/failed report (state-carry state))))
             watch (checked-step
                     (pass-sessions repo config settings (:watch state) lines)
-                    state))
-    (checked-halt (run-pass-from repo config settings lines merged watch))))
+                    state)
+            overlaps (checked-step (check-overlaps repo
+                                                   (:merge-wait settings)
+                                                   (configured-manager config)
+                                                   (:holds state)
+                                                   lines)
+                                   state))
+    (checked-halt (run-pass-from repo config settings lines
+                                 merged watch overlaps))))
 
 (type pass-sessions
   (fn ((ref str)
@@ -834,7 +852,8 @@
     (none (pass-halt/failed report carry))))
 
 (defn state-carry (state)
-  (->pass-carry :watch (clone (:watch state))))
+  (->pass-carry :holds (clone (:holds state))
+                :watch (clone (:watch state))))
 
 (defn pass-merges (repo config settings)
   (map-err (check-merges repo config
@@ -869,14 +888,14 @@
        (ref controller-settings)
        (ref (vec next-line))
        (ref merge-pass)
-       checked-sessions)
+       checked-sessions checked-overlaps)
     (result pass-progress pass-halt)))
 
-(defn run-pass-from (repo config settings lines merged checked)
+(defn run-pass-from (repo config settings lines merged checked overlaps)
   (let-try (now (map-err (pass-clock config)
-                  (fn (report) (failed-with-carry report checked)))
+                  (fn (report) (failed-with-carry report checked overlaps)))
             sent (map-err (pass-notices repo config settings lines now)
-                   (fn (report) (failed-with-carry report checked))))
+                   (fn (report) (failed-with-carry report checked overlaps))))
     (let (manager (configured-manager config)
           delivered (deliver-due-notices repo config settings lines now))
       (with-notices (with-earlier-items
@@ -885,15 +904,16 @@
                         repo config manager settings
                         (start-guard-of repo config settings checked)
                         lines
-                        (clone (:skip-ids merged))))
+                        (held-skip-ids merged overlaps)))
                     (later-line sent delivered)
-                    checked))))
+                    checked overlaps))))
 
-(defn failed-with-carry (report checked)
-  (pass-halt/failed report (checked-carry checked)))
+(defn failed-with-carry (report checked overlaps)
+  (pass-halt/failed report (checked-carry checked overlaps)))
 
-(defn checked-carry (checked)
-  (->pass-carry :watch (clone (:watch checked))))
+(defn checked-carry (checked overlaps)
+  (->pass-carry :holds (clone (:holds overlaps))
+                :watch (clone (:watch checked))))
 
 (defn pass-notices (repo config settings lines now)
   (map-err (send-notices (ref (notice-route-of repo config settings now))
@@ -944,20 +964,23 @@
                   :clock (->notice-clock :now now
                                          :stall (:stall-seconds settings))))
 
-(defn with-notices (outcome notice-line checked)
+(defn with-notices (outcome notice-line checked overlaps)
   (match outcome
     ((ok actions)
      (ok (->pass-progress :outcome (clone (:outcome actions))
+                          :holds (clone (:holds overlaps))
                           :watch (with-start-notes (clone (:watch checked))
                                                    (:start-notes actions))
                           :items (clone (:items actions))
                           :marks (->pass-marks
                                    :session-line (clone (:last-line checked))
                                    :notice-line notice-line
-                                   :action-line (clone (:last-line actions))
+                                   :action-line (later-line
+                                                  (clone (:last-line overlaps))
+                                                  (clone (:last-line actions)))
                                    :event-line last-line/silent))))
     ((err report)
-     (err (pass-halt/failed (clone report) (checked-carry checked))))))
+     (err (failed-with-carry (clone report) checked overlaps)))))
 
 (type start-guard-of
   (fn ((ref str)
@@ -1450,109 +1473,6 @@
                             :start-notes (vec))))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))))
-
-(defn poll-next (repo config)
-  (let (command (next-command (:roadmap config)))
-    (let (outcome (execute repo command))
-      (if (successful? outcome)
-        (check-next-output command (:stdout outcome))
-        (err (command-failed (str "next") command outcome))))))
-
-(defn check-next-output (command text)
-  (let (document (parse-document (str "next") command text))
-    (match document
-      ((err failure) (err failure))
-      ((ok value) (check-next-document command value)))))
-
-(defn check-next-document (command document)
-  (match (parse-next-response document)
-    ((ok lines) (ok lines))
-    ((err reason)
-     (err (output-failed (str "next") command reason)))))
-
-(defn poll-ready (repo config)
-  (let (command (ready-command (:roadmap config)))
-    (let (outcome (execute repo command))
-      (if (successful? outcome)
-        (check-ready-output command (:stdout outcome))
-        (err (command-failed (str "ready") command outcome))))))
-
-(defn check-ready-output (command text)
-  (let (document (parse-document (str "ready") command text))
-    (match document
-      ((err failure) (err failure))
-      ((ok value) (check-ready-document command value)))))
-
-(defn check-ready-document (command document)
-  (match (parse-ready-response document)
-    ((ok items) (ok items))
-    ((err reason)
-     (err (output-failed (str "ready") command reason)))))
-
-(defn poll-max-active (repo config)
-  (let (command (roadmap-list-command)
-        outcome (execute repo command))
-    (if (successful? outcome)
-      (check-roadmap-list-output command
-                                 (:stdout outcome)
-                                 (:roadmap config))
-      (err (command-failed (str "roadmap list") command outcome)))))
-
-(type check-roadmap-list-output
-  (fn ((ref command)
-       (ref string)
-       (ref string))
-    (result (option int) controller-error)))
-
-(defn check-roadmap-list-output (command text roadmap)
-  (let-try (document (parse-document (str "roadmap list") command text))
-    (map-err (roadmap-max-active document (as-str roadmap))
-      (fn (failure)
-        (output-failed (str "roadmap list")
-                       command
-                       (field-error->message failure))))))
-
-(defn roadmap-list-command ()
-  (->command :program (str "rmap")
-             :args (vec (str "list") (str "--json"))
-             :label (str "rmap list --json")))
-
-(defn parse-document (action command text)
-  (match (parse-json (as-str text))
-    ((ok document) (ok document))
-    ((err failure)
-     (err (output-failed action command (json-error->message failure))))))
-
-(type output-failed
-  (fn (string (ref command) string) controller-error))
-
-(defn output-failed (action command reason)
-  (controller-error/command-failed (->action-failure
-                                     :effect command-effect/no-ledger-change
-                                     :action action
-                                     :item none
-                                     :command (clone (:label command))
-                                     :code 0
-                                     :detail (str "invalid JSON: " reason)
-                                     :rmap-error none)))
-
-(defn command-failed (action command outcome)
-  (controller-error/command-failed (->action-failure
-                                     :effect command-effect/no-ledger-change
-                                     :action action
-                                     :item none
-                                     :command (clone (:label command))
-                                     :code (:code outcome)
-                                     :detail (command-detail outcome)
-                                     :rmap-error (rmap-error-of outcome))))
-
-(defn ready-command (roadmap)
-  (->command :program (str "rmap")
-             :args (vec (str "ready")
-                        (str "--roadmap")
-                        (clone roadmap)
-                        (str "--json"))
-             :label (str "rmap ready --roadmap " roadmap " --json")))
 
 (defn out-of-scope-error (config action)
   (let (command (next-command (:roadmap config)))
