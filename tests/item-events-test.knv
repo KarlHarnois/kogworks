@@ -1,0 +1,86 @@
+(use controller/hand-back-record hand-back-reason)
+(use controller/item-events read-item-events)
+(use controller/review-evidence review-evidence-read)
+(use support/event-log parse-events status-event)
+(use support/factories/log-items a-log-item)
+(use support/factories/merge-records a-hand-back)
+
+(use support/item-shows failed-show-message failing-reads
+                        showing-reads)
+
+(defn fixing-entries ()
+  (let (log (unwrap-ok (parse-events
+                         (vec (status-event
+                                "rm-fake" 4 "item-advanced"
+                                "rm-0001" "in_review"
+                                "fixing")))))
+    (clone (:entries log))))
+
+(defn claim-entries ()
+  (let (log (unwrap-ok (parse-events (vec (status-event
+                                            "rm-fake" 4
+                                            "item-claimed"
+                                            "rm-0001" "open"
+                                            "dispatched")))))
+    (clone (:entries log))))
+
+(defn handed-back-item ()
+  (assoc (listed-item)
+         :hand-back (some (assoc (a-hand-back)
+                                 :reason (hand-back-reason/conflict (str
+                                                                      "main"))
+                                 :after 3))))
+
+(defn listed-item ()
+  (assoc (a-log-item)
+         :id (str "rm-0001")
+         :title (str "Listed rm-0001")))
+
+(deftest keeps-the-hand-back-of-a-listed-item-on-its-fixing-event
+  (let (item (handed-back-item)
+        events (read-item-events (ref (showing-reads))
+                                 (ref (vec (clone item)))
+                                 (ref (fixing-entries))))
+    (assert (= (:hand-back (:item (at events 0)))
+               (clone (:hand-back item))))))
+
+(deftest uses-a-listed-item-without-showing-it
+  (let (events (read-item-events (ref (failing-reads))
+                                 (ref (vec (listed-item)))
+                                 (ref (claim-entries))))
+    (assert (= (:title (:item (at events 0)))
+               (str "Listed rm-0001")))
+    (assert (= (:read-error (at events 0)) none))))
+
+(deftest shows-the-evidence-of-a-listed-item-going-back-to-fixing
+  (let (events (read-item-events (ref (showing-reads))
+                                 (ref (vec (listed-item)))
+                                 (ref (fixing-entries))))
+    (match (:evidence (at events 0))
+      ((review-evidence-read/read evidence)
+       (assert (= (:criteria-count evidence) 1)))
+      (_ (assert false)))))
+
+(deftest marks-the-evidence-unreadable-when-its-show-fails
+  (let (events (read-item-events (ref (failing-reads))
+                                 (ref (vec (listed-item)))
+                                 (ref (fixing-entries))))
+    (assert (= (:evidence (at events 0))
+               (review-evidence-read/unreadable (failed-show-message))))))
+
+(deftest shows-an-item-the-controller-does-not-list
+  (let (events (read-item-events (ref (showing-reads))
+                                 (ref (vec))
+                                 (ref (claim-entries))))
+    (assert (= (:title (:item (at events 0)))
+               (str "Shown rm-0001")))
+    (assert (= (:read-error (at events 0)) none))))
+
+(deftest keeps-the-read-error-of-an-unlisted-item
+  (let (events (read-item-events (ref (failing-reads))
+                                 (ref (vec))
+                                 (ref (claim-entries))))
+    (assert (= (:title (:item (at events 0)))
+               (str "rm-0001")))
+    (assert (= (:read-error (at events 0))
+               (some (failed-show-message))))))
