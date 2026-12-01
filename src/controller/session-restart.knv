@@ -1,48 +1,30 @@
 (module
-  "Reads the runner's sessions in this repository and the rmap event that started each turn, restarts each exited or stopped worker or reviewer session, nudges each one that waits too long, starts each one the runner does not list, and tells the manager when a restart, a nudge or a start fails or the controller gives up.")
+  "Takes the planned step of each worker or reviewer session on its turn: restarts, nudges or starts it, or tells the manager the controller leaves it, after it retells the messages the manager did not get.")
 
-(use controller/factory factory-config)
-
-(use controller/failure ->action-failure command-effect
-                        controller-error error->message)
-
-(use controller/json json-error->message parse-json)
-(use controller/log log-status)
 (use controller/log-mark last-line later-line)
-(use controller/log-report print-session read-log-item)
-(use controller/merge-commands log-command)
-(use controller/signal stop-pending?)
-(use controller/rmap-error rmap-error-of)
 
-(use controller/process command command-detail execute
-                        successful?)
+(use controller/manager-notice ->unsent-report
+                               notify-manager retry-unsent
+                               unsent-report)
 
-(use controller/runner ->send-request runner runner-error
-                       runner-repo runner-request
-                       session-state)
+(use controller/missing-session-start start-session)
 
-(use controller/runner-adapter command-for repos-from-output
-                               runner-error->message
-                               runner-sessions-from-output
-                               send-command-for)
+(use controller/session-revival nudge-session
+                                restart-session)
 
-(use controller/session-start missing-start-command)
+(use controller/session-command session-route)
 
-(use controller/session-watch ->session-view give-up-cause
-                              idle-clock max-nudges
-                              max-restarts max-starts
+(use controller/session-watch give-up-cause idle-clock
                               missing-turn
                               plan-session-steps
-                              repo-name-of session-step
-                              session-turn session-view
-                              stuck-turn turn-kind->text
-                              turn-role-of watched-session
-                              with-turn-start)
+                              session-step session-turn
+                              session-view stuck-turn
+                              watched-session)
 
-(export ->session-route read-session-view read-turn-starts
-        restart-stuck restarted-sessions session-route)
+(use controller/signal stop-pending?)
+(use controller/turn-notice give-up-notice missing-notice)
 
-(def session-check-action (str "session check"))
+(export restart-stuck restarted-sessions)
 
 (defstruct restarted-sessions
   :watched (vec watched-session)
@@ -51,66 +33,6 @@
 (defstruct taken-session
   :record watched-session
   :last-line last-line)
-
-(defstruct unsent-report
-  :unsent (vec string)
-  :last-line last-line)
-
-(defstruct retried-notice
-  :delivery notice-delivery
-  :last-line last-line)
-
-(defstruct session-route
-  :repo string
-  :remote (option string)
-  :config factory-config)
-
-(defenum session-success
-  restarted
-  (nudged int))
-
-(defenum session-fault
-  (restart-failed string)
-  (restart-prompt-failed string)
-  (nudge-failed int string))
-
-(defstruct session-failure
-  :reason string
-  :status log-status
-  :lead string)
-
-(defenum notice-delivery
-  sent
-  unsent)
-
-(type read-session-view
-  (fn ((ref session-route))
-    (result session-view controller-error)))
-
-(defn read-session-view (route)
-  (let-try (repos-text (run-runner route runner-request/list-repos)
-            repos (runner-output route
-                                 runner-request/list-repos
-                                 (repos-from-output (as-str repos-text)))
-            name (repo-name route repos)
-            sessions-text (run-runner route runner-request/list-sessions)
-            sessions (runner-output route
-                                    runner-request/list-sessions
-                                    (runner-sessions-from-output (as-str sessions-text))))
-    (ok (->session-view :repo name :listed sessions))))
-
-(type read-turn-starts
-  (fn ((ref session-route) (vec session-turn))
-    (result (vec session-turn) controller-error)))
-
-(defn read-turn-starts (route turns)
-  (reduce turns (ok (vec))
-    (fn (read turn)
-      (then-ok read
-        (fn (found)
-          (map-ok (read-turn-start route turn)
-            (fn (started)
-              (do (push! found started) found))))))))
 
 (type restart-stuck
   (fn ((ref session-route)
@@ -130,86 +52,74 @@
                    (fn (mark step)
                      (later-line mark (clone (:last-line step))))))))
 
-(defn runner-output (route request parsed)
-  (map-err parsed
-    (fn (failure) (runner-failed route request failure))))
-
-(type runner-failed
-  (fn ((ref session-route) runner-request runner-error)
-    controller-error))
-
-(defn runner-failed (route request failure)
-  (check-failed (request-label route request)
-                0
-                (runner-error->message failure)
-                none))
-
-(type request-label
-  (fn ((ref session-route) runner-request) string))
-
-(defn request-label (route request)
-  (match (command-for (runner-of route) request)
-    ((ok command) (clone (:label command)))
-    ((err _) (str "runner"))))
-
-(type repo-name
-  (fn ((ref session-route) (vec runner-repo))
-    (result string controller-error)))
-
-(defn repo-name (route repos)
-  (ok-or (repo-name-of (ref repos)
-                       (as-str (:repo route)))
-         (check-failed (request-label route runner-request/list-repos)
-                       0
-                       (str "the runner lists no repo at " (:repo route))
-                       none)))
-
-(defn check-failed (label code detail rmap-error)
-  (controller-error/command-failed (->action-failure
-                                     :effect command-effect/no-ledger-change
-                                     :action (clone session-check-action)
-                                     :item none
-                                     :command (str label)
-                                     :code code
-                                     :detail (str detail)
-                                     :rmap-error rmap-error)))
-
-(type read-turn-start
-  (fn ((ref session-route) (ref session-turn))
-    (result session-turn controller-error)))
-
-(defn read-turn-start (route turn)
-  (let (command (log-command (:item turn)))
-    (let-try (text (run-rmap-command route (clone command))
-              log (map-err (parse-json (as-str text))
-                    (fn (failure)
-                      (check-failed (:label command)
-                                    0
-                                    (str "invalid JSON: "
-                                         (json-error->message failure))
-                                    none))))
-      (ok (with-turn-start (clone turn) (ref log))))))
-
 (type take-step
   (fn ((ref session-route) (ref session-step))
     taken-session))
 
 (defn take-step (route step)
   (if (stop-pending?)
-    (untouched-session step)
+    (->taken-session :record (step-record step)
+                     :last-line last-line/silent)
     (take-planned-step route step)))
 
-(type untouched-session
-  (fn ((ref session-step)) taken-session))
+(type take-planned-step
+  (fn ((ref session-route) (ref session-step))
+    taken-session))
 
-(defn untouched-session (step)
-  (->taken-session :record (untouched-record step)
-                   :last-line last-line/silent))
+(defn take-planned-step (route step)
+  (let (record (step-record step)
+        retried (retry-unsent route (:turn record) (:unsent record))
+        reported (report-step route step (clone (:unsent retried))))
+    (->taken-session :record (assoc record :unsent (clone (:unsent reported)))
+                     :last-line (later-line (clone (:last-line retried))
+                                            (clone (:last-line reported))))))
 
-(type untouched-record
+(type report-step
+  (fn ((ref session-route)
+       (ref session-step)
+       (vec string))
+    unsent-report))
+
+(defn report-step (route step unsent)
+  (match step
+    ((restart stuck) (restart-session route stuck unsent))
+    ((nudge stuck idle)
+     (nudge-session route stuck (clone idle) unsent))
+    ((start missing) (start-session route missing unsent))
+    ((give-up stuck cause)
+     (give-up-session route stuck cause unsent))
+    ((give-up-start missing)
+     (give-up-start route missing unsent))
+    ((keep _)
+     (->unsent-report :unsent unsent :last-line last-line/silent))))
+
+(type give-up-session
+  (fn ((ref session-route)
+       (ref stuck-turn)
+       (ref give-up-cause)
+       (vec string))
+    unsent-report))
+
+(defn give-up-session (route stuck cause unsent)
+  (let (turn (:turn (:record stuck)))
+    (notify-manager route turn
+                    (give-up-notice turn (:state stuck) cause)
+                    unsent)))
+
+(type give-up-start
+  (fn ((ref session-route)
+       (ref missing-turn)
+       (vec string))
+    unsent-report))
+
+(defn give-up-start (route missing unsent)
+  (let (turn (:turn (:record missing)))
+    (notify-manager route turn (missing-notice turn) unsent)))
+
+(type step-record
   (fn ((ref session-step)) watched-session))
 
-(defn untouched-record (step)
+(defn step-record (step)
   (match step
     ((restart stuck) (clone (:record stuck)))
     ((nudge stuck _) (clone (:record stuck)))
@@ -217,593 +127,3 @@
     ((give-up stuck _) (clone (:record stuck)))
     ((give-up-start missing) (clone (:record missing)))
     ((keep record) (clone record))))
-
-(type take-planned-step
-  (fn ((ref session-route) (ref session-step))
-    taken-session))
-
-(defn take-planned-step (route step)
-  (match step
-    ((restart stuck) (restart-session route stuck))
-    ((nudge stuck idle) (nudge-session route stuck idle))
-    ((start missing) (start-session route missing))
-    ((give-up stuck cause)
-     (give-up-session route stuck (clone cause)))
-    ((give-up-start missing) (give-up-start route missing))
-    ((keep record) (kept-session route (clone record)))))
-
-(type restart-session
-  (fn ((ref session-route) (ref stuck-turn))
-    taken-session))
-
-(defn restart-session (route stuck)
-  (let (retried (retry-unsent route (turn-of stuck) (unsent-of stuck))
-        outcome (restart-and-prompt route stuck))
-    (reported-session (:record stuck)
-                      (ref retried)
-                      (report-outcome route stuck outcome
-                                      (clone (:unsent retried))))))
-
-(type nudge-session
-  (fn ((ref session-route) (ref stuck-turn) int)
-    taken-session))
-
-(defn nudge-session (route stuck idle)
-  (let (retried (retry-unsent route (turn-of stuck) (unsent-of stuck))
-        outcome (nudge-prompt route stuck idle))
-    (reported-session (:record stuck)
-                      (ref retried)
-                      (report-outcome route stuck outcome
-                                      (clone (:unsent retried))))))
-
-(type reported-session
-  (fn ((ref watched-session) (ref unsent-report) unsent-report)
-    taken-session))
-
-(defn reported-session (record retried reported)
-  (->taken-session :record (assoc (clone record)
-                                  :unsent (clone (:unsent reported)))
-                   :last-line (later-line (clone (:last-line retried))
-                                          (clone (:last-line reported)))))
-
-(type give-up-session
-  (fn ((ref session-route) (ref stuck-turn) give-up-cause)
-    taken-session))
-
-(defn give-up-session (route stuck cause)
-  (let (retried (retry-unsent route (turn-of stuck) (unsent-of stuck))
-        message (give-up-message stuck cause)
-        delivery (tell-manager route message)
-        mark (print-turn route
-                         (turn-of stuck)
-                         (cause-status cause)
-                         (str (:session (turn-of stuck))
-                              " still stuck · "
-                              (manager-note route delivery))))
-    (reported-session (:record stuck)
-                      (ref retried)
-                      (->unsent-report :unsent (with-undelivered (clone (:unsent
-                                                                          retried))
-                                                                 message
-                                                                 delivery)
-                                       :last-line mark))))
-
-(type start-session
-  (fn ((ref session-route) (ref missing-turn))
-    taken-session))
-
-(defn start-session (route missing)
-  (let (record (:record missing)
-        turn (:turn record)
-        retried (retry-unsent route turn (:unsent record)))
-    (reported-session record
-                      (ref retried)
-                      (report-start route turn
-                                    (start-missing route missing)
-                                    (clone (:unsent retried))))))
-
-(type start-missing
-  (fn ((ref session-route) (ref missing-turn))
-    (result string controller-error)))
-
-(defn start-missing (route missing)
-  (let-try (command (missing-start-command (as-str (:repo route))
-                                           (:config route)
-                                           (:turn (:record missing))
-                                           (:start-kind missing)))
-    (run-command route command)))
-
-(type report-start
-  (fn ((ref session-route)
-       (ref session-turn)
-       (result string controller-error)
-       (vec string))
-    unsent-report))
-
-(defn report-start (route turn started unsent)
-  (match started
-    ((ok _)
-     (->unsent-report
-       :unsent unsent
-       :last-line (print-turn
-                    route turn log-status/waiting
-                    (str "started " (:session turn) " · was missing"))))
-    ((err failure)
-     (report-start-fault route turn failure unsent))))
-
-(type report-start-fault
-  (fn ((ref session-route)
-       (ref session-turn)
-       controller-error
-       (vec string))
-    unsent-report))
-
-(defn report-start-fault (route turn failure unsent)
-  (if (stop-pending?)
-    (->unsent-report :unsent unsent :last-line last-line/silent)
-    (report-failed-start route turn failure unsent)))
-
-(type report-failed-start
-  (fn ((ref session-route)
-       (ref session-turn)
-       controller-error
-       (vec string))
-    unsent-report))
-
-(defn report-failed-start (route turn failure unsent)
-  (let (message (str (turn-prefix turn)
-                     "the start of missing session "
-                     (:session turn)
-                     " failed: "
-                     (failure-text failure)
-                     (read-hint turn))
-        delivery (tell-manager route message)
-        mark (print-turn route turn log-status/stuck
-                         (str (:session turn)
-                              " start failed · "
-                              (manager-note route delivery))))
-    (->unsent-report :unsent (with-undelivered unsent message delivery)
-                     :last-line mark)))
-
-(type give-up-start
-  (fn ((ref session-route) (ref missing-turn))
-    taken-session))
-
-(defn give-up-start (route missing)
-  (let (record (:record missing)
-        turn (:turn record)
-        retried (retry-unsent route turn (:unsent record))
-        message (str (turn-prefix turn)
-                     "session "
-                     (:session turn)
-                     " is still missing after " max-starts
-                     " starts, so the controller leaves it"
-                     (read-hint turn))
-        delivery (tell-manager route message)
-        mark (print-turn route turn log-status/stuck
-                         (str (:session turn)
-                              " still missing · "
-                              (manager-note route delivery))))
-    (reported-session record
-                      (ref retried)
-                      (->unsent-report :unsent (with-undelivered (clone (:unsent
-                                                                          retried))
-                                                                 message
-                                                                 delivery)
-                                       :last-line mark))))
-
-(type kept-session
-  (fn ((ref session-route) watched-session) taken-session))
-
-(defn kept-session (route record)
-  (let (retried (retry-unsent route (:turn record) (:unsent record)))
-    (->taken-session :record (assoc record :unsent (clone (:unsent retried)))
-                     :last-line (clone (:last-line retried)))))
-
-(type turn-of
-  (fn ((ref stuck-turn))
-    (ref session-turn)))
-
-(defn turn-of (stuck)
-  (:turn (:record stuck)))
-
-(type unsent-of
-  (fn ((ref stuck-turn))
-    (ref (vec string))))
-
-(defn unsent-of (stuck)
-  (:unsent (:record stuck)))
-
-(defn cause-status (cause)
-  (match cause
-    (restart-limit log-status/stuck)
-    (nudge-limit log-status/waiting)))
-
-(type retry-unsent
-  (fn ((ref session-route)
-       (ref session-turn)
-       (ref (vec string)))
-    unsent-report))
-
-(defn retry-unsent (route turn unsent)
-  (reduce unsent (->unsent-report :unsent (vec) :last-line last-line/silent)
-    (fn (left message)
-      (with-retried left
-                    (clone message)
-                    (retried-delivery route turn message)))))
-
-(type with-retried
-  (fn (unsent-report string retried-notice) unsent-report))
-
-(defn with-retried (left message retried)
-  (->unsent-report :unsent (with-undelivered (clone (:unsent left))
-                                             message
-                                             (clone (:delivery retried)))
-                   :last-line (later-line (clone (:last-line left))
-                                          (clone (:last-line retried)))))
-
-(type retried-delivery
-  (fn ((ref session-route)
-       (ref session-turn)
-       (ref string))
-    retried-notice))
-
-(defn retried-delivery (route turn message)
-  (if (stop-pending?)
-    (->retried-notice :delivery notice-delivery/unsent
-                      :last-line last-line/silent)
-    (sent-retry route turn message)))
-
-(type sent-retry
-  (fn ((ref session-route)
-       (ref session-turn)
-       (ref string))
-    retried-notice))
-
-(defn sent-retry (route turn message)
-  (let (delivery (tell-manager route message))
-    (->retried-notice :delivery (clone delivery)
-                      :last-line (print-retried route turn delivery))))
-
-(type print-retried
-  (fn ((ref session-route) (ref session-turn) notice-delivery)
-    last-line))
-
-(defn print-retried (route turn delivery)
-  (match delivery
-    (sent (print-turn route turn log-status/stuck
-                      (str (:session turn)
-                           " · earlier "
-                           (manager-note route delivery))))
-    (unsent last-line/silent)))
-
-(type with-undelivered
-  (fn ((vec string) string notice-delivery)
-    (vec string)))
-
-(defn with-undelivered (unsent message delivery)
-  (match delivery
-    (sent unsent)
-    (unsent (do (push! unsent message) unsent))))
-
-(type restart-and-prompt
-  (fn ((ref session-route) (ref stuck-turn))
-    (result session-success session-fault)))
-
-(defn restart-and-prompt (route stuck)
-  (let (session (:session (turn-of stuck)))
-    (match (run-runner route (runner-request/restart (clone session)))
-      ((ok _) (restart-prompt-outcome route stuck))
-      ((err failure)
-       (err (session-fault/restart-failed (str "the restart of session "
-                                               session
-                                               " failed: "
-                                               (failure-text failure))))))))
-
-(type run-runner
-  (fn ((ref session-route) runner-request)
-    (result string controller-error)))
-
-(defn run-runner (route request)
-  (let-try (command (map-err (command-for (runner-of route) (clone request))
-                      (fn (failure) (runner-failed route request failure))))
-    (run-command route command)))
-
-(type restart-prompt-outcome
-  (fn ((ref session-route) (ref stuck-turn))
-    (result session-success session-fault)))
-
-(defn restart-prompt-outcome (route stuck)
-  (let (session (:session (turn-of stuck)))
-    (match (send-session route stuck (restart-prompt stuck))
-      ((ok _) (ok session-success/restarted))
-      ((err failure)
-       (err (session-fault/restart-prompt-failed
-              (str "session " session
-                   " restarted, but its prompt failed: "
-                   (failure-text failure))))))))
-
-(type nudge-prompt
-  (fn ((ref session-route) (ref stuck-turn) int)
-    (result session-success session-fault)))
-
-(defn nudge-prompt (route stuck idle)
-  (let (session (:session (turn-of stuck))
-        minutes (idle-minutes idle))
-    (match (send-session route stuck (nudge-text stuck minutes))
-      ((ok _) (ok (session-success/nudged minutes)))
-      ((err failure)
-       (err (session-fault/nudge-failed minutes
-                                        (str "the nudge to session "
-                                             session
-                                             " failed: "
-                                             (failure-text failure))))))))
-
-(defn idle-minutes (idle) (/ idle 60))
-
-(type send-session
-  (fn ((ref session-route) (ref stuck-turn) string)
-    (result string controller-error)))
-
-(defn send-session (route stuck message)
-  (run-command route
-               (send-command-for (runner-of route)
-                                 (->send-request :session (clone (:session (turn-of
-                                                                             stuck)))
-                                                 :message message))))
-
-(type report-outcome
-  (fn ((ref session-route)
-       (ref stuck-turn)
-       (result session-success session-fault)
-       (vec string))
-    unsent-report))
-
-(defn report-outcome (route stuck outcome unsent)
-  (match outcome
-    ((ok success)
-     (->unsent-report :unsent unsent
-                      :last-line (print-turn route
-                                             (turn-of stuck)
-                                             (success-status success)
-                                             (success-text stuck success))))
-    ((err fault) (report-fault route stuck fault unsent))))
-
-(type report-fault
-  (fn ((ref session-route)
-       (ref stuck-turn)
-       session-fault
-       (vec string))
-    unsent-report))
-
-(defn report-fault (route stuck fault unsent)
-  (if (stop-pending?)
-    (->unsent-report :unsent unsent :last-line last-line/silent)
-    (report-failure route stuck
-                    (fault->failure stuck fault)
-                    unsent)))
-
-(defn success-status (success)
-  (match success
-    (restarted log-status/restarted)
-    ((nudged _) log-status/waiting)))
-
-(type success-text
-  (fn ((ref stuck-turn) (ref session-success))
-    string))
-
-(defn success-text (stuck success)
-  (match success
-    (restarted (restarted-text stuck))
-    ((nudged minutes) (nudged-text stuck (clone minutes)))))
-
-(type fault->failure
-  (fn ((ref stuck-turn) session-fault) session-failure))
-
-(defn fault->failure (stuck fault)
-  (match fault
-    ((restart-failed reason)
-     (->session-failure :reason reason
-                        :status log-status/stuck
-                        :lead (str (:session (turn-of stuck))
-                                   " restart failed · ")))
-    ((restart-prompt-failed reason)
-     (->session-failure :reason reason
-                        :status log-status/restarted
-                        :lead (str (restarted-text stuck)
-                                   ", prompt failed · ")))
-    ((nudge-failed minutes reason)
-     (->session-failure :reason reason
-                        :status log-status/waiting
-                        :lead (str (nudged-text stuck minutes)
-                                   ", prompt failed · ")))))
-
-(type report-failure
-  (fn ((ref session-route)
-       (ref stuck-turn)
-       session-failure
-       (vec string))
-    unsent-report))
-
-(defn report-failure (route stuck failure unsent)
-  (let (message (failure-message stuck (clone (:reason failure)))
-        delivery (tell-manager route message)
-        mark (print-turn route
-                         (turn-of stuck)
-                         (:status failure)
-                         (str (:lead failure) (manager-note route delivery))))
-    (->unsent-report :unsent (with-undelivered unsent message delivery)
-                     :last-line mark)))
-
-(type restarted-text
-  (fn ((ref stuck-turn)) string))
-
-(defn restarted-text (stuck)
-  (str "restarted "
-       (:session (turn-of stuck))
-       " · was "
-       (state->text (:state stuck))))
-
-(type nudged-text
-  (fn ((ref stuck-turn) int) string))
-
-(defn nudged-text (stuck minutes)
-  (str "nudged "
-       (:session (turn-of stuck))
-       " · idle " minutes "m"))
-
-(type manager-note
-  (fn ((ref session-route) notice-delivery) string))
-
-(defn manager-note (route delivery)
-  (match delivery
-    (sent (str "message sent to " (manager-of route)))
-    (unsent (str "message to " (manager-of route) " failed"))))
-
-(type print-turn
-  (fn ((ref session-route) (ref session-turn) log-status string)
-    last-line))
-
-(defn print-turn (route turn status text)
-  (let (log-item (read-log-item (as-str (:repo route))
-                                (:item turn)))
-    (print-session (:remote route)
-                   log-item
-                   (turn-role-of (:kind turn))
-                   status text)))
-
-(type tell-manager
-  (fn ((ref session-route) (ref string))
-    notice-delivery))
-
-(defn tell-manager (route message)
-  (let (command (send-command-for (runner-of route)
-                                  (->send-request :session (clone (manager-of
-                                                                    route))
-                                                  :message (clone message))))
-    (match (run-command route command)
-      ((ok _) notice-delivery/sent)
-      ((err _) notice-delivery/unsent))))
-
-(defn failure-text (failure)
-  (match failure
-    ((command-failed report)
-     (str "`"
-          (:command report)
-          "` exited "
-          (:code report)
-          ": "
-          (:detail report)))
-    (_ (error->message failure))))
-
-(type restart-prompt
-  (fn ((ref stuck-turn)) string))
-
-(defn restart-prompt (stuck)
-  (let (turn (turn-of stuck))
-    (str "kogworks restarted this session because it "
-         (state->text (:state stuck))
-         " while rmap named it for the "
-         (turn-kind->text (:kind turn))
-         " action on "
-         (:item turn)
-         ". Continue item "
-         (:item turn)
-         " and record your report with rmap.")))
-
-(type nudge-text
-  (fn ((ref stuck-turn) int) string))
-
-(defn nudge-text (stuck minutes)
-  (let (turn (turn-of stuck))
-    (str
-      "kogworks sent this prompt because this session waited at its prompt for "
-      minutes " minutes while rmap named it for the "
-      (turn-kind->text (:kind turn))
-      " action on "
-      (:item turn)
-      ". It is your turn: continue item "
-      (:item turn)
-      " or record your report with rmap.")))
-
-(type give-up-message
-  (fn ((ref stuck-turn) (ref give-up-cause))
-    string))
-
-(defn give-up-message (stuck cause)
-  (str (turn-prefix (turn-of stuck))
-       "session "
-       (:session (turn-of stuck))
-       " is still "
-       (state->text (:state stuck))
-       (give-up-reason cause)
-       ", so the controller leaves it"
-       (read-hint (turn-of stuck))))
-
-(defn give-up-reason (cause)
-  (match cause
-    (restart-limit (str " after " max-restarts " restarts"))
-    (nudge-limit (str " after " max-nudges " nudge"))))
-
-(type failure-message
-  (fn ((ref stuck-turn) string) string))
-
-(defn failure-message (stuck failure)
-  (str (turn-prefix (turn-of stuck))
-       failure
-       (read-hint (turn-of stuck))))
-
-(defn turn-prefix (turn)
-  (str (turn-kind->text (:kind turn))
-       ": "
-       (:item turn)
-       ": "))
-
-(defn read-hint (turn)
-  (str ". Read `rmap item show " (:item turn) "`."))
-
-(defn state->text (state)
-  (match state
-    (session-state/working (str "working"))
-    (session-state/waiting (str "waiting"))
-    (session-state/exited (str "exited"))
-    (session-state/stopped (str "stopped"))
-    ((session-state/other text) (clone text))))
-
-(type runner-of
-  (fn ((ref session-route)) runner))
-
-(defn runner-of (route)
-  (:runner (:config route)))
-
-(type manager-of
-  (fn ((ref session-route)) (ref string)))
-
-(defn manager-of (route)
-  (:manager (:config route)))
-
-(type run-command
-  (fn ((ref session-route) command)
-    (result string controller-error)))
-
-(defn run-command (route command)
-  (let (outcome (execute (as-str (:repo route)) command))
-    (if (successful? outcome)
-      (ok (clone (:stdout outcome)))
-      (err (check-failed (:label command)
-                         (:code outcome)
-                         (command-detail outcome)
-                         none)))))
-
-(type run-rmap-command
-  (fn ((ref session-route) command)
-    (result string controller-error)))
-
-(defn run-rmap-command (route command)
-  (let (outcome (execute (as-str (:repo route)) command))
-    (if (successful? outcome)
-      (ok (clone (:stdout outcome)))
-      (err (check-failed (:label command)
-                         (:code outcome)
-                         (command-detail outcome)
-                         (rmap-error-of outcome))))))
