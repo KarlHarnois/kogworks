@@ -95,19 +95,19 @@ gh pr create --base {{base}} --assignee @me --title "$(cat target/scratch/pr-tit
 
 **Use the drafted title and body in the command.** If `gh pr create` fails, fix the cause and rerun it at most twice. If it still fails, record a question report and stop.
 
-**Record the done report with `rmap report`.** Run:
+**Record the done report with `rmap report add`.** Run:
 
 ```sh
-rmap report {{item}} --session {{session}} --kind done --pr <number> --head <sha> --file -
+rmap report add {{item}} --session {{session}} --kind done --pr <number> --head <sha> --file -
 ```
 <!-- /build -->
 <!-- report -->
 1. Record the done report.
 
-**Record the done report with `rmap report`.** Run:
+**Record the done report with `rmap report add`.** Run:
 
 ```sh
-rmap report {{item}} --session {{session}} --kind done --file -
+rmap report add {{item}} --session {{session}} --kind done --file -
 ```
 
 **Do not push and open no pull request.** Record only the done report.
@@ -152,7 +152,7 @@ The status word of the done report is not the status of an item.
 **Contact the controller only through rmap.** If a question or a block stops your work, record a question report and stop. Run:
 
 ```sh
-rmap report {{item}} --session {{session}} --kind question --file -
+rmap report add {{item}} --session {{session}} --kind question --file -
 ```
 
 **When you finish, send no chat message.** The controller reads rmap.
