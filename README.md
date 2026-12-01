@@ -179,6 +179,10 @@ If `ringleader restart`, `ringleader new` or `ringleader send` fails, the contro
 
 The controller does not restart, start, nudge or prompt a session that is off its turn.
 
+## Busy ledger
+
+The controller retries an rmap command that fails with the error code `busy`. rmap returns `busy` when another rmap command holds the ledger past the lock timeout. The controller prints a `retrying` line, skips the rest of the pass, and runs the next pass after `--poll` seconds. If the same command fails with `busy` on 3 passes in a row, the controller stops. It then sends the manager a notice that names the command and the error. A pass that completes resets the count. Any other rmap error stops the controller at once.
+
 ## Status
 
 `kogworks status` prints the progress of the factory's roadmap on one screen. The command prints these parts:

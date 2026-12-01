@@ -1,0 +1,69 @@
+(module
+  "Decides whether a pass that rmap failed with a busy ledger runs again on the next pass.")
+
+(use controller/failure action-failure controller-error)
+(use controller/rmap-error rmap-error)
+
+(export ->busy-streak busy-pass-limit busy-retry
+        busy-retry-of busy-streak)
+
+(def busy-pass-limit 3)
+
+(defstruct busy-retry
+  :failure action-failure
+  :streak busy-streak)
+
+(defstruct busy-streak
+  :command string
+  :passes int)
+
+(type busy-retry-of
+  (fn ((ref (option busy-streak))
+       (ref controller-error))
+    (option busy-retry)))
+
+(defn busy-retry-of (streak failure)
+  (match (busy-failure failure)
+    (none none)
+    ((some report)
+     (retry-within-limit (next-streak streak (ref report))
+                         report))))
+
+(defn retry-within-limit (streak report)
+  (if (< (:passes streak) busy-pass-limit)
+    (some (->busy-retry :failure report :streak streak))
+    none))
+
+(type next-streak
+  (fn ((ref (option busy-streak))
+       (ref action-failure))
+    busy-streak))
+
+(defn next-streak (streak report)
+  (->busy-streak :command (clone (:command report))
+                 :passes (inc (earlier-passes streak (:command report)))))
+
+(defn earlier-passes (streak command)
+  (match streak
+    ((some earlier) (same-command-passes earlier command))
+    (none 0)))
+
+(defn same-command-passes (earlier command)
+  (if (= (:command earlier) command)
+    (:passes earlier)
+    0))
+
+(type busy-failure
+  (fn ((ref controller-error))
+    (option action-failure)))
+
+(defn busy-failure (failure)
+  (match failure
+    ((command-failed report) (busy-report report))
+    ((item-list-failed report) (busy-report report))
+    (_ none)))
+
+(defn busy-report (report)
+  (match (:rmap-error report)
+    ((some ledger-busy) (some (clone report)))
+    (_ none)))
