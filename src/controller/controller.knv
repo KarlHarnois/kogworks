@@ -232,7 +232,12 @@
 
 (defenum pass-halt
   (failed failure-report)
+  (failed-after failure-report pass-carry)
   (signalled stop-signal))
+
+(defstruct pass-carry
+  :notices (vec notice)
+  :watch session-watch)
 
 (defenum halt-events
   pending
@@ -328,6 +333,10 @@
 (defn halt-end (halt progress roadmap)
   (match halt
     ((pass-halt/failed report)
+     (run-end/failed (->failed-run :report report
+                                   :progress progress
+                                   :roadmap roadmap)))
+    ((pass-halt/failed-after report _)
      (run-end/failed (->failed-run :report report
                                    :progress progress
                                    :roadmap roadmap)))
@@ -485,7 +494,10 @@
                      (ref (:halt stop)))
     ((some retry)
      (run-controller-loop repo config settings mode
-                          (retry-next-pass settings state retry)))
+                          (retry-next-pass settings
+                                           (carried-state state
+                                                          (ref (:halt stop)))
+                                           retry)))
     (none (halt-end (clone (:halt stop))
                     (halt-progress repo settings state (:events stop))
                     (scoped-roadmap state)))))
@@ -499,7 +511,21 @@
     ((pass-halt/failed report)
      (busy-retry-of (ref (:busy state))
                     (ref (:error report))))
+    ((pass-halt/failed-after report _)
+     (busy-retry-of (ref (:busy state))
+                    (ref (:error report))))
     ((pass-halt/signalled _) none)))
+
+(type carried-state
+  (fn (run-state (ref pass-halt)) run-state))
+
+(defn carried-state (state halt)
+  (match halt
+    ((pass-halt/failed-after _ carry)
+     (assoc state
+            :notices (clone (:notices carry))
+            :watch (clone (:watch carry))))
+    (_ state)))
 
 (defn halt-progress (repo settings state events)
   (match events
@@ -604,8 +630,11 @@
 (defn map-events-result (result settings config state progress)
   (match result
     ((err failure)
-     (err (failure-halt (->failure-report :manager (configured-manager config)
-                                          :error failure))))
+     (err (failure-halt-after (->failure-report :manager (configured-manager
+                                                           config)
+                                                :error failure)
+                              (->pass-carry :notices (clone (:notices progress))
+                                            :watch (clone (:watch progress))))))
     ((ok printed)
      (ok (->run-state :notices (clone (:notices progress))
                       :watch (clone (:watch progress))
@@ -619,6 +648,11 @@
                                                                                 printed))))
                                                line-age-of
                                                (elapsed-seconds settings)))))))
+
+(defn failure-halt-after (report carry)
+  (match (read-stop-signal)
+    ((some signal) (pass-halt/signalled signal))
+    (none (pass-halt/failed-after report carry))))
 
 (defn line-age-of (mark)
   (match mark
@@ -715,7 +749,7 @@
                 (fn (report) (pass-halt/failed report)))
             watch (checked-step
                     (pass-sessions repo config settings (:watch state) lines)))
-    (checked-step (run-pass-from repo config settings
+    (checked-halt (run-pass-from repo config settings
                                  (:notices state)
                                  lines merged watch))))
 
@@ -810,6 +844,11 @@
     ((some signal) (err (pass-halt/signalled signal)))
     (none (ok (do)))))
 
+(defn checked-halt (step)
+  (match (stop-if-signalled)
+    ((err halt) (err halt))
+    ((ok _) step)))
+
 (defn checked-step (step)
   (match (stop-if-signalled)
     ((err halt) (err halt))
@@ -852,10 +891,11 @@
        (ref (vec next-line))
        (ref merge-pass)
        checked-sessions)
-    (result pass-progress failure-report)))
+    (result pass-progress pass-halt)))
 
 (defn run-pass-from (repo config settings notices lines merged checked)
-  (let-try (now (pass-clock config))
+  (let-try (now (map-err (pass-clock config)
+                  (fn (report) (pass-halt/failed report))))
     (let (sent (send-notices (notice-route-of repo config settings)
                              notices lines)
           manager (configured-manager config)
@@ -925,7 +965,11 @@
                                    :notice-line (clone (:last-line sent))
                                    :action-line (clone (:last-line actions))
                                    :event-line last-line/silent))))
-    ((err report) (err report))))
+    ((err report)
+     (err (pass-halt/failed-after (clone report)
+                                  (->pass-carry :notices (clone (:notices sent))
+                                                :watch (clone (:watch
+                                                                checked))))))))
 
 (type start-guard-of
   (fn ((ref str)
