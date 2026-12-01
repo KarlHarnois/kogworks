@@ -34,7 +34,7 @@ A role without `:brief` gets the brief `.kogworks/briefs/<role name>.md`, so the
 
 ## Design reviews
 
-If the factory has a `design-reviewer` role, the controller starts a design reviewer before it merges a build. The first design review of a build covers the whole pull request. Each later design review covers only the change the build branch made since the last design-reviewed head. Design reviews then converge. That change leaves out the code the branch merged from the base branch.
+If `rmap next` lists a review of the kind `design`, the controller starts the `design-reviewer` role. The first design review of a build covers the whole pull request. Each later design review covers only the change the build branch made since the last design-reviewed head. Design reviews then converge. That change leaves out the code the branch merged from the base branch.
 
 The controller fills these placeholders into the design reviewer brief:
 
@@ -97,13 +97,21 @@ If the runner refuses a delete, the controller keeps the session for the rest of
 
 ## Design-review stop
 
-The factory's design-review limit caps the design reviews of a build that ask for changes. `:design-review-limit` sets the limit, which is 3 by default. The count starts after the build's latest design review that approved, on any head. A design approval resets the count to 0. A build with no design approval counts every design review that asked for changes. At the limit, the controller starts no further design reviewer for the build. It raises one rmap decision for the owner instead. The decision names the build, the rounds and the latest design review that asked for changes. It offers three options:
+rmap owns the design-review stop. At start, the controller sets the roadmap's design review in rmap from the factory:
 
-1. Accept the remaining findings as follow-ups. The controller then merges the build on its next merge action.
-2. Run one more design round. The controller then starts one more design reviewer. If that review asks for changes, the controller raises a new decision.
-3. Drop the build.
+| Factory | `rmap roadmap set` flags |
+| --- | --- |
+| a `design-reviewer` role with `:max-rounds <n>` | `--design-review required --max-design-rounds <n>` |
+| a `design-reviewer` role without `:max-rounds` | `--design-review required --no-max-design-rounds` |
+| no `design-reviewer` role | `--design-review off` |
 
-Until the owner accepts option 1 or 2, the controller holds the build and never merges it.
+Only the `design-reviewer` role takes `:max-rounds`, a whole number of at least 1:
+
+```clojure
+(design-reviewer :agent "claude-personal" :max-rounds 3)
+```
+
+rmap counts the design rounds of each build. At the stop, rmap raises a decision for the owner and holds the build until the owner answers. The controller counts no rounds and reads no decision. While the build waits, the controller prints the `waiting` line for the user. After the answer, the controller takes the step that `rmap next` lists, such as a merge. Run `rmap pr review --help` for how rmap counts the rounds.
 
 ## Decision deliveries
 

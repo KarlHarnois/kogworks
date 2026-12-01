@@ -3,7 +3,9 @@
 
 (use knave-commandant switch-state)
 (use controller/agents check-agents)
-(use controller/cap read-cap set-command)
+
+(use controller/cap read-cap settings-command
+                    settings-from-config)
 
 (use controller/cleanup ->cleanup-route clean-sessions
                         cleanup-route)
@@ -32,7 +34,7 @@
                               plan-failures)
 
 (use controller/factory factory-config read-factory
-                        read-manager read-runner role)
+                        read-manager read-runner)
 
 (use controller/fields field-error->message)
 
@@ -53,7 +55,6 @@
                            print-events print-failure
                            print-replay print-signal-stop
                            print-start print-stop
-                           print-stop-raised
                            printed-progress
                            readable-log-items
                            review-log-item
@@ -91,12 +92,12 @@
 
 (use controller/remote read-remote)
 (use controller/approval-carry carry-approval carry-outcome)
-(use controller/item item-detail)
+(use controller/item item-detail review-kind)
 
-(use controller/review design-gate design-review-gate
-                       review-approval review-mode show-item
-                       start-design-review start-review
-                       start-review-with-detail)
+(use controller/review design-seat review-approval
+                       review-mode show-item start-review
+                       start-review-with-detail
+                       start-review-with-role)
 
 (use controller/review-gate check-review-gate review-gate)
 
@@ -183,7 +184,7 @@
 (defenum review-start
   (review item-detail)
   verify
-  (design role item-detail))
+  (design item-detail))
 
 (defenum pass-outcome
   dispatched
@@ -352,7 +353,7 @@
 
 (defn prepare-start (repo config)
   (let-try (_ (check-start-agents repo config)
-            _ (set-start-cap repo config))
+            _ (set-start-settings repo config))
     (map-err (ensure-manager repo config)
       (fn (failure) (start-failure config failure)))))
 
@@ -360,25 +361,28 @@
   (map-err (check-agents repo config)
     (fn (failure) (start-failure config failure))))
 
-(defn set-start-cap (repo config)
+(defn set-start-settings (repo config)
   (match (read-cap repo)
     ((err failure)
      (err (->failure-report :manager (configured-manager config)
                             :error (controller-error/factory-failed failure))))
-    ((ok cap) (run-set-cap repo config cap))))
+    ((ok cap)
+     (run-set-settings repo config
+                       (settings-from-config cap config)))))
 
-(defn run-set-cap (repo config cap)
-  (let (command (set-command cap)
+(defn run-set-settings (repo config settings)
+  (let (command (settings-command settings)
         outcome (execute repo command))
     (if (successful? outcome)
       (ok (do))
       (err (->failure-report :manager (configured-manager config)
-                             :error (cap-command-failed command outcome))))))
+                             :error (settings-command-failed command
+                                                             outcome))))))
 
-(defn cap-command-failed (command outcome)
+(defn settings-command-failed (command outcome)
   (controller-error/command-failed (->action-failure
                                      :effect command-effect/no-ledger-change
-                                     :action (str "max active")
+                                     :action (str "roadmap settings")
                                      :item none
                                      :command (clone (:label command))
                                      :code (:code outcome)
@@ -1181,63 +1185,32 @@
 
 (defn take-controller-action (repo config manager settings action)
   (match (:kind action)
-    (review (carry-or-review repo config manager settings action))
+    ((review (some review-kind/design))
+     (design-review-report repo config manager settings action))
+    ((review _)
+     (carry-or-review repo config manager settings action))
     (verify (gated-review-report repo config manager
                                  settings action
                                  review-start/verify))
-    (merge (start-merge-report repo config manager settings action))
+    (merge (merge-report repo (:runner config) manager settings action))
     (_ (out-of-scope-report config manager action))))
 
-(defn start-merge-report (repo config manager settings action)
-  (match (:design-reviewer config)
-    (none (merge-report repo (:runner config) manager settings action))
-    ((some role)
-     (design-gated-merge repo config manager settings action
-                         role))))
-
-(type design-gated-merge
+(type design-review-report
   (fn ((ref str)
        (ref factory-config)
        (option manager-contact)
        (ref controller-settings)
-       (ref item-action)
-       (ref role))
+       (ref item-action))
     (result action-progress failure-report)))
 
-(defn design-gated-merge (repo config manager settings action role)
-  (match (design-review-gate repo config (:item action))
-    ((err failure)
-     (err (->failure-report :manager manager :error failure)))
-    ((ok gate)
-     (design-gate-outcome repo config manager settings
-                          action role gate))))
-
-(type design-gate-outcome
-  (fn ((ref str)
-       (ref factory-config)
-       (option manager-contact)
-       (ref controller-settings)
-       (ref item-action)
-       (ref role)
-       design-gate)
-    (result action-progress failure-report)))
-
-(defn design-gate-outcome (repo config manager settings action role gate)
-  (match gate
-    (merge (merge-report repo (:runner config) manager settings action))
-    ((due detail)
+(defn design-review-report (repo config manager settings action)
+  (match (show-item repo review-mode/design (:item action))
+    ((ok detail)
      (gated-review-report repo config manager settings
                           action
-                          (review-start/design (clone role) detail)))
-    ((raised raised)
-     (ok (held-progress (print-stop-raised (:remote settings) raised))))
-    (held (ok (held-progress last-line/silent)))))
-
-(defn held-progress (mark)
-  (->action-progress :outcome pass-outcome/held
-                     :items (vec)
-                     :held (vec)
-                     :last-line mark))
+                          (review-start/design detail)))
+    ((err failure)
+     (err (->failure-report :manager manager :error failure)))))
 
 (defn merge-report (repo runner manager settings action)
   (match (start-merge repo runner
@@ -1336,6 +1309,12 @@
                             resolution)))
     (review-gate/pending (ok (held-progress last-line/silent)))))
 
+(defn held-progress (mark)
+  (->action-progress :outcome pass-outcome/held
+                     :items (vec)
+                     :held (vec)
+                     :last-line mark))
+
 (defn conflict-progress (item target resolution)
   (->action-progress :outcome pass-outcome/held
                      :items (vec (assoc (merge-log-item (clone item) target)
@@ -1356,13 +1335,18 @@
     (review-start/verify (start-review-report repo config
                                               manager action
                                               review-mode/verify))
-    ((review-start/design role detail)
-     (review-report manager action
-                    (start-design-review repo config
-                                         (:item action)
-                                         (ref role)
-                                         (ref detail))
-                    review-mode/design))))
+    ((review-start/design detail)
+     (design-start-report repo config manager action detail))))
+
+(defn design-start-report (repo config manager action detail)
+  (let (seat (design-seat config))
+    (review-report manager action
+                   (start-review-with-role repo config
+                                           (:item action)
+                                           (clone (:review-mode seat))
+                                           (ref (:role seat))
+                                           (ref detail))
+                   (clone (:review-mode seat)))))
 
 (defn carried-progress ()
   (->action-progress :outcome pass-outcome/dispatched
