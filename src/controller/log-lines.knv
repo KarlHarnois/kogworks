@@ -10,13 +10,13 @@
                         unknown-agent->text)
 
 (use controller/log ->alive-line ->controller-failure
-                    ->item-line ->pr-summary ->start-line
-                    ->stop-line controller-failure item-line
-                    log-status pr-summary stage-state
-                    sub-line track)
+                    ->item-line ->pr-summary ->retrying-line
+                    ->start-line ->stop-line item-line
+                    log-status pr-summary retrying-line
+                    stage-state sub-line track)
 
 (use controller/merge-target hand-back merge-approval)
-(use controller/rmap-error rmap-error rmap-error-of)
+(use controller/rmap-error rmap-error)
 (use controller/runner-adapter runner-error->message)
 (use controller/rules item-kind)
 (use controller/session-watch turn-role)
@@ -107,18 +107,17 @@
 
 (type retrying-of
   (fn ((ref str) (ref busy-retry))
-    controller-failure))
+    retrying-line))
 
 (defn retrying-of (time retry)
   (let (failure (:failure retry))
-    (->controller-failure
-      :time (str time)
-      :status (str (controller-command-text (:action failure))
-                   " retrying")
-      :sub-lines (vec (sub-line/error (command-error-text failure))
-                      (sub-line/exit (:code failure)
-                                     (clone (:command failure)))
-                      (sub-line/next (busy-retry-next (:streak retry)))))))
+    (->retrying-line :time (str time)
+                     :command (controller-command-text (:action failure))
+                     :error (command-error-text failure)
+                     :exit-code (:code failure)
+                     :exit-command (clone (:command failure))
+                     :passes (:passes (:streak retry))
+                     :limit busy-pass-limit)))
 
 (defn short-head (head)
   (join (collect (map (take (chars (as-str head)) 7)
@@ -493,12 +492,14 @@
     (_ (str "fix the error above, then rerun"))))
 
 (defn command-controller-next (report)
-  (match (rmap-error-of report)
-    (ledger-busy (str "another rmap command holds the ledger, so rerun when it ends"))
-    (missing-roadmap (str "check the roadmap name in .kogworks/factory.knv, then rerun"))
-    ((refused _)
+  (match (:rmap-error report)
+    ((some ledger-busy)
+     (str "another rmap command holds the ledger, so rerun when it ends"))
+    ((some missing-roadmap)
+     (str "check the roadmap name in .kogworks/factory.knv, then rerun"))
+    ((some (refused _))
      (str "read the rmap error message above and fix its cause, then rerun"))
-    (_ (str "fix the error above, then rerun"))))
+    (none (str "fix the error above, then rerun"))))
 
 (defn merge-error-item (cause)
   (match cause
@@ -540,8 +541,3 @@
   (match role
     (turn-role/worker (sub-line/worker text))
     (turn-role/reviewer (sub-line/reviewer text))))
-
-(defn busy-retry-next (streak)
-  (str "another rmap command holds the ledger, so the controller tries again next pass (busy pass "
-       (:passes streak)
-       " of " busy-pass-limit ")"))

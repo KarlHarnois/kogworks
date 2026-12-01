@@ -12,6 +12,7 @@
 (use controller/log-report print-session read-log-item)
 (use controller/merge-commands log-command)
 (use controller/signal stop-pending?)
+(use controller/rmap-error rmap-error-of)
 
 (use controller/process command command-detail execute
                         successful?)
@@ -140,7 +141,8 @@
 (defn runner-failed (route request failure)
   (check-failed (request-label route request)
                 0
-                (runner-error->message failure)))
+                (runner-error->message failure)
+                none))
 
 (type request-label
   (fn ((ref session-route) runner-request) string))
@@ -159,16 +161,18 @@
                        (as-str (:repo route)))
          (check-failed (request-label route runner-request/list-repos)
                        0
-                       (str "the runner lists no repo at " (:repo route)))))
+                       (str "the runner lists no repo at " (:repo route))
+                       none)))
 
-(defn check-failed (label code detail)
+(defn check-failed (label code detail rmap-error)
   (controller-error/command-failed (->action-failure
                                      :effect command-effect/no-ledger-change
                                      :action (clone session-check-action)
                                      :item none
                                      :command (str label)
                                      :code code
-                                     :detail (str detail))))
+                                     :detail (str detail)
+                                     :rmap-error rmap-error)))
 
 (type read-turn-start
   (fn ((ref session-route) (ref session-turn))
@@ -176,13 +180,14 @@
 
 (defn read-turn-start (route turn)
   (let (command (log-command (:item turn)))
-    (let-try (text (run-command route (clone command))
+    (let-try (text (run-rmap-command route (clone command))
               log (map-err (parse-json (as-str text))
                     (fn (failure)
                       (check-failed (:label command)
                                     0
                                     (str "invalid JSON: "
-                                         (json-error->message failure))))))
+                                         (json-error->message failure))
+                                    none))))
       (ok (with-turn-start (clone turn) (ref log))))))
 
 (type take-step
@@ -787,4 +792,18 @@
       (ok (clone (:stdout outcome)))
       (err (check-failed (:label command)
                          (:code outcome)
-                         (command-detail outcome))))))
+                         (command-detail outcome)
+                         none)))))
+
+(type run-rmap-command
+  (fn ((ref session-route) command)
+    (result string controller-error)))
+
+(defn run-rmap-command (route command)
+  (let (outcome (execute (as-str (:repo route)) command))
+    (if (successful? outcome)
+      (ok (clone (:stdout outcome)))
+      (err (check-failed (:label command)
+                         (:code outcome)
+                         (command-detail outcome)
+                         (rmap-error-of outcome))))))
