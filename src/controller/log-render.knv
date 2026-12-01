@@ -3,18 +3,17 @@
 
 (use controller/log-model ->stage-entry active-reading
                           alive-line log-settings log-status
-                          notice-wait output-target
-                          pr-summary retrying-line
-                          running-item send-outcome
-                          skipped-line stage-entry
-                          stage-state start-line stop-line
-                          sub-line track)
+                          output-target pr-summary
+                          retrying-line skipped-line
+                          stage-entry stage-state start-line
+                          stop-line sub-line track)
 
 (use controller/log-palette color-mode style-open
                             text-style)
 
-(use controller/log-sub-line sub-line-label sub-line-style)
-(use controller/running-status running-status-text)
+(use controller/log-sub-line running-sub-line-value
+                             sub-line-label sub-line-style
+                             sub-line-value)
 
 (use controller/log-width append-lines! display-width
                           fitted-title push-line! spaces
@@ -29,9 +28,9 @@
 
 (def status-column-width 11)
 
-(def label-column-width 12)
+(def tree-glyph-width 3)
 
-(def value-column-offset 16)
+(def label-value-gap 2)
 
 (def full-track-width 24)
 
@@ -51,7 +50,8 @@
 
 (defstruct sub-line-gutter
   :text string
-  :width int)
+  :width int
+  :label-width int)
 
 (defstruct text-span
   :style text-style
@@ -125,14 +125,25 @@
                      (render-sub-lines settings "controller"
                                        (stop-sub-lines stop)))))
 
+(type render-sub-lines
+  (fn ((ref log-settings)
+       (ref str)
+       (ref (vec sub-line)))
+    (vec string)))
+
 (defn render-sub-lines (settings owner sub-lines)
+  (render-block settings
+                (sub-line-base settings owner (block-label-width sub-lines))
+                sub-lines))
+
+(defn render-block (settings gutter sub-lines)
   (loop (index 0
          lines (vec))
     (if (>= index (len sub-lines))
       lines
       (recur (inc index)
              (append-lines! lines
-                            (render-sub-line settings owner
+                            (render-sub-line settings gutter
                                              (branch-at sub-lines index)
                                              (at sub-lines index)))))))
 
@@ -266,12 +277,21 @@
      (str (styled settings text-style/secondary "manager")
           " " session))))
 
-(defn render-sub-line (settings owner branch line)
-  (let (gutter (sub-line-base settings owner))
-    (match line
-      ((running item)
-       (render-running-sub-line settings gutter branch item))
-      (_ (render-plain-sub-line settings gutter branch line)))))
+(type block-label-width
+  (fn ((ref (vec sub-line))) int))
+
+(defn block-label-width (sub-lines)
+  (reduce (map sub-lines
+            (fn (line)
+              (display-width (as-str (sub-line-label line)))))
+          0
+          (fn (widest width) (max widest width))))
+
+(defn render-sub-line (settings gutter branch line)
+  (match line
+    ((running item)
+     (render-running-sub-line settings gutter branch item))
+    (_ (render-plain-sub-line settings gutter branch line))))
 
 (defn render-plain-sub-line (settings gutter branch line)
   (let (values (wrap-value (sub-line-limit settings gutter)
@@ -307,7 +327,7 @@
     (if first?
       (str (:text gutter)
            (styled settings text-style/secondary (tree-glyph branch))
-           (label-cell settings "running")
+           (label-cell settings gutter "running")
            (spans-text settings spans))
       (str (continuation-prefix settings gutter branch)
            (spans-text settings spans)))))
@@ -454,17 +474,18 @@
     (+ (sum (map stages plain-stage-width))
        (max 0 (- count 1)))))
 
-(defn sub-line-base (settings owner)
+(defn sub-line-base (settings owner label-width)
   (->sub-line-gutter :text (str (spaces sub-line-indent-width)
                                 (owner-prefix settings owner))
                      :width (+ sub-line-indent-width
-                               (owner-plain-width settings owner))))
+                               (owner-plain-width settings owner))
+                     :label-width label-width))
 
 (defn sub-line-first (settings gutter branch line values)
   (let (value (sub-line-display-value settings line values))
     (str (:text gutter)
          (styled settings text-style/secondary (tree-glyph branch))
-         (label-cell settings (as-str (sub-line-label line)))
+         (label-cell settings gutter (as-str (sub-line-label line)))
          (styled settings (sub-line-style line) (as-str value)))))
 
 (defn sub-line-display-value (settings line values)
@@ -487,67 +508,12 @@
 (defn sub-line-limit (settings gutter)
   (match (:width settings)
     (none none)
-    ((some width) (sub-line-limit-at width (:width gutter)))))
+    ((some width) (sub-line-limit-at width gutter))))
 
-(defn sub-line-value (line)
-  (match line
-    ((error message) (clone message))
-    ((exit _ command) (clone command))
-    ((pr summary) (pr-plain-value summary))
-    ((cleanup command) (clone command))
-    ((manager session) (str "message sent to " session))
-    ((asked-manager action session outcome wait)
-     (str action
-          (wait-text wait)
-          " · "
-          (manager-send-text session outcome wait)))
-    ((asked-user command wait) (str command (wait-text wait)))
-    ((undelivered session) (undelivered-text session))
-    ((next step) (clone step))
-    ((criterion _ note) (clone note))
-    ((criteria text) (clone text))
-    ((worker text) (clone text))
-    ((reviewer text) (clone text))
-    ((session text) (clone text))
-    ((moved text) (clone text))
-    ((carried text) (clone text))
-    ((ruling choice) (clone choice))
-    ((running item) (running-sub-line-value item))
-    ((running-list items) (running-list-value items))
-    ((merged-since count started) (str count " since " started))
-    ((rerun command) (clone command))))
-
-(defn wait-text (wait)
-  (match wait
-    (first (str))
-    ((repeated number) (str " · notice " number))))
-
-(defn manager-send-text (session outcome wait)
-  (match wait
-    (first (send-outcome-text session outcome))
-    ((repeated _) (repeat-outcome-text session outcome))))
-
-(defn send-outcome-text (session outcome)
-  (match outcome
-    (sent (str "message sent to " session))
-    (skipped (str "message to " session " failed: "
-                  "an earlier message in this pass failed, so this one was not sent"))
-    ((failed reason)
-     (str "message to " session " failed: " reason))))
-
-(defn repeat-outcome-text (session outcome)
-  (match outcome
-    (sent (str "message sent again to " session))
-    (skipped (undelivered-text session))
-    ((failed _) (undelivered-text session))))
-
-(defn undelivered-text (session)
-  (str "message not delivered to " session))
-
-(defn label-cell (settings label)
+(defn label-cell (settings gutter label)
   (str (styled settings text-style/secondary label)
-       (spaces (max 0 (- label-column-width (display-width label))))
-       " "))
+       (spaces (- (+ (:label-width gutter) label-value-gap)
+                  (display-width label)))))
 
 (defn owner-prefix (settings owner)
   (match (:target settings)
@@ -600,46 +566,6 @@
           (:branch summary)
           " @ " head))))
 
-(type pr-plain-value
-  (fn ((ref pr-summary)) string))
-
-(defn pr-plain-value (summary)
-  (match (:head summary)
-    (none (str "#" (:number summary) "  " (:branch summary)))
-    ((some head)
-     (str "#"
-          (:number summary)
-          "  "
-          (:branch summary)
-          " @ " head))))
-
-(type running-list-value
-  (fn ((ref (vec running-item))) string))
-
-(defn running-list-value (items)
-  (if (empty? items)
-    (str "nothing")
-    (join (collect (map items running-description)) " · ")))
-
-(type running-description
-  (fn ((ref running-item)) string))
-
-(defn running-description (item)
-  (str (:id item)
-       " "
-       (running-status-text (:status item))
-       " "
-       (:minutes item)
-       "m"))
-
-(defn running-sub-line-value (item)
-  (str (:id item)
-       " "
-       (running-status-text (:status item))
-       " "
-       (:minutes item)
-       "m · its session keeps running"))
-
 (defn stage-text (settings entry)
   (str (styled settings
                (stage-name-style (:state entry))
@@ -653,8 +579,13 @@
   (str (continuation-prefix settings gutter branch)
        (styled settings (sub-line-style line) value)))
 
-(defn sub-line-limit-at (width base-width)
-  (some (max 1 (- width (+ base-width value-column-offset)))))
+(defn sub-line-limit-at (width gutter)
+  (some (max 1
+             (- width
+                (+ (:width gutter) (value-column-offset gutter))))))
+
+(defn value-column-offset (gutter)
+  (+ tree-glyph-width (:label-width gutter) label-value-gap))
 
 (defn tree-glyph (branch)
   (match branch (middle "├─ ") (last "╰─ ")))
@@ -663,8 +594,9 @@
   (match branch
     (middle (str (:text gutter)
                  (styled settings text-style/secondary "│")
-                 (spaces (dec value-column-offset))))
-    (last (str (:text gutter) (spaces value-column-offset)))))
+                 (spaces (dec (value-column-offset gutter)))))
+    (last (str (:text gutter)
+               (spaces (value-column-offset gutter))))))
 
 (defn stage-glyph (state)
   (match state
