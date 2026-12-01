@@ -49,9 +49,10 @@
 (use controller/log-report ->alive-clock log-opening
                            merge-log-item print-alive
                            print-events print-failure
-                           print-replay print-retrying
-                           print-signal-stop print-start
-                           print-stop printed-progress
+                           print-overlap-hold print-replay
+                           print-retrying print-signal-stop
+                           print-start print-stop
+                           printed-progress
                            readable-log-items
                            review-log-item
                            sent-back-log-item
@@ -90,6 +91,8 @@
 
 (use controller/remote read-remote)
 (use controller/approval-carry carry-approval carry-outcome)
+(use controller/overlap overlap-hold)
+(use controller/overlap-read read-overlap-holds)
 (use controller/item item-detail review-kind)
 
 (use controller/review design-seat review-approval
@@ -121,7 +124,7 @@
                       action-kind action-kind->text
                       controller-actions-skipping
                       first-dispatch-skipping item-action
-                      lists-action? next-line
+                      item-title lists-action? next-line
                       parse-next-response
                       parse-ready-response roadmap-load
                       roadmap-max-active with-unique-id)
@@ -152,6 +155,7 @@
 
 (defstruct pass-progress
   :outcome pass-outcome
+  :holds (vec overlap-hold)
   :watch session-watch
   :items (vec log-item)
   :marks pass-marks)
@@ -166,8 +170,16 @@
   :items (vec log-item)
   :last-line last-line)
 
+(defstruct pass-checks
+  :sessions checked-sessions
+  :overlaps checked-overlaps)
+
 (defstruct checked-sessions
   :watch session-watch
+  :last-line last-line)
+
+(defstruct checked-overlaps
+  :holds (vec overlap-hold)
   :last-line last-line)
 
 (defenum review-start
@@ -192,6 +204,7 @@
   :remote (option string))
 
 (defstruct run-state
+  :holds (vec overlap-hold)
   :watch session-watch
   :progress log-progress
   :roadmap-scope roadmap-scope
@@ -442,6 +455,7 @@
                                     load))
         (run-controller-loop repo config settings mode
                              (->run-state
+                               :holds (vec)
                                :watch (->session-watch :checked-at none
                                                        :watched (vec)
                                                        :cleanup (fresh-cleanup-memory)
@@ -621,7 +635,8 @@
                                           :error failure)
                         (->pass-carry :watch (clone (:watch progress))))))
     ((ok printed)
-     (ok (->run-state :watch (clone (:watch progress))
+     (ok (->run-state :holds (clone (:holds progress))
+                      :watch (clone (:watch progress))
                       :progress (clone (:progress printed))
                       :roadmap-scope (clone (:roadmap-scope state))
                       :busy none
@@ -730,8 +745,49 @@
                   (pass-halt/failed report (state-carry state))))
             watch (checked-step
                     (pass-sessions repo config settings (:watch state) lines)
-                    state))
-    (checked-halt (run-pass-from repo config settings lines merged watch))))
+                    state)
+            overlaps (checked-step
+                       (pass-overlaps repo config settings (:holds state) lines)
+                       state))
+    (checked-halt (run-pass-from repo config settings lines
+                                 (with-held-skips merged (ref overlaps))
+                                 (->pass-checks :sessions watch
+                                                :overlaps overlaps)))))
+
+(defn with-held-skips (merged overlaps)
+  (assoc merged
+         :skip-ids (reduce (:holds overlaps) (clone (:skip-ids merged))
+                     (fn (ids hold)
+                       (with-unique-id ids (:item hold))))))
+
+(type pass-overlaps
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref (vec overlap-hold))
+       (ref (vec next-line)))
+    (result checked-overlaps failure-report)))
+
+(defn pass-overlaps (repo config settings printed lines)
+  (match (read-overlap-holds repo (:merge-wait settings) lines)
+    ((ok holds)
+     (ok (->checked-overlaps
+           :last-line (print-new-holds settings printed lines (ref holds))
+           :holds holds)))
+    ((err failure)
+     (err (->failure-report :manager (configured-manager config)
+                            :error failure)))))
+
+(defn print-new-holds (settings printed lines holds)
+  (reduce (filter (iter holds)
+            (fn (hold)
+              (not (contains? printed (clone hold)))))
+          last-line/silent
+          (fn (mark hold)
+            (later-line mark
+                        (print-overlap-hold (:remote settings)
+                                            hold
+                                            (item-title lines (:item hold)))))))
 
 (type pass-sessions
   (fn ((ref str)
@@ -876,25 +932,27 @@
        (ref controller-settings)
        (ref (vec next-line))
        (ref merge-pass)
-       checked-sessions)
+       pass-checks)
     (result pass-progress pass-halt)))
 
-(defn run-pass-from (repo config settings lines merged checked)
+(defn run-pass-from (repo config settings lines merged checks)
   (let-try (now (map-err (pass-clock config)
-                  (fn (report) (failed-with-carry report checked)))
+                  (fn (report)
+                    (failed-with-carry report (:sessions checks))))
             sent (map-err (pass-notices repo config settings lines now)
-                   (fn (report) (failed-with-carry report checked))))
+                   (fn (report)
+                     (failed-with-carry report (:sessions checks)))))
     (let (manager (configured-manager config)
           delivered (deliver-due-notices repo config settings lines now))
       (with-notices (with-earlier-items
                       (sent-back-output merged)
                       (continue-from-next
                         repo config manager settings
-                        (start-guard-of repo config settings checked)
+                        (start-guard-of repo config settings (:sessions checks))
                         lines
                         (clone (:skip-ids merged))))
                     (later-line sent delivered)
-                    checked))))
+                    checks))))
 
 (defn failed-with-carry (report checked)
   (pass-halt/failed report (checked-carry checked)))
@@ -951,20 +1009,25 @@
                   :clock (->notice-clock :now now
                                          :stall (:stall-seconds settings))))
 
-(defn with-notices (outcome notice-line checked)
+(defn with-notices (outcome notice-line checks)
   (match outcome
     ((ok actions)
-     (ok (->pass-progress :outcome (clone (:outcome actions))
-                          :watch (with-start-notes (clone (:watch checked))
-                                                   (:start-notes actions))
-                          :items (clone (:items actions))
-                          :marks (->pass-marks
-                                   :session-line (clone (:last-line checked))
-                                   :notice-line notice-line
-                                   :action-line (clone (:last-line actions))
-                                   :event-line last-line/silent))))
+     (ok (->pass-progress
+           :outcome (clone (:outcome actions))
+           :holds (clone (:holds (:overlaps checks)))
+           :watch (with-start-notes (clone (:watch (:sessions checks)))
+                                    (:start-notes actions))
+           :items (clone (:items actions))
+           :marks (->pass-marks
+                    :session-line (clone (:last-line (:sessions checks)))
+                    :notice-line notice-line
+                    :action-line (later-line (clone (:last-line (:overlaps
+                                                                  checks)))
+                                             (clone (:last-line actions)))
+                    :event-line last-line/silent))))
     ((err report)
-     (err (pass-halt/failed (clone report) (checked-carry checked))))))
+     (err (pass-halt/failed (clone report)
+                            (checked-carry (:sessions checks)))))))
 
 (type start-guard-of
   (fn ((ref str)

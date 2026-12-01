@@ -1,0 +1,267 @@
+(module
+  "Reads, on each pass, the files each open pull request changes and which waiting reviews an overlapping pull request holds.")
+
+(use controller/failure controller-error)
+
+(use controller/fields field-error->message required-array
+                       required-text)
+
+(use controller/item-status item-status)
+(use controller/json json json-error->message parse-json)
+
+(use controller/merge-commands changed-files-command
+                               report-list-command)
+
+(use controller/merge-retry execute-github)
+
+(use controller/merge-target invalid-output merge-approval
+                             merge-command-failure
+                             merge-settings
+                             read-merge-target)
+
+(use controller/overlap ->changed-pull-request
+                        ->ranked-pull-request
+                        changed-pull-request closeness
+                        overlap-hold overlap-holds
+                        ranked-pull-request review-progress
+                        unranked-overlaps)
+
+(use controller/process execute successful?)
+(use controller/review-gate review-failure)
+
+(use controller/rules action-kind controller-actions
+                      item-kind next-line subject)
+
+(use controller/timestamp timestamp-seconds)
+
+(export read-overlap-holds)
+
+(def review-report-kinds
+  (vec (str "done") (str "fixed")))
+
+(type read-overlap-holds
+  (fn ((ref str)
+       (ref merge-settings)
+       (ref (vec next-line)))
+    (result (vec overlap-hold) controller-error)))
+
+(defn read-overlap-holds (repo settings lines)
+  (let (waiting (waiting-reviews lines)
+        open (open-builds lines))
+    (if (or (empty? waiting) (< (len open) 2))
+      (ok (vec))
+      (map-err (read-holds repo settings (ref open) (ref waiting))
+               review-failure))))
+
+(defn waiting-reviews (lines)
+  (collect (map (filter (iter (controller-actions lines))
+                  (fn (action)
+                    (review-kind? (:kind action))))
+                (fn (action) (clone (:item action))))))
+
+(defn review-kind? (kind)
+  (match kind
+    ((review _) true)
+    (verify true)
+    (_ false)))
+
+(defn open-builds (lines)
+  (collect (map (filter (iter lines) open-build-line?) line-item-id)))
+
+(defn open-build-line? (line)
+  (match (:subject line)
+    ((subject/item _ detail) (open-build? detail))
+    (_ false)))
+
+(defn line-item-id (line)
+  (match (:subject line)
+    ((subject/item id _) (clone id))
+    (_ (str))))
+
+(defn open-build? (detail)
+  (and (build-kind? (:kind detail))
+       (under-review-status? (:status detail))))
+
+(defn build-kind? (kind)
+  (match kind (item-kind/build true) (_ false)))
+
+(defn under-review-status? (status)
+  (match status
+    (item-status/in-review true)
+    (item-status/merging true)
+    (_ false)))
+
+(type read-holds
+  (fn ((ref str)
+       (ref merge-settings)
+       (ref (vec string))
+       (ref (vec string)))
+    (result (vec overlap-hold) controller-error)))
+
+(defn read-holds (repo settings open waiting)
+  (let-try (changed (read-changed repo settings open 0 (vec))
+            ranked (rank-changed repo
+                                 (ref changed)
+                                 (ref (unranked-overlaps (ref changed)))
+                                 0
+                                 (vec)))
+    (ok (overlap-holds (ref ranked) waiting))))
+
+(type read-changed
+  (fn ((ref str)
+       (ref merge-settings)
+       (ref (vec string))
+       int
+       (vec changed-pull-request))
+    (result (vec changed-pull-request) controller-error)))
+
+(defn read-changed (repo settings open index found)
+  (if (>= index (len open))
+    (ok found)
+    (let-try (changed (read-changed-pull-request repo settings (at open index)))
+      (read-changed repo settings open
+                    (inc index)
+                    (with-pushed! found changed)))))
+
+(type read-changed-pull-request
+  (fn ((ref str)
+       (ref merge-settings)
+       (ref string))
+    (result changed-pull-request controller-error)))
+
+(defn read-changed-pull-request (repo settings item)
+  (let-try (target (read-merge-target repo item)
+            files (read-changed-files repo settings item
+                                      (:pull-request target)))
+    (ok (->changed-pull-request :item (clone item)
+                                :pull-request (clone (:pull-request target))
+                                :progress (progress-of (:item-status target)
+                                                       (:approval target))
+                                :files files))))
+
+(defn progress-of (status approval)
+  (match status
+    (item-status/merging review-progress/merging)
+    (_ (approval-progress approval))))
+
+(defn approval-progress (approval)
+  (match approval
+    (approved review-progress/approved)
+    (not-approved review-progress/under-review)))
+
+(defn read-changed-files (repo settings item pull-request)
+  (let (command (changed-files-command pull-request)
+        outcome (execute-github repo command
+                                (:retry-delay-seconds settings)))
+    (if (successful? outcome)
+      (ok (file-names (:stdout outcome)))
+      (err (merge-command-failure item command outcome)))))
+
+(defn file-names (text)
+  (collect (map (filter (split (as-str text) "\n")
+                  (fn (name) (not (empty? (trim name)))))
+                (fn (name) (str (trim name))))))
+
+(type rank-changed
+  (fn ((ref str)
+       (ref (vec changed-pull-request))
+       (ref (vec string))
+       int
+       (vec ranked-pull-request))
+    (result (vec ranked-pull-request) controller-error)))
+
+(defn rank-changed (repo changed unranked index ranked)
+  (if (>= index (len changed))
+    (ok ranked)
+    (let-try (closeness (read-closeness repo (at changed index) unranked))
+      (rank-changed repo changed unranked
+                    (inc index)
+                    (with-pushed! ranked
+                                  (->ranked-pull-request
+                                    :changed (clone (at changed index))
+                                    :closeness closeness))))))
+
+(type read-closeness
+  (fn ((ref str)
+       (ref changed-pull-request)
+       (ref (vec string)))
+    (result closeness controller-error)))
+
+(defn read-closeness (repo changed unranked)
+  (match (:progress changed)
+    (merging (ok closeness/merging))
+    (approved (ok closeness/approved))
+    (under-review (reported-closeness repo changed unranked))))
+
+(defn reported-closeness (repo changed unranked)
+  (if (contains? unranked (clone (:item changed)))
+    (read-report-closeness repo (:item changed))
+    (ok closeness/unreported)))
+
+(defn read-report-closeness (repo item)
+  (let (command (report-list-command item)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (map-err (report-closeness (:stdout outcome))
+        (fn (reason)
+          (invalid-output item command
+                          (str "invalid report list JSON")
+                          reason)))
+      (err (merge-command-failure item command outcome)))))
+
+(type report-closeness
+  (fn ((ref string))
+    (result closeness string)))
+
+(defn report-closeness (text)
+  (let-try (document (map-err (parse-json (as-str text)) json-error->message)
+            reports (map-err (required-array (ref document) "reports" "reports")
+                             field-error->message)
+            times (review-report-times (ref reports)))
+    (ok (latest-closeness (ref times)))))
+
+(type review-report-times
+  (fn ((ref (vec json)))
+    (result (vec int) string)))
+
+(defn review-report-times (reports)
+  (collect-times reports 0 (vec)))
+
+(defn collect-times (reports index times)
+  (if (>= index (len reports))
+    (ok times)
+    (let-try (time (review-report-time (at reports index)))
+      (collect-times reports (inc index) (with-time times time)))))
+
+(type review-report-time
+  (fn ((ref json))
+    (result (option int) string)))
+
+(defn review-report-time (report)
+  (let-try (kind (report-text report "kind" "reports[].kind"))
+    (if (contains? review-report-kinds kind)
+      (map-ok (report-seconds report) some)
+      (ok none))))
+
+(defn report-seconds (report)
+  (let-try (text (report-text report "created_at" "reports[].created_at"))
+    (ok-or (timestamp-seconds (as-str text))
+           (str "`reports[].created_at` is `" text
+                "`, not an RFC 3339 time"))))
+
+(defn report-text (report key path)
+  (map-err (required-text report key path)
+           field-error->message))
+
+(defn with-time (times time)
+  (match time
+    ((some seconds) (with-pushed! times seconds))
+    (none times)))
+
+(defn latest-closeness (times)
+  (match (last times)
+    ((some seconds) (closeness/reported (deref seconds)))
+    (none closeness/unreported)))
+
+(defn with-pushed! (values value)
+  (do (push! values value) values))
