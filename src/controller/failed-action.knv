@@ -1,0 +1,135 @@
+(module
+  "Decides how a pass goes on after an action failed: skip a failed session start, drop a stale action, keep a one-build merge failure, or stop.")
+
+(use controller/action-progress action-progress
+                                failed-build-progress)
+
+(use controller/action-route action-route read-next-lines
+                             route-manager)
+
+(use controller/failure controller-error error->message
+                        failure-report manager-contact)
+
+(use controller/kept-failure manager-session
+                             send-to-manager)
+
+(use controller/log-report print-failure)
+
+(use controller/logged-failure build-merge-error-of
+                               logged-failure)
+
+(use controller/pass-failures pass-stop)
+(use controller/pass-result report->stop)
+(use controller/refusal stale-read?)
+(use controller/rules item-action lists-action? next-line)
+(use controller/session-watch start-note)
+
+(export settle-refusal settled)
+
+(defenum settled
+  (finished (result action-progress pass-stop))
+  (skipped skipped-action))
+
+(defstruct skipped-action
+  :lines (vec next-line)
+  :item string
+  :note (option start-note))
+
+(defn settle-refusal (route action outcome)
+  (match outcome
+    ((ok done) (settled/finished (ok done)))
+    ((err report) (settle-failure route action report))))
+
+(type settle-failure
+  (fn ((ref action-route) (ref item-action) failure-report)
+    settled))
+
+(defn settle-failure (route action report)
+  (match (failed-start-session (:error report))
+    ((some session)
+     (skip-failed-start route action (ref report) session))
+    (none (settle-other-failure route action report))))
+
+(type settle-other-failure
+  (fn ((ref action-route) (ref item-action) failure-report)
+    settled))
+
+(defn settle-other-failure (route action report)
+  (if (stale-read? (:error report))
+    (recheck-stale-read route action report)
+    (settled/finished (settle-reach report))))
+
+(type settle-reach
+  (fn (failure-report) (result action-progress pass-stop)))
+
+(defn settle-reach (report)
+  (match (build-merge-error-of (:error report))
+    ((some cause) (ok (failed-build-progress cause)))
+    (none (err (report->stop report)))))
+
+(defn failed-start-session (failure)
+  (match failure
+    ((start-failed start) (some (clone (:session start))))
+    (_ none)))
+
+(type skip-failed-start
+  (fn ((ref action-route)
+       (ref item-action)
+       (ref failure-report)
+       string)
+    settled))
+
+(defn skip-failed-start (route action report session)
+  (let (manager (route-manager route))
+    (tell-manager-once route
+                       (ref manager)
+                       (ref session)
+                       (:error report))
+    (print-failure (as-str (:repo route))
+                   (:remote route)
+                   (manager-session manager)
+                   (logged-failure/skipped (clone (:error report))))
+    (skip-after-reread route action
+                       (some (start-note/failed-start session)))))
+
+(type tell-manager-once
+  (fn ((ref action-route)
+       (ref (option manager-contact))
+       (ref string)
+       (ref controller-error))
+    unit))
+
+(defn tell-manager-once (route manager session failure)
+  (if (told-before? (:told-failed (:guard route)) session)
+    (do)
+    (send-to-manager (as-str (:repo route))
+                     manager
+                     (error->message failure))))
+
+(defn told-before? (told-failed session)
+  (any? (iter told-failed)
+    (fn (told) (= told session))))
+
+(defn skip-after-reread (route action note)
+  (match (read-next-lines route)
+    ((err stop) (settled/finished (err stop)))
+    ((ok lines)
+     (settled/skipped (->skipped-action :lines lines
+                                        :item (clone (:item action))
+                                        :note note)))))
+
+(type recheck-stale-read
+  (fn ((ref action-route) (ref item-action) failure-report)
+    settled))
+
+(defn recheck-stale-read (route action report)
+  (match (read-next-lines route)
+    ((err stop) (settled/finished (err stop)))
+    ((ok lines) (drop-stale-action action report lines))))
+
+(defn drop-stale-action (action report lines)
+  (if (lists-action? lines action)
+    (settled/finished (settle-reach report))
+    (settled/skipped (->skipped-action :lines lines
+                                       :item (clone (:item action))
+                                       :note none))))

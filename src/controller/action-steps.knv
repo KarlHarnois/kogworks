@@ -1,0 +1,123 @@
+(module
+  "Runs the steps of a pass after its merges: rereads rmap next, checks sessions, sends notices, then takes the listed actions.")
+
+(use controller/action-progress ->held-output
+                                with-earlier-items)
+
+(use controller/action-route ->action-route)
+(use controller/checked-sessions checked-sessions)
+(use controller/controller-settings controller-settings)
+(use controller/factory factory-config)
+(use controller/log-mark ->pass-marks last-line)
+(use controller/log-report sent-back-log-item)
+(use controller/manager-report report-to-manager)
+(use controller/merge-check merge-pass)
+(use controller/name-clash ->start-guard start-guard)
+(use controller/pass-actions take-pass-actions)
+(use controller/pass-halt ->pass-carry)
+(use controller/pass-merges pass-merge-refusals)
+(use controller/pass-notices send-pass-notices)
+
+(use controller/pass-result ->pass-progress pass-break
+                            pass-progress report->stop)
+
+(use controller/pass-signal checked-step)
+(use controller/rmap-poll poll-next)
+(use controller/rules next-line)
+(use controller/run-state run-state state-carry)
+
+(use controller/session-check cleanup-route-of
+                              watch-sessions)
+
+(use controller/session-watch with-start-notes)
+
+(export action-steps)
+
+(type action-steps
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref run-state)
+       (ref merge-pass))
+    (result pass-progress pass-break)))
+
+(defn action-steps (repo config settings state merged)
+  (let (carry (state-carry state))
+    (let-try (lines (checked-step (map-err (poll-next repo config)
+                                    (fn (failure)
+                                      (report-to-manager config failure)))
+                                  carry)
+              _ (map-err (pass-merge-refusals config merged lines)
+                  (fn (report)
+                    (pass-break/stopped (report->stop report) (clone carry))))
+              watch (checked-step
+                      (map-err
+                        (watch-sessions repo config settings
+                                        (:watch state)
+                                        lines)
+                        (fn (failure) (report-to-manager config failure)))
+                      carry))
+      (run-pass-from repo config settings lines merged watch))))
+
+(type run-pass-from
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref (vec next-line))
+       (ref merge-pass)
+       checked-sessions)
+    (result pass-progress pass-break)))
+
+(defn run-pass-from (repo config settings lines merged checked)
+  (match (send-pass-notices repo config settings lines)
+    ((err report)
+     (err (pass-break/stopped (report->stop report)
+                              (checked-carry checked))))
+    ((ok notice-line)
+     (with-notices (with-earlier-items
+                     (->held-output :items (collect (map (:sent-back merged)
+                                                         sent-back-log-item))
+                                    :held (vec)
+                                    :last-line last-line/silent)
+                     (take-pass-actions
+                       (->action-route
+                         :repo (str repo)
+                         :config (clone config)
+                         :merge-wait (clone (:merge-wait settings))
+                         :remote (clone (:remote settings))
+                         :guard (start-guard-of repo config settings checked))
+                       lines
+                       (clone (:skip-ids merged))))
+                   notice-line checked))))
+
+(defn checked-carry (checked)
+  (->pass-carry :watch (clone (:watch checked))))
+
+(defn with-notices (outcome notice-line checked)
+  (match outcome
+    ((ok actions)
+     (ok (->pass-progress :outcome (clone (:outcome actions))
+                          :watch (with-start-notes (clone (:watch checked))
+                                                   (:start-notes actions))
+                          :items (clone (:items actions))
+                          :held (clone (:held actions))
+                          :marks (->pass-marks
+                                   :session-line (clone (:last-line checked))
+                                   :notice-line notice-line
+                                   :action-line (clone (:last-line actions))
+                                   :event-line last-line/silent))))
+    ((err stop)
+     (err (pass-break/stopped stop (checked-carry checked))))))
+
+(type start-guard-of
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref checked-sessions))
+    start-guard))
+
+(defn start-guard-of (repo config settings checked)
+  (->start-guard :cleanup (cleanup-route-of repo config settings)
+                 :listing (clone (:listing (:watch checked)))
+                 :refused (clone (:refused (:cleanup (:watch checked))))
+                 :told-failed (clone (:told-failed (:watch checked)))))

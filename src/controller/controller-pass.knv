@@ -1,0 +1,70 @@
+(module
+  "Runs one controller pass: merges first, then the steps that follow them, settling the failures of each against the merge failure limit.")
+
+(use controller/action-steps action-steps)
+(use controller/controller-settings controller-settings)
+(use controller/factory factory-config read-factory)
+(use controller/failure ->failure-report controller-error)
+(use controller/failure-settling halted-on settle-failures)
+(use controller/manager-lookup read-manager-contact)
+(use controller/merge-check merge-pass)
+(use controller/pass-failures held-failures)
+(use controller/pass-halt ->pass-carry)
+(use controller/pass-merges merge-step)
+
+(use controller/pass-result ->halted-pass ->passed
+                            halted-pass passed)
+
+(use controller/pass-signal failure-halt)
+(use controller/run-state run-state state-carry)
+
+(export run-pass)
+
+(defn run-pass (repo settings state)
+  (match (read-factory repo)
+    ((err failure)
+     (err (->halted-pass :halt (failure-halt (->failure-report :manager (read-manager-contact
+                                                                          repo)
+                                                               :error (controller-error/factory-failed
+                                                                        failure))
+                                             (state-carry state))
+                         :state (clone state))))
+    ((ok config) (run-pass-steps repo config settings state))))
+
+(type run-pass-steps
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       (ref run-state))
+    (result passed halted-pass)))
+
+(defn run-pass-steps (repo config settings state)
+  (let-try (merged (halted-on
+                     repo config settings state
+                     (merge-step repo config settings (state-carry state)))
+            merge-state (settle-failures repo config
+                                         settings state
+                                         (held-failures (:held merged))
+                                         (state-carry state)))
+    (run-pass-after-merges repo config settings merge-state
+                           merged)))
+
+(type run-pass-after-merges
+  (fn ((ref str)
+       (ref factory-config)
+       (ref controller-settings)
+       run-state
+       (ref merge-pass))
+    (result passed halted-pass)))
+
+(defn run-pass-after-merges (repo config settings state merged)
+  (let-try (progress (halted-on
+                       repo config settings
+                       (ref state)
+                       (action-steps repo config settings (ref state) merged))
+            next (settle-failures repo config settings
+                                  (ref state)
+                                  (held-failures (:held progress))
+                                  (->pass-carry :watch (clone (:watch
+                                                                progress)))))
+    (ok (->passed :progress progress :state next))))

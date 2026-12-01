@@ -1,0 +1,77 @@
+(module
+  "Takes one controller action that rmap lists, and refuses an action outside the controller's scope.")
+
+(use controller/action-progress action-progress)
+
+(use controller/action-route action-route route-failure
+                             route-manager)
+
+(use controller/failure ->action-failure command-effect
+                        controller-error failure-report)
+
+(use controller/item review-kind)
+(use controller/merge-action take-merge)
+(use controller/merge-commands next-command)
+(use controller/review review-mode show-item)
+
+(use controller/review-action carry-or-review
+                              gated-review-report
+                              review-start)
+
+(use controller/rules action-kind action-kind->text
+                      item-action)
+
+(export take-controller-action)
+
+(type take-controller-action
+  (fn ((ref action-route) (ref item-action))
+    (result action-progress failure-report)))
+
+(defn take-controller-action (route action)
+  (match (:kind action)
+    ((review (some review-kind/design))
+     (take-design-review route action))
+    ((review _)
+     (carry-or-review (as-str (:repo route))
+                      (:config route)
+                      (route-manager route)
+                      (:merge-wait route)
+                      action))
+    (verify (gated-review-report (as-str (:repo route))
+                                 (:config route)
+                                 (route-manager route)
+                                 (:merge-wait route)
+                                 action
+                                 review-start/verify))
+    (merge (take-merge route action))
+    (_ (err (route-failure route
+                           (out-of-scope-error (:roadmap (:config route))
+                                               action))))))
+
+(type take-design-review
+  (fn ((ref action-route) (ref item-action))
+    (result action-progress failure-report)))
+
+(defn take-design-review (route action)
+  (match (show-item (as-str (:repo route))
+                    review-mode/design
+                    (:item action))
+    ((ok detail)
+     (gated-review-report (as-str (:repo route))
+                          (:config route)
+                          (route-manager route)
+                          (:merge-wait route)
+                          action
+                          (review-start/design detail)))
+    ((err failure) (err (route-failure route failure)))))
+
+(defn out-of-scope-error (roadmap action)
+  (let (command (next-command roadmap))
+    (controller-error/out-of-scope (->action-failure
+                                     :effect command-effect/no-ledger-change
+                                     :action (action-kind->text (:kind action))
+                                     :item (some (clone (:item action)))
+                                     :command (clone (:label command))
+                                     :code 0
+                                     :detail (str)
+                                     :rmap-error none))))
