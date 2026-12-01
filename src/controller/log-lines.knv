@@ -147,11 +147,10 @@
     (_ (clone failure))))
 
 (defn failure-status (detail)
-  (match (logged-failure->error (:failure detail))
-    ((merge-failed cause)
-     (merge-error-status cause
-                         (logged-failure->effect (:failure detail))))
-    (_ log-status/failed)))
+  (let (effect (logged-failure->effect (:failure detail)))
+    (match (logged-failure->error (:failure detail))
+      ((merge-failed cause) (merge-error-status cause effect))
+      (_ (log-status/failed effect)))))
 
 (defn merge-error-status (cause effect)
   (match cause
@@ -159,8 +158,8 @@
     ((timed-out _ _ _) log-status/timed-out)
     ((settings-refused _ _) (log-status/refused effect))
     ((no-worker _) (log-status/refused effect))
-    ((no-merge-start _ _) log-status/failed)
-    ((pr-closed _ _) log-status/failed)))
+    ((no-merge-start _ _) (log-status/failed effect))
+    ((pr-closed _ _) (log-status/failed effect))))
 
 (defn build-merge-error-status (cause effect)
   (match cause
@@ -169,9 +168,14 @@
     ((not-approved _ _ _) (log-status/refused effect))))
 
 (defn failure-track (kind detail)
-  (match (logged-failure->error (:failure detail))
-    ((merge-failed _)
-     (merge-failed-track (logged-failure->effect (:failure detail))))
+  (track-for-effect (stopped-failure-track kind
+                                           (logged-failure->error (:failure
+                                                                    detail)))
+                    (logged-failure->effect (:failure detail))))
+
+(defn stopped-failure-track (kind failure)
+  (match failure
+    ((merge-failed _) (build-failed-track failed-stage/merge))
     ((command-failed report)
      (failure-action-track kind (:action report)))
     ((start-failed start)
@@ -182,12 +186,29 @@
      (placeholder-failed-track kind role))
     (_ (failure-action-track kind (str "dispatch")))))
 
-(defn merge-failed-track (effect)
+(defn track-for-effect (failed effect)
   (match effect
-    (failure-effect/stop (build-failed-track failed-stage/merge))
-    (failure-effect/keep-running (track/build-track stage-state/done
-                                                    stage-state/done
-                                                    stage-state/sent-back))))
+    (failure-effect/stop failed)
+    (failure-effect/keep-running (sent-back-track failed))))
+
+(defn sent-back-track (failed)
+  (match failed
+    ((build-track build review merge)
+     (track/build-track (sent-back-stage build)
+                        (sent-back-stage review)
+                        (sent-back-stage merge)))
+    ((write-track write accept)
+     (track/write-track (sent-back-stage write)
+                        (sent-back-stage accept)))
+    ((raise-decide-track raise decide)
+     (track/raise-decide-track (sent-back-stage raise)
+                               (sent-back-stage decide)))
+    (unknown-track track/unknown-track)))
+
+(defn sent-back-stage (state)
+  (match state
+    (stage-state/failed stage-state/sent-back)
+    (_ state)))
 
 (defn placeholder-failed-track (kind role)
   (failure-action-track kind (brief-role-action role)))
@@ -441,7 +462,8 @@
 (defn failure-next (detail)
   (match (:failure detail)
     ((stopped failure) (stopped-failure-next failure))
-    ((kept cause) (kept-failure-next cause))))
+    ((kept cause) (kept-failure-next cause))
+    ((skipped failure) (stopped-failure-next failure))))
 
 (defn kept-failure-next (cause)
   (match cause

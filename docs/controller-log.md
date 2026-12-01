@@ -126,7 +126,7 @@ Each stage is followed by one glyph:
 | `▸` | active | stage name bold, glyph cyan |
 | `✓` | done | stage name gray, glyph green |
 | `○` | not reached, or waiting to start again | stage name and glyph gray |
-| `↺` | sent back by a reviewer, or a merge failure that keeps the controller running | stage name bold, glyph yellow |
+| `↺` | sent back by a reviewer, or a merge failure or failed session start that keeps the controller running | stage name bold, glyph yellow |
 | `✗` | failed, and the controller stops | stage name bold, glyph red |
 
 The track is padded to the width of the build track so the status column lines up.
@@ -163,6 +163,7 @@ The status is at most 11 characters, except `approval carried`. It carries no SH
 | `waiting` | any | the controller nudged a worker or reviewer session that waited at its prompt on its turn, or gave up on it | yellow |
 | `stuck` | any | the controller gave up on a session that exited or stopped, or could not restart it | bold red |
 | `failed` | any | a command failed; the `✗` on the track shows the stage | bold red |
+| `failed` | any | a worker or reviewer session failed to start; the controller keeps running, and the `↺` on the track shows the stage | yellow |
 
 Red statuses stop the controller. Yellow statuses do not.
 
@@ -426,14 +427,14 @@ Failures:
           ├─ manager      message sent to kw-manager
           ╰─ next         add a required status check to the main branch protection, then rerun
 
-14:35:48  rm-77c0  build ✓ review ✗ merge ○  failed       Print the stop summary when the controller exits
+14:35:48  rm-77c0  build ✓ review ↺ merge ○  failed       Print the stop summary when the controller exits
           ├─ error        a session named review-rm-77c0-a81f0c2 already exists
           ├─ exit 1       ringleader new --name review-rm-77c0-a81f0c2 --repo . --agent claude --prompt <filled brief>
           ├─ cleanup      rmap session end review-rm-77c0-a81f0c2 --reason abandoned
           ├─ manager      message sent to kw-manager
           ╰─ next         fix the error above, then rerun
 
-14:40:22  rm-9a01  build ✗ review ○ merge ○  failed       Show a heartbeat line while the controller waits on long bu…
+14:40:22  rm-9a01  build ↺ review ○ merge ○  failed       Show a heartbeat line while the controller waits on long bu…
           ├─ error        agent "opencode" is not installed
           ├─ exit 127     ringleader new --name build-rm-9a01 --repo . --agent opencode --prompt <filled brief>
           ├─ cleanup      rmap session end build-rm-9a01 --reason abandoned
