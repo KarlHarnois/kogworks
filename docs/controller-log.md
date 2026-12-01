@@ -443,7 +443,7 @@ Failures:
 
 14:31:10  rm-77c0  build ✓ review ✓ merge ✗  refused      Print the stop summary when the controller exits
           ├─ error    `gh api repos/KarlHarnois/kogworks/branches/main/protection --jq
-          │               .required_status_checks.contexts | length` reports no required status check
+          │           .required_status_checks.contexts | length` reports no required status check
           ├─ pr       #37  build-rm-77c0 @ a81f0c2
           ├─ manager  message sent to kw-manager
           ╰─ next     add a required status check to the main branch protection, then rerun
