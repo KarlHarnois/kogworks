@@ -1,0 +1,61 @@
+(module
+  "Runs `rmap log --json` and parses the rmap event log that it prints.")
+
+(use controller/events event-log parse-event-log)
+
+(use controller/failure ->action-failure command-effect
+                        controller-error)
+
+(use controller/log-read-error invalid-log log-read-error)
+
+(use controller/process ->command command command-detail
+                        execute successful?)
+
+(use controller/rmap-error rmap-error-of)
+
+(export event-log-command read-event-log)
+
+(type event-log-command
+  (fn ((option int)) command))
+
+(defn event-log-command (since)
+  (match since
+    (none (log-command-with (vec (str "log") (str "--json"))))
+    ((some event-id)
+     (log-command-with (vec (str "log")
+                            (str "--since")
+                            (str event-id)
+                            (str "--json"))))))
+
+(type read-event-log
+  (fn ((ref str) (ref command))
+    (result event-log controller-error)))
+
+(defn read-event-log (repo command)
+  (let (outcome (execute repo command))
+    (if (successful? outcome)
+      (parse-log (:stdout outcome) command)
+      (err (log-failure command outcome)))))
+
+(defn log-command-with (arguments)
+  (->command :program (str "rmap")
+             :args (clone arguments)
+             :label (str "rmap "
+                         (join (collect (map arguments
+                                          (fn (argument) (str argument))))
+                               " "))))
+
+(defn parse-log (text command)
+  (map-err (parse-event-log text)
+    (fn (failure)
+      (invalid-log command (log-read-error/malformed failure)))))
+
+(defn log-failure (command outcome)
+  (controller-error/command-failed (->action-failure
+                                     :effect command-effect/no-ledger-change
+                                     :action (str "log")
+                                     :item none
+                                     :command (clone (:label command))
+                                     :code (:code outcome)
+                                     :detail (command-detail outcome)
+                                     :rmap-error (rmap-error-of outcome))))
