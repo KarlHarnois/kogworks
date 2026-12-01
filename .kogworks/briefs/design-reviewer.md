@@ -60,6 +60,8 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 
 ### Earlier design findings
 
+The controller took this list from `rmap review start`. It holds the blocking findings of the latest design review of each earlier head.
+
 {{design-findings}}
 
 ### Rulings on this item
@@ -83,12 +85,7 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 **A review note is any of these:**
 
 - a question for the manager that does not stop the review
-- a failed write of `{{findings-file}}`
 - a `git merge-tree` failure
-
-**Write every design problem to `{{findings-file}}` in both findings modes.** Create the directory of that file first with `mkdir -p`. For each design problem, name the source file and what to change. Leave follow-up suggestions and review notes out of that file. If the write fails, record the failed write as a review note and continue.
-
-**If no design problem stands, delete `{{findings-file}}` with `rm -f`.** An earlier design review of the same head can leave that file behind.
 
 ## Rmap findings
 
@@ -149,7 +146,7 @@ rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}
 
 ## Limits
 
-- Change no file except `{{findings-file}}` and the findings document.
+- Change no file except the findings document.
 - Open no pull request.
 - Post no GitHub review.
 - NEVER merge a pull request.
@@ -159,4 +156,4 @@ rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}
 
 **If a question or a block stops the review, contact the manager with one `{{message-manager}}` message and stop.** A review note does not stop the review. If the send exits nonzero, retry it once. If it still fails, stop.
 
-**When you finish, send no chat message.** The controller reads the design verdict from rmap and the design problems from `{{findings-file}}`.
+**When you finish, send no chat message.** The controller reads the design verdict and the findings from rmap.
