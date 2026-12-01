@@ -151,6 +151,50 @@
        (resume-view-line merge-pr)
        (advance-line)))
 
+(defn poll-timeout (root limit)
+  (run-with root
+            (vec (str "--poll")
+                 (str "0")
+                 (str "--merge-retry-delay")
+                 (str "0")
+                 (str "--merge-timeout")
+                 (str "1")
+                 (str "--max-merge-failures")
+                 limit)))
+
+(defn fixing-line (item)
+  (str "rmap item advance " item " fixing\n"))
+
+(defn setup-timeout-moving-to-fixing (name)
+  (let-try (root (setup-timeout name
+                                (assoc (merging-settings (clone blocked-view))
+                                       :next-json (empty-next)
+                                       :stop-after 3))
+            _ (write-file root
+                          (str "items-after-advance.json")
+                          (status-items (vec (clone merge-item)) "fixing"))
+            _ (write-file root
+                          (str "item-" merge-item "-after-advance.json")
+                          (fixing-item-json)))
+    (ok root)))
+
+(defn setup-two-timeouts (name)
+  (let-try (root (setup-two name
+                            (assoc (merge-settings)
+                                   :next-json (empty-next)
+                                   :items-json (merging-items (vec (clone
+                                                                     merge-item)
+                                                                   (clone second-item)))))
+            _ (write-file root
+                          (str "view-" merge-pr ".json")
+                          blocked-view)
+            _ (write-file root
+                          (str "view-" second-pr ".json")
+                          blocked-view)
+            _ (write-file root (str "log-" merge-item ".json") (old-log))
+            _ (write-file root (str "log-" second-item ".json") (old-log)))
+    (ok root)))
+
 (defn setup-timeout (name settings)
   (match (setup-merging name settings (merging-item-json))
     ((err reason) (err reason))
@@ -736,16 +780,65 @@
     (assert (not (contains? (sequence-text root) "allow_auto_merge")))
     (assert (not (contains? (sequence-text root) "item advance")))))
 
-(deftest times-out-from-the-rmap-move-time
+(deftest keeps-running-when-the-merge-timed-out
   (let (root (unwrap-ok (setup-timeout "merge-timeout"
-                                       (merging-settings (clone blocked-view))))
+                                       (dispatching-settings (clone
+                                                               blocked-view))))
+        output (unwrap-ok (run-timeout root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root)
+                       (as-str (resume-view-line merge-pr))))
+    (assert (contains? (sequence-text root)
+                       (as-str (fixing-line merge-item))))
+    (assert (= (merge-count root) 0))
+    (assert (stderr-has? output
+                         (str "PR 12 did not merge within 1 seconds")))
+    (assert (stderr-has? output
+                         (str "the item went back to fixing and waits for its fix")))
+    (assert (told-manager? root
+                           (str "PR 12 did not merge within 1 seconds, so the item went back to fixing")))
+    (assert (dispatched-another-item? root))))
+
+(deftest does-not-merge-a-timed-out-build-again-on-the-next-pass
+  (let (root (unwrap-ok (setup-timeout-moving-to-fixing
+                          "merge-timeout-next-pass"))
+        output (unwrap-ok (poll-timeout root (str "3"))))
+    (assert (stderr-has? output (str "poll limit")))
+    (assert (= (occurrences (sequence-text root) (fixing-line merge-item))
+               1))
+    (assert (= (occurrences (sequence-text root)
+                            (resume-view-line merge-pr))
+               1))
+    (assert (= (merge-count root) 0))
+    (assert (= (manager-messages root) 1))))
+
+(deftest stops-at-a-timed-out-merge-after-the-limit
+  (let (root (unwrap-ok (setup-two-timeouts "merge-timeout-limit"))
+        output (unwrap-ok (poll-timeout root (str "1"))))
+    (assert (= (exit-code output) 1))
+    (assert (= (occurrences (sequence-text root) (fixing-line merge-item))
+               1))
+    (assert (= (occurrences (sequence-text root) (fixing-line second-item))
+               1))
+    (assert (= (occurrences (stderr-text output)
+                            (str "the item went back to fixing and waits for its fix"))
+               1))
+    (assert (stderr-has? output
+                         (str "the item went back to fixing; find what held #13 open, then rerun")))
+    (assert (stderr-has? output (str "· 2 failed ·")))))
+
+(deftest stops-when-a-timed-out-build-fails-to-move-to-fixing
+  (let (root (unwrap-ok (setup-timeout "merge-timeout-fixing-refused"
+                                       (assoc (dispatching-settings (clone blocked-view))
+                                              :advance-exit 2
+                                              :advance-error (str "advance exploded"))))
         output (unwrap-ok (run-timeout root)))
     (assert (= (exit-code output) 1))
     (assert (contains? (sequence-text root)
-                       (as-str (resume-view-line merge-pr))))
-    (assert (= (merge-count root) 0))
-    (assert (stderr-has? output
-                         (str "PR 12 did not merge within 1 seconds")))))
+                       (as-str (fixing-line merge-item))))
+    (assert (stderr-has? output (str "advance exploded")))
+    (assert (not (stderr-has? output (str "went back to fixing"))))
+    (assert (not (dispatched-another-item? root)))))
 
 (deftest closes-a-merge-older-than-the-timeout
   (let (root (unwrap-ok (setup-timeout "merge-merged-after-timeout"
