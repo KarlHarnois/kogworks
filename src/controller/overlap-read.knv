@@ -37,8 +37,15 @@
 
 (export read-overlap-holds)
 
-(def review-report-kinds
-  (vec (str "done") (str "fixed")))
+(defstruct open-build
+  :item string
+  :title string)
+
+(defenum report-kind
+  done
+  fixed
+  question
+  (other string))
 
 (type read-overlap-holds
   (fn ((ref str)
@@ -67,17 +74,25 @@
     (_ false)))
 
 (defn open-builds (lines)
-  (collect (map (filter (iter lines) open-build-line?) line-item-id)))
+  (reduce (iter lines) (vec)
+    (fn (builds line)
+      (with-found builds (open-build-of line)))))
 
-(defn open-build-line? (line)
+(defn open-build-of (line)
   (match (:subject line)
-    ((subject/item _ detail) (open-build? detail))
-    (_ false)))
+    ((subject/item id detail) (open-build-with id detail))
+    (_ none)))
 
-(defn line-item-id (line)
-  (match (:subject line)
-    ((subject/item id _) (clone id))
-    (_ (str))))
+(defn open-build-with (id detail)
+  (if (open-build? detail)
+    (some (->open-build :item (clone id)
+                        :title (clone (:title detail))))
+    none))
+
+(defn with-found (values found)
+  (match found
+    ((some value) (with-pushed! values value))
+    (none values)))
 
 (defn open-build? (detail)
   (and (build-kind? (:kind detail))
@@ -95,7 +110,7 @@
 (type read-holds
   (fn ((ref str)
        (ref merge-settings)
-       (ref (vec string))
+       (ref (vec open-build))
        (ref (vec string)))
     (result (vec overlap-hold) controller-error)))
 
@@ -111,7 +126,7 @@
 (type read-changed
   (fn ((ref str)
        (ref merge-settings)
-       (ref (vec string))
+       (ref (vec open-build))
        int
        (vec changed-pull-request))
     (result (vec changed-pull-request) controller-error)))
@@ -127,14 +142,16 @@
 (type read-changed-pull-request
   (fn ((ref str)
        (ref merge-settings)
-       (ref string))
+       (ref open-build))
     (result changed-pull-request controller-error)))
 
-(defn read-changed-pull-request (repo settings item)
-  (let-try (target (read-merge-target repo item)
-            files (read-changed-files repo settings item
+(defn read-changed-pull-request (repo settings build)
+  (let-try (target (read-merge-target repo (:item build))
+            files (read-changed-files repo settings
+                                      (:item build)
                                       (:pull-request target)))
-    (ok (->changed-pull-request :item (clone item)
+    (ok (->changed-pull-request :item (clone (:item build))
+                                :title (clone (:title build))
                                 :pull-request (clone (:pull-request target))
                                 :progress (progress-of (:item-status target)
                                                        (:approval target))
@@ -240,9 +257,22 @@
 
 (defn review-report-time (report)
   (let-try (kind (report-text report "kind" "reports[].kind"))
-    (if (contains? review-report-kinds kind)
+    (if (review-report? (text->report-kind kind))
       (map-ok (report-seconds report) some)
       (ok none))))
+
+(defn text->report-kind (text)
+  (cond
+    ((= text (str "done")) report-kind/done)
+    ((= text (str "fixed")) report-kind/fixed)
+    ((= text (str "question")) report-kind/question)
+    (else (report-kind/other text))))
+
+(defn review-report? (kind)
+  (match kind
+    (done true)
+    (fixed true)
+    (_ false)))
 
 (defn report-seconds (report)
   (let-try (text (report-text report "created_at" "reports[].created_at"))
