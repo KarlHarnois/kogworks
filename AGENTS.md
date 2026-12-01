@@ -47,7 +47,11 @@ knave test
 - A pure module NEVER imports a module with effects.
 - NEVER store a struct field that other fields of the struct can compute.
 - Test a pure module without fakes.
-- A module is one of four kinds: a data module holds one domain concept and its functions, a workflow module holds one step of a process, an edge module wraps one outside system, and the shell wires them together.
+- A module is one of four kinds:
+  - A data module holds one domain concept and its functions.
+  - A workflow module holds one step of a process.
+  - An edge module wraps one outside system.
+  - The shell wires the other kinds together.
 - NEVER name a module after a technical role, such as `utils`, `types` or `helpers`.
 - Split a module where its concepts split. NEVER name a module with a part number or a leftover name, such as `-2`, `-rest` or `-misc`.
 - If a type holds an invariant, export a parsing function that returns a `result`, and NEVER export its constructor. Otherwise, export the type whole.
