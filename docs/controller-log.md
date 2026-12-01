@@ -29,8 +29,8 @@ At 118 columns:
           ╰─ reviewer     review-rm-8bdc-7da1703, behavior review
 14:09:40  rm-8bdc  build ▸ review ↺ merge ○  fixing (2)   Disarm auto-merge when the approved head changes or the ite…
 14:14:40  controller  no change for 5m
-          ├─ running      rm-8bdc fixing 5m · rm-35cb building 12m · rm-c41e researching 12m
-          ╰─ merged       0 since 14:02
+          ├─ running  rm-8bdc fixing 5m · rm-35cb building 12m · rm-c41e researching 12m
+          ╰─ merged   0 since 14:02
 14:15:03  rm-8bdc  build ✓ review ▸ merge ○  reviewing    Disarm auto-merge when the approved head changes or the ite…
 14:17:44  rm-8bdc  build ✓ review ✓ merge ▸  merging      Disarm auto-merge when the approved head changes or the ite…
 14:18:40  rm-8bdc  build ✓ review ✓ merge ✓  merged #33   Disarm auto-merge when the approved head changes or the ite…
@@ -41,14 +41,14 @@ At 118 columns:
 14:21:47  rm-35cb  build ✓ review ▸ merge ○  reviewing    Add kogworks check and remove the module and format commands
 14:22:30  rm-35cb  build ✓ review ✓ merge ▸  merging      Add kogworks check and remove the module and format commands
 14:23:02  rm-35cb  build ✓ review ✓ merge ↺  head moved   Add kogworks check and remove the module and format commands
-          ├─ error        PR 34 head is 4f5a6b7, not the approved 9f1c2ab
-          ├─ pr           #34  build-rm-35cb
-          ├─ manager      message sent to kw-manager
-          ╰─ next         the new head waits for a review
+          ├─ error    PR 34 head is 4f5a6b7, not the approved 9f1c2ab
+          ├─ pr       #34  build-rm-35cb
+          ├─ manager  message sent to kw-manager
+          ╰─ next     the new head waits for a review
 14:25:40  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
-          ├─ running      rm-9a01 building 4m · its session keeps running
-          ├─ running      rm-d210 designing 3m · its session keeps running
-          ╰─ rerun        kogworks controller --repo . --poll 30
+          ├─ running  rm-9a01 building 4m · its session keeps running
+          ├─ running  rm-d210 designing 3m · its session keeps running
+          ╰─ rerun    kogworks controller --repo . --poll 30
 ```
 
 Below 110 columns the track shows glyphs only:
@@ -160,7 +160,7 @@ The status is at most 11 characters, except `approval carried`. It carries no SH
 | `rejected` | decision | the owner rejects the decision | yellow |
 | `ruling` | any | a ruling is recorded for the item; the track is the item's current track | gray |
 | `head moved` | build | merge failure: the head is not the approved head | yellow while the controller keeps running, bold red when it stops |
-| `timed out` | build | merge failure: the pull request did not merge in time | bold red |
+| `timed out` | build | merge failure: the pull request did not merge in time, and the item went back to `fixing` | yellow while the controller keeps running, bold red when it stops |
 | `refused` | build | merge failure: a repository setting blocks the merge, the item went back to `fixing`, or the approval is gone | yellow while the controller keeps running, bold red when it stops |
 | `restarted` | any | the controller restarted a worker or reviewer session that exited or stopped on its turn | yellow |
 | `waiting` | any | the controller nudged a worker or reviewer session that waited at its prompt on its turn, or gave up on it | yellow |
@@ -181,7 +181,7 @@ The controller merges a pull request itself and never arms GitHub auto-merge. Th
 
 Before it moves a build to `merging`, the controller reads the item with `rmap item show`. When the item is in `fixing`, the controller reads `rmap next` again. When rmap no longer lists the merge, the controller drops it with no line and no message to the manager. When rmap still lists the merge, the failure prints as `refused` with the error `merge: <item>: rmap lists merge, but the item is fixing; PR <n> was not merged`, and it keeps the controller running as the merge failures below describe.
 
-The controller merges at most one pull request in a pass, because each merge moves the base branch. A build in `merging` for longer than `--merge-timeout` fails as `timed out`.
+The controller merges at most one pull request in a pass, because each merge moves the base branch. A build in `merging` for longer than `--merge-timeout` fails as `timed out`: the controller moves the item to `fixing` with `rmap item advance <item> fixing`, so that the next pass does not try the merge again. When that `rmap` command fails, the controller stops.
 
 The controller also reads the pull request's mergeable state, before it moves a build to `merging` and on each pass for each build in `merging`. The mergeable state `CONFLICTING` comes before the merge timeout:
 
@@ -197,19 +197,20 @@ A hand back does not stop the controller, and the controller takes the next acti
 
 ### Merge failures
 
-Three merge failures concern one build, and the controller keeps running after each of them:
+Four merge failures concern one build, and the controller keeps running after each of them:
 
 | Failure | Status | `next` |
 |---|---|---|
 | the pull request's head is not the approved head | `head moved` | `the new head waits for a review` |
 | the item went back to `fixing` during the merge | `refused` | `the item waits for its fix` |
 | the approval is gone | `refused` | `the item waits for a new approval` |
+| the pull request did not merge within `--merge-timeout` | `timed out` | `the item went back to fixing and waits for its fix` |
 
-The controller prints the failure block with `↺` on the merge stage and the status in yellow, sends the manager the error message, and takes the next action of another item. The item is left to what `rmap next` lists for it. A failure that the controller finds again on a later pass counts again.
+The controller prints the failure block with `↺` on the merge stage and the status in yellow, sends the manager the error message, and takes the next action of another item. The controller moves a build that timed out to `fixing` before it prints the block. It leaves every other item to what `rmap next` lists for it. A failure that the controller finds again on a later pass counts again.
 
-`--max-merge-failures`, 3 by default, limits these failures in one run. When that many have kept the controller running, the next one stops it: its failure block shows `✗` and the status in bold red, and its `next` sub-line reads as for any other stop. With `--max-merge-failures 0`, the first one stops the controller.
+`--max-merge-failures`, 3 by default, limits these failures in one run. When that many have kept the controller running, the next one stops it: its failure block shows `✗` and the status in bold red, and its `next` sub-line reads as for any other stop. For a merge timeout, that `next` sub-line reads `the item went back to fixing; find what held #<n> open, then rerun`. With `--max-merge-failures 0`, the first one stops the controller.
 
-Every other failure stops the controller: a repository setting that blocks every merge (`refused`), a merge timeout (`timed out`), a pull request closed without merging, a build in `merging` with no move to `merging` in the rmap log, an item with no worker session to rebase, a failed command other than a worker or reviewer start, a broken factory file and a failed `rmap` call, after the retries the busy section below describes.
+Every other failure stops the controller: a repository setting that blocks every merge (`refused`), a pull request closed without merging, a build in `merging` with no move to `merging` in the rmap log, an item with no worker session to rebase, a failed command other than a worker or reviewer start, a broken factory file and a failed `rmap` call, after the retries the busy section below describes.
 
 ### Approval carry
 
@@ -226,7 +227,7 @@ If the check fails, the controller starts the review as before and prints nothin
 
 ```
 16:04:11  rm-35cb  build ✓ review ✓ merge ○  approval carried  Add kogworks check and remove the module and format commands
-          ╰─ carried      9f1c2ab to 4f5a6b7
+          ╰─ carried  9f1c2ab to 4f5a6b7
 ```
 
 ### Settled decisions and rulings
@@ -239,7 +240,7 @@ When a session records a ruling for an item, the controller prints one item line
 05:52:30  rm-4ea7  raise ✓ decide ✓          accepted     Nitpicks never block a review, and the manager triages each
 05:53:10  rm-77c1  raise ✓ decide ↺          rejected     Keep the running list in a file
 05:41:07  rm-43da  build ▸ review ○ merge ○  ruling       Stop a merge wait from blocking the controller's other act…
-          ╰─ ruling       --merge-poll is removed, since no merge sleeps anymore
+          ╰─ ruling  --merge-poll is removed, since no merge sleeps anymore
 ```
 
 These lines print in event order with the other lifecycle lines, once each. They neither stop the controller nor send a message. A settled decision or a ruling from before the start never prints, and the replay at start skips them.
@@ -252,7 +253,7 @@ Before the title is printed, newlines and tabs become single spaces and control 
 
 ## Sub-lines
 
-Sub-lines hang under an item line as a tree. `├─` starts each sub-line except the last, which starts with `╰─`. Labels are gray and padded to 12 characters. A long value wraps under the value column. A command is never cut.
+Sub-lines hang under an item line as a tree. `├─` starts each sub-line except the last, which starts with `╰─`. A block is the sub-lines under one item line, one controller failure line or one stop line. Labels are gray, and each label is padded to the display width of the longest label of its block, followed by two spaces and the value. The rule is the same on a terminal and on output that is not a terminal. A long value wraps under the value column of its own block. A command is never cut.
 
 Under a failure, in this order:
 
@@ -304,14 +305,14 @@ When the send to the manager did not succeed, a `user` sub-line is followed by a
 
 ```
 04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
-          ╰─ manager      send fixes · message sent to kw-manager
+          ╰─ manager  send fixes · message sent to kw-manager
 ```
 
 The controller sends the notice to the manager first, then prints this `waiting` line with the result of the send, and prints no other text for that notice. `<reason>` is the last line of the error from the runner's send command, or `exit code <n>` when the command failed without printing anything. When an earlier send in the same pass failed, the controller does not try this one, and `<reason>` reads `an earlier message in this pass failed, so this one was not sent`.
 
 ```
 04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
-          ╰─ manager      send fixes · message to kw-manager failed: the manager is not at its prompt
+          ╰─ manager  send fixes · message to kw-manager failed: the manager is not at its prompt
 ```
 
 The line prints even when a `changes` line for the same item printed just before.
@@ -325,27 +326,27 @@ When the stall time passes after the last notice that `rmap next` shows and the 
 
 ```
 04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
-          ╰─ manager      send fixes · message sent to kw-manager
+          ╰─ manager  send fixes · message sent to kw-manager
 04:27:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
-          ╰─ manager      send fixes · notice 2 · message sent again to kw-manager
+          ╰─ manager  send fixes · notice 2 · message sent again to kw-manager
 ```
 
 A repeat that the manager did not get:
 
 ```
 04:27:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
-          ╰─ manager      send fixes · notice 2 · message not delivered to kw-manager
+          ╰─ manager  send fixes · notice 2 · message not delivered to kw-manager
 ```
 
 A notice for the user that the manager did not get, first and on a repeat:
 
 ```
 05:40:12  rm-4ea7  raise ✓ decide ▸          waiting      Nitpicks never block a review, and the manager triages each
-          ├─ user         rmap decision show rm-4ea7
-          ╰─ manager      message not delivered to kw-manager
+          ├─ user     rmap decision show rm-4ea7
+          ╰─ manager  message not delivered to kw-manager
 05:55:12  rm-4ea7  raise ✓ decide ▸          waiting      Nitpicks never block a review, and the manager triages each
-          ├─ user         rmap decision show rm-4ea7 · notice 2
-          ╰─ manager      message not delivered to kw-manager
+          ├─ user     rmap decision show rm-4ea7 · notice 2
+          ╰─ manager  message not delivered to kw-manager
 ```
 
 The controller records a notice with `rmap item notify` or `rmap decision notify --notice` only after the send succeeds. A send that is not delivered is recorded nowhere, so the controller tries it again on the next pass and prints the line again. When the notify command fails after a sent notice, the line carries an `error` sub-line with the command, its exit code and its error, and the controller stops as for any other failed rmap write.
@@ -354,9 +355,9 @@ For a decision, the ID column holds the decision's ID and the title is the decis
 
 ```
 05:38:40  rm-4ea7  raise ▸ decide ○          waiting      Nitpicks never block a review, and the manager triages each
-          ╰─ manager      raise · message sent to kw-manager
+          ╰─ manager  raise · message sent to kw-manager
 05:40:12  rm-4ea7  raise ✓ decide ▸          waiting      Nitpicks never block a review, and the manager triages each
-          ╰─ user         rmap decision show rm-4ea7
+          ╰─ user  rmap decision show rm-4ea7
 ```
 
 The track follows the item's status in `rmap`:
@@ -374,14 +375,14 @@ A build that rmap holds at a design-review stop shows the `waiting` line for the
 
 ```
 15:12:40  rm-2f77  build ✓ review ▸ merge ○  waiting      Stop the design rounds
-          ╰─ user         rmap item show rm-2f77
+          ╰─ user  rmap item show rm-2f77
 ```
 
 When the controller starts a missing session, the `waiting` line carries one `worker` or `reviewer` sub-line:
 
 ```
 15:12:40  rm-2f77  build ▸ review ○ merge ○  waiting      Start the worker again
-          ╰─ worker       started build-rm-2f77 · was missing
+          ╰─ worker  started build-rm-2f77 · was missing
 ```
 
 Under `fixing (n)`, only when no review verdict came before it: `moved`, reading `in_review to fixing with no review verdict`.
@@ -395,14 +396,14 @@ Under `fixing (n)`, when the controller sent the build back because its pull req
 
 ```
 05:02:45  rm-c35b  build ▸ review ○ merge ○  fixing (2)   Apply the factory's max active to the roadmap when the cont…
-          ├─ error        conflicts with main
-          ╰─ worker       message sent to build-rm-c35b
+          ├─ error   conflicts with main
+          ╰─ worker  message sent to build-rm-c35b
 ```
 
 ```
 05:02:45  rm-c35b  build ▸ review ○ merge ○  fixing (2)   Apply the factory's max active to the roadmap when the cont…
-          ├─ error        checks failed: check, factory
-          ╰─ worker       message sent to build-rm-c35b
+          ├─ error   checks failed: check, factory
+          ╰─ worker  message sent to build-rm-c35b
 ```
 
 The controller prints the `fixing (n)` line once for the move, with both sub-lines, and prints no other line for the hand back.
@@ -420,52 +421,52 @@ Review outcomes that do not stop the controller:
 15:09:41  rm-77c0  build ✓ review ✓ merge ▸  merging      Print the stop summary when the controller exits
 
 15:20:04  rm-9a01  build ✓ review ↺ merge ○  changes      Show a heartbeat line while the controller waits on long bu…
-          ├─ criteria     all 6 met on this head
-          ╰─ reviewer     review-rm-9a01-4be21c0, behavior review
+          ├─ criteria  all 6 met on this head
+          ╰─ reviewer  review-rm-9a01-4be21c0, behavior review
 
 15:31:18  rm-35cb  build ✓ review ○ merge ○  abandoned    Add kogworks check and remove the module and format commands
-          ╰─ session      review-rm-35cb-9f1c2ab ended with no verdict
+          ╰─ session  review-rm-35cb-9f1c2ab ended with no verdict
 15:31:48  rm-35cb  build ✓ review ▸ merge ○  reviewing    Add kogworks check and remove the module and format commands
 
 15:40:09  rm-77c0  build ▸ review ○ merge ○  fixing (2)   Print the stop summary when the controller exits
-          ╰─ moved        in_review to fixing with no review verdict
+          ╰─ moved  in_review to fixing with no review verdict
 ```
 
 Failures:
 
 ```
-14:52:57  rm-9a01  build ✓ review ✓ merge ✗  timed out    Show a heartbeat line while the controller waits on long bu…
-          ├─ error        PR 35 did not merge within 3600 seconds
-          ├─ pr           #35  build-rm-9a01 @ 4be21c0
-          ├─ manager      message sent to kw-manager
-          ╰─ next         find what holds #35 open, then rerun
+14:52:57  rm-9a01  build ✓ review ✓ merge ↺  timed out    Show a heartbeat line while the controller waits on long bu…
+          ├─ error    PR 35 did not merge within 3600 seconds
+          ├─ pr       #35  build-rm-9a01 @ 4be21c0
+          ├─ manager  message sent to kw-manager
+          ╰─ next     the item went back to fixing and waits for its fix
 
 14:31:10  rm-77c0  build ✓ review ✓ merge ✗  refused      Print the stop summary when the controller exits
-          ├─ error        `gh api repos/KarlHarnois/kogworks/branches/main/protection --jq
-          │               .required_status_checks.contexts | length` reports no required status check
-          ├─ pr           #37  build-rm-77c0 @ a81f0c2
-          ├─ manager      message sent to kw-manager
-          ╰─ next         add a required status check to the main branch protection, then rerun
+          ├─ error    `gh api repos/KarlHarnois/kogworks/branches/main/protection --jq
+          │           .required_status_checks.contexts | length` reports no required status check
+          ├─ pr       #37  build-rm-77c0 @ a81f0c2
+          ├─ manager  message sent to kw-manager
+          ╰─ next     add a required status check to the main branch protection, then rerun
 
 14:35:48  rm-77c0  build ✓ review ↺ merge ○  failed       Print the stop summary when the controller exits
-          ├─ error        a session named review-rm-77c0-a81f0c2 already exists
-          ├─ exit 1       ringleader new --name review-rm-77c0-a81f0c2 --repo . --agent claude --prompt <filled brief>
-          ├─ cleanup      rmap session end review-rm-77c0-a81f0c2 --reason abandoned
-          ├─ manager      message sent to kw-manager
-          ╰─ next         the controller ended the session in rmap and told the manager
+          ├─ error    a session named review-rm-77c0-a81f0c2 already exists
+          ├─ exit 1   ringleader new --name review-rm-77c0-a81f0c2 --repo . --agent claude --prompt <filled brief>
+          ├─ cleanup  rmap session end review-rm-77c0-a81f0c2 --reason abandoned
+          ├─ manager  message sent to kw-manager
+          ╰─ next     the controller ended the session in rmap and told the manager
 
 14:40:22  rm-9a01  build ↺ review ○ merge ○  failed       Show a heartbeat line while the controller waits on long bu…
-          ├─ error        agent "opencode" is not installed
-          ├─ exit 127     ringleader new --name build-rm-9a01 --repo . --agent opencode --prompt <filled brief>
-          ├─ cleanup      rmap session end build-rm-9a01 --reason abandoned
-          ├─ manager      message sent to kw-manager
-          ╰─ next         the controller ended the session in rmap and told the manager
+          ├─ error     agent "opencode" is not installed
+          ├─ exit 127  ringleader new --name build-rm-9a01 --repo . --agent opencode --prompt <filled brief>
+          ├─ cleanup   rmap session end build-rm-9a01 --reason abandoned
+          ├─ manager   message sent to kw-manager
+          ╰─ next      the controller ended the session in rmap and told the manager
 
 14:02:12  controller  rmap next failed
-          ├─ error        roadmap "factory-mvp" not found
-          ├─ exit 1       rmap next --roadmap factory-mvp --taken-by controller --json
-          ├─ manager      message sent to kw-manager
-          ╰─ next         check the roadmap name in .kogworks/factory.knv, then rerun
+          ├─ error    roadmap "factory-mvp" not found
+          ├─ exit 1   rmap next --roadmap factory-mvp --taken-by controller --json
+          ├─ manager  message sent to kw-manager
+          ╰─ next     check the roadmap name in .kogworks/factory.knv, then rerun
 ```
 
 ## Retrying line
@@ -474,9 +475,9 @@ When an rmap command fails with the error code `busy` during a pass, the control
 
 ```
 09:01:12  controller  rmap next retrying
-          ├─ error        {"error":{"code":"busy","message":"database is locked"},"schema_version":4}
-          ├─ exit 3       rmap next --roadmap factory-mvp --json
-          ╰─ next         another rmap command holds the ledger, so the controller tries again next pass (busy pass 1 of 3)
+          ├─ error   {"error":{"code":"busy","message":"database is locked"},"schema_version":4}
+          ├─ exit 3  rmap next --roadmap factory-mvp --json
+          ╰─ next    another rmap command holds the ledger, so the controller tries again next pass (busy pass 1 of 3)
 ```
 
 A busy failure of another command starts the count at 1. A pass that completes resets the count. When the same command fails with `busy` on the third pass in a row, the controller prints the failure line with the `busy` hint, sends the manager its notice and stops. A busy failure at start, before the first pass, stops the controller.
@@ -489,8 +490,8 @@ The line says that it printed because nothing changed. `<n>` is the whole minute
 
 ```
 16:22:57  controller  no change for 5m
-          ├─ running      rm-4b4f fixing 7m · rm-e06e fixing 8m · rm-bfd7 building 7m · rm-dfeb building 5m
-          ╰─ merged       2 since 16:11
+          ├─ running  rm-4b4f fixing 7m · rm-e06e fixing 8m · rm-bfd7 building 7m · rm-dfeb building 5m
+          ╰─ merged   2 since 16:11
 ```
 
 | Label | Value |
@@ -568,14 +569,14 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 
 ```
 14:02:11  ● controller started  factory-mvp · manager kw-manager · 3/6 active
-          rm-35cb  ├─ pr           #34  build-rm-35cb
-          rm-35cb  ├─ manager      message sent to kw-manager
-          rm-35cb  ╰─ next         the new head waits for a review
+          rm-35cb  ├─ pr       #34  build-rm-35cb
+          rm-35cb  ├─ manager  message sent to kw-manager
+          rm-35cb  ╰─ next     the new head waits for a review
 05:41:07  rm-43da  build ▸ review ○ merge ○  ruling       Stop a merge wait from blocking the controller's other act…
-          rm-43da  ╰─ ruling       --merge-poll is removed, since no merge sleeps anymore
+          rm-43da  ╰─ ruling  --merge-poll is removed, since no merge sleeps anymore
 14:25:40  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
-          controller  ├─ running      rm-9a01 building 4m · its session keeps running
-          controller  ├─ running      rm-d210 designing 3m · its session keeps running
+          controller  ├─ running  rm-9a01 building 4m · its session keeps running
+          controller  ├─ running  rm-d210 designing 3m · its session keeps running
 ```
 
 ## Sources
