@@ -1,5 +1,5 @@
 (module
-  "Prints each new notice and each stall line, and sends them to the manager session.")
+  "Sends each due notice to the manager session, records it with rmap notify, and prints its waiting line.")
 
 (use controller/runner ->send-request)
 (use controller/runner-adapter runner send-command-for)
@@ -7,18 +7,17 @@
 (use controller/log-notice ->waiting-notice notice-source)
 (use controller/log-report print-notice)
 
-(use controller/notice ->notice delivery notice notice-clock
-                       notice-message notice-step
-                       plan-notices show-text stall-message
-                       subject-id waited-minutes
-                       waiting-action waiting-actions)
+(use controller/notice notice-clock notice-message
+                       notice-number notice-step
+                       notify-command plan-notices show-text
+                       step-action subject-id waiting-action
+                       waiting-actions)
 
 (use controller/log-mark last-line later-line)
 (use controller/rules next-line subject)
 (use controller/process command-detail execute successful?)
 
-(export ->notice-route notice-route send-notices
-        sent-notices)
+(export ->notice-route notice-route send-notices)
 
 (defstruct notice-route
   :repo string
@@ -27,84 +26,116 @@
   :remote (option string)
   :clock notice-clock)
 
-(defstruct sent-notices
-  :notices (vec notice)
+(defstruct notice-pass
+  :run notice-run
   :last-line last-line)
+
+(defenum notice-run
+  sending
+  halted)
 
 (defstruct told
+  :step notice-step
   :outcome send-outcome
-  :wait notice-wait)
-
-(defstruct taken-notice
-  :notice notice
-  :last-line last-line)
+  :record-failure (option string))
 
 (type send-notices
-  (fn (notice-route (ref (vec notice))
-                    (ref (vec next-line)))
-    sent-notices))
+  (fn ((ref notice-route)
+       (ref (vec next-line)))
+    last-line))
 
-(defn send-notices (route previous lines)
-  (let (steps (plan-notices previous
-                            (waiting-actions lines)
-                            (:clock route)))
-    (loop (index 0
-           sent (->sent-notices :notices (vec) :last-line last-line/silent))
-      (if (>= index (len steps))
-        sent
-        (recur (inc index)
-               (with-step route sent (at steps index)))))))
+(defn send-notices (route lines)
+  (let (steps (plan-notices (waiting-actions lines) (:clock route)))
+    (:last-line (reduce steps
+                        (->notice-pass :run notice-run/sending
+                                       :last-line last-line/silent)
+                        (fn (pass step) (next-pass route pass step))))))
 
-(defn with-step (route sent step)
-  (let (taken (take-step route (:notices sent) step)
-        notices (clone (:notices sent)))
-    (push! notices (clone (:notice taken)))
-    (->sent-notices :notices notices
-                    :last-line (later-line (clone (:last-line sent))
-                                           (clone (:last-line taken))))))
+(defn next-pass (route pass step)
+  (let (told (tell route (:run pass) step)
+        mark (print-told route (ref told)))
+    (->notice-pass :run (run-after (:outcome told))
+                   :last-line (later-line (clone (:last-line pass)) mark))))
 
-(defn take-step (route sent step)
-  (match step
-    ((keep known) (unprinted (clone known)))
-    ((resend known) (unprinted (resent route sent known)))
-    ((repeat known) (repeated route sent known))
-    ((announce action) (announced route sent action))))
+(defn run-after (outcome)
+  (match outcome
+    (sent notice-run/sending)
+    (_ notice-run/halted)))
 
-(defn unprinted (notice)
-  (->taken-notice :notice notice :last-line last-line/silent))
+(type tell
+  (fn ((ref notice-route)
+       (ref notice-run)
+       (ref notice-step))
+    told))
 
-(defn announced (route sent action)
-  (let (message (notice-message action)
-        outcome (send-outcome-of route sent message)
-        delivery (send-outcome->delivery outcome)
-        mark (print-waiting route action message
-                            (->told outcome notice-wait/first)))
-    (->taken-notice :notice (->notice :action (clone action)
-                                      :delivery delivery
-                                      :seen-at (:now (:clock route))
-                                      :told-at (:now (:clock route)))
-                    :last-line mark)))
+(defn tell (route run step)
+  (match run
+    (sending (sent-or-failed route step))
+    (halted (->told :step (clone step)
+                    :outcome send-outcome/skipped
+                    :record-failure none))))
+
+(defn sent-or-failed (route step)
+  (let (outcome (send-message route (notice-message step)))
+    (->told :step (clone step)
+            :outcome (clone outcome)
+            :record-failure (recorded-failure route step outcome))))
+
+(defn recorded-failure (route step outcome)
+  (match outcome
+    (sent (record-notice route (step-action step)))
+    (_ none)))
+
+(type record-notice
+  (fn ((ref notice-route) waiting-action)
+    (option string)))
+
+(defn record-notice (route action)
+  (let (command (notify-command action (as-str (:manager route)))
+        outcome (execute (as-str (:repo route)) command))
+    (if (successful? outcome)
+      none
+      (some (str "`"
+                 (:label command)
+                 "` exited "
+                 (:code outcome)
+                 ": "
+                 (command-detail outcome))))))
+
+(type print-told
+  (fn ((ref notice-route) (ref told))
+    last-line))
+
+(defn print-told (route told)
+  (let (action (step-action (:step told)))
+    (match (notice-source-of action)
+      ((some source) (print-waiting route action source told))
+      (none (print-notice-line (notice-message (:step told)))))))
 
 (type print-waiting
   (fn ((ref notice-route)
        (ref waiting-action)
-       (ref string)
+       notice-source
        (ref told))
     last-line))
 
-(defn print-waiting (route action message told)
-  (match (notice-source-of action)
-    ((some source)
-     (print-notice (:remote route)
-                   (->waiting-notice :id (subject-id (:subject action))
-                                     :title (notice-title action)
-                                     :show-command (show-text (:subject action))
-                                     :source source
-                                     :owner (clone (:owner action))
-                                     :manager (clone (:manager route))
-                                     :send (clone (:outcome told))
-                                     :wait (clone (:wait told)))))
-    (none (print-notice-line message))))
+(defn print-waiting (route action source told)
+  (print-notice (:remote route)
+                (->waiting-notice :id (subject-id (:subject action))
+                                  :title (notice-title action)
+                                  :show-command (show-text (:subject action))
+                                  :source source
+                                  :owner (clone (:owner action))
+                                  :manager (clone (:manager route))
+                                  :send (clone (:outcome told))
+                                  :wait (notice-wait-of (:step told))
+                                  :record-failure (clone (:record-failure
+                                                           told)))))
+
+(defn notice-wait-of (step)
+  (match step
+    ((announce _) notice-wait/first)
+    ((repeat _ _) (notice-wait/repeated (notice-number step)))))
 
 (defn notice-source-of (action)
   (match (:subject action)
@@ -121,60 +152,10 @@
     ((decision _ title) (clone title))
     ((ruling id) (clone id))))
 
-(defn repeated (route sent known)
-  (let (clock (:clock route)
-        message (stall-message known clock)
-        outcome (send-outcome-of route sent message)
-        wait (notice-wait/waited (waited-minutes known clock))
-        delivery (send-outcome->delivery outcome)
-        mark (print-waiting route
-                            (:action known)
-                            message
-                            (->told outcome wait)))
-    (->taken-notice :notice (->notice :action (clone (:action known))
-                                      :delivery delivery
-                                      :seen-at (:seen-at known)
-                                      :told-at (:now clock))
-                    :last-line mark)))
-
 (defn print-notice-line (message)
   (do
     (eprintln message)
     (last-line/printed (now))))
-
-(defn resent (route sent known)
-  (let (message (latest-message known (:clock route)))
-    (->notice :action (clone (:action known))
-              :delivery (delivery-of route sent message)
-              :seen-at (:seen-at known)
-              :told-at (:told-at known))))
-
-(defn latest-message (known clock)
-  (if (= (:told-at known) (:seen-at known))
-    (notice-message (:action known))
-    (stall-message known clock)))
-
-(defn delivery-of (route sent message)
-  (send-outcome->delivery (send-outcome-of route sent message)))
-
-(defn send-outcome-of (route sent message)
-  (if (earlier-send-failed? sent)
-    send-outcome/skipped
-    (send-message route message)))
-
-(defn send-outcome->delivery (outcome)
-  (match outcome
-    (sent delivery/delivered)
-    (skipped delivery/undelivered)
-    ((failed _) delivery/undelivered)))
-
-(type earlier-send-failed?
-  (fn ((ref (vec notice))) bool))
-
-(defn earlier-send-failed? (sent)
-  (any? sent
-    (fn (notice)
-      (= (:delivery notice) delivery/undelivered))))
 
 (defn send-message (route message)
   (let (command (send-command-for (:runner route)

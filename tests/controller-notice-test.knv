@@ -1,118 +1,79 @@
 (use controller/json parse-json)
 
-(use controller/notice ->notice ->notice-clock
-                       ->waiting-action delivery
-                       notice-message notice-step owner
-                       plan-notices stall-message
-                       waiting-actions)
+(use controller/notice ->notice-clock notice-message
+                       notify-command plan-notices
+                       step-action waiting-actions)
 
-(use controller/item-status item-status)
-
-(use controller/rules ->line-detail action-kind item-kind
-                      parse-next-response subject)
+(use controller/rules parse-next-response)
 
 (def stall-seconds 900)
 
+(def notified-seconds 1764533055)
+
 (defn mixed-next ()
   (str "{\"next\":["
-       "{\"item\":\"rm-1\",\"kind\":\"build\",\"status\":\"open\",\"title\":\"Fake item\",\"actions\":[{\"action\":\"review\","
-       "\"actor\":\"worker\",\"session\":\"review-rm-1\"}]},"
-       "{\"item\":\"rm-2\",\"kind\":\"build\",\"status\":\"open\",\"title\":\"Fake item\",\"actions\":[{\"action\":\"wait\","
-       "\"actor\":\"controller\"}]},"
-       "{\"item\":\"rm-3\",\"kind\":\"build\",\"status\":\"open\",\"title\":\"Fake item\",\"actions\":[{\"action\":\"send-fixes\","
-       "\"actor\":\"manager\",\"session\":\"build-rm-3\"}]},"
-       "{\"decision\":\"rm-d1\",\"kind\":\"decision\",\"title\":\"Fake decision\",\"actions\":["
-       "{\"action\":\"await-decision\",\"actor\":\"user\"}]}"
+       "{\"actions\":[{\"action\":\"review\",\"actor\":\"worker\",\"session\":\"review-rm-1\"}],"
+       "\"item\":\"rm-1\",\"kind\":\"build\",\"notices\":[],\"status\":\"in_review\",\"title\":\"Fake item\"},"
+       "{\"actions\":[{\"action\":\"wait\",\"actor\":\"controller\"}],"
+       "\"item\":\"rm-2\",\"kind\":\"build\",\"notices\":[],\"status\":\"open\",\"title\":\"Fake item\"},"
+       "{\"actions\":[{\"action\":\"accept-report\",\"actor\":\"manager\",\"report\":1,\"session\":\"w1\"}],"
+       "\"item\":\"rm-3\",\"kind\":\"research\",\"notices\":[],\"status\":\"reported\",\"title\":\"Fake research\"},"
+       "{\"actions\":[{\"action\":\"await-decision\",\"actor\":\"user\"}],"
+       "\"decision\":\"rm-d1\",\"kind\":\"decision\",\"notices\":[],\"status\":\"proposed\",\"title\":\"Fake decision\"}"
        "]}"))
 
-(defn unowned-next ()
-  (str "{\"next\":["
-       "{\"item\":\"rm-1\",\"kind\":\"build\",\"status\":\"open\",\"title\":\"Fake item\",\"actions\":[{\"action\":\"fix\","
-       "\"actor\":\"worker\",\"session\":\"build-rm-1\"}]},"
-       "{\"item\":\"rm-2\",\"kind\":\"build\",\"status\":\"open\",\"title\":\"Fake item\",\"actions\":[{\"action\":\"merge\","
-       "\"actor\":\"controller\"}]}" "]}"))
+(defn notified-next ()
+  (str
+    "{\"next\":["
+    "{\"actions\":[{\"action\":\"accept-report\",\"actor\":\"manager\",\"report\":1,\"session\":\"w1\"}],"
+    "\"item\":\"rm-3\",\"kind\":\"research\",\"notices\":[{\"count\":2,\"item_id\":\"rm-3\","
+    "\"kind\":\"accept-report\",\"notified_at\":\"2025-11-30T20:04:15.000Z\"}],"
+    "\"status\":\"reported\",\"title\":\"Fake research\"},"
+    "{\"actions\":[{\"action\":\"ask\",\"actor\":\"manager\"}],"
+    "\"decision\":\"rm-d1\",\"kind\":\"decision\",\"notices\":[{\"count\":1,\"decision_id\":\"rm-d1\","
+    "\"kind\":\"await-decision\",\"notified_at\":\"2025-11-30T20:04:15.000Z\"}],"
+    "\"status\":\"proposed\",\"title\":\"Fake decision\"}"
+    "]}"))
 
-(defn waiting-from (text)
-  (let (document (unwrap-ok (parse-json (as-str text)))
-        lines (unwrap-ok (parse-next-response document)))
-    (waiting-actions lines)))
+(defn messages-at (text now)
+  (collect (map (steps-at text now) notice-message)))
 
-(defn steps-at (now delivery)
-  (let (previous (vec (told-at-start delivery))
-        waiting (vec (send-fixes-action)))
-    (plan-notices previous waiting (clock-at now))))
+(defn steps-at (text now)
+  (plan-notices (ref (waiting-actions (ref (lines-from text))))
+                (ref (->notice-clock :now now :stall stall-seconds))))
 
-(defn told-at-start (delivery)
-  (->notice :action (send-fixes-action)
-            :delivery delivery
-            :seen-at 0
-            :told-at 0))
+(defn lines-from (text)
+  (unwrap-ok (parse-next-response (unwrap-ok (parse-json (as-str text))))))
 
-(defn clock-at (now)
-  (->notice-clock :now now :stall stall-seconds))
+(defn labels-at (text now)
+  (collect (map (steps-at text now)
+             (fn (step)
+               (clone (:label (notify-command (ref (step-action step))
+                                              "fake-manager")))))))
 
-(defn send-fixes-action ()
-  (->waiting-action :subject (subject/item (str "rm-3") (fake-detail))
-                    :kind action-kind/send-fixes
-                    :owner owner/manager))
+(deftest announces-each-action-that-waits-on-the-manager-or-the-user
+  (assert (= (messages-at (mixed-next) 0)
+             (vec (str "accept-report: rm-3: waiting for the manager. "
+                       "Read `rmap item show rm-3`.")
+                  (str "await-decision: rm-d1: waiting for the user. "
+                       "Read `rmap decision show rm-d1`.")))))
 
-(defn fake-detail ()
-  (->line-detail :kind item-kind/build
-                 :status item-status/open
-                 :title (str "Fake item")))
+(deftest records-each-notice-with-the-action-as-its-kind
+  (assert (= (labels-at (mixed-next) 0)
+             (vec (str "rmap item notify rm-3 --session fake-manager "
+                       "--notice accept-report --json")
+                  (str "rmap decision notify rm-d1 --session fake-manager "
+                       "--notice await-decision --json")))))
 
-(defn decision-action ()
-  (->waiting-action :subject (subject/decision (str "rm-d1")
-                                               (str "Fake decision"))
-                    :kind (action-kind/other (str "await-decision"))
-                    :owner owner/user))
+(deftest sends-nothing-before-the-stall-time-after-a-recorded-notice
+  (assert (= (labels-at (notified-next) (+ notified-seconds 899))
+             (vec (str "rmap decision notify rm-d1 --session fake-manager "
+                       "--notice ask --json")))))
 
-(deftest waiting-actions-keeps-the-manager-and-user-actions
-  (assert (= (waiting-from (mixed-next))
-             (vec (send-fixes-action) (decision-action)))))
-
-(deftest waiting-actions-skips-the-worker-and-controller-actions
-  (assert (empty? (waiting-from (unowned-next)))))
-
-(deftest plan-notices-announces-a-new-action
-  (let (previous (vec)
-        waiting (vec (send-fixes-action)))
-    (assert (= (plan-notices previous waiting (clock-at 0))
-               (vec (notice-step/announce (send-fixes-action)))))))
-
-(deftest plan-notices-keeps-a-delivered-notice-before-the-stall-time
-  (assert (= (steps-at 899 delivery/delivered)
-             (vec (notice-step/keep (told-at-start delivery/delivered))))))
-
-(deftest plan-notices-resends-an-undelivered-notice-before-the-stall-time
-  (assert (= (steps-at 899 delivery/undelivered)
-             (vec (notice-step/resend (told-at-start delivery/undelivered))))))
-
-(deftest plan-notices-repeats-a-notice-at-the-stall-time
-  (assert (= (steps-at 900 delivery/delivered)
-             (vec (notice-step/repeat (told-at-start delivery/delivered))))))
-
-(deftest plan-notices-repeats-an-undelivered-notice-at-the-stall-time
-  (assert (= (steps-at 900 delivery/undelivered)
-             (vec (notice-step/repeat (told-at-start delivery/undelivered))))))
-
-(deftest plan-notices-drops-an-action-that-no-longer-waits
-  (let (previous (vec (told-at-start delivery/delivered))
-        waiting (vec))
-    (assert (empty? (plan-notices previous waiting (clock-at 0))))))
-
-(deftest notice-message-names-an-item-and-the-manager
-  (assert (= (notice-message (send-fixes-action))
-             (str "send-fixes: rm-3: waiting for the manager. "
-                  "Read `rmap item show rm-3`."))))
-
-(deftest notice-message-names-a-decision-and-the-user
-  (assert (= (notice-message (decision-action))
-             (str "await-decision: rm-d1: waiting for the user. "
-                  "Read `rmap decision show rm-d1`."))))
-
-(deftest stall-message-gives-the-whole-minutes-since-the-first-notice
-  (assert (= (stall-message (told-at-start delivery/delivered)
-                            (clock-at 1919))
-             (str "send-fixes: rm-3: still waiting for the manager "
-                  "after 31 minutes. Read `rmap item show rm-3`."))))
+(deftest repeats-a-recorded-notice-at-the-stall-time-with-its-number
+  (assert (= (messages-at (notified-next)
+                          (+ notified-seconds stall-seconds))
+             (vec (str "accept-report: rm-3: still waiting for the manager "
+                       "(notice 3). Read `rmap item show rm-3`.")
+                  (str "ask: rm-d1: waiting for the manager. "
+                       "Read `rmap decision show rm-d1`.")))))

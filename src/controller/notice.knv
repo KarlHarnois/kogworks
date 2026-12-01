@@ -1,31 +1,21 @@
 (module
-  "Plans the notices for the actions that wait on the manager or the user.")
+  "Plans the notices for the actions that wait on the manager or the user, from the notices rmap next shows.")
+
+(use controller/process ->command command)
 
 (use controller/rules action-kind action-kind->text actor
-                      next-line subject)
+                      line-notice next-action next-line
+                      subject)
 
-(export ->notice ->notice-clock ->waiting-action delivery
-        notice notice-clock notice-message notice-step owner
-        plan-notices show-text stall-message subject-id
-        waited-minutes waiting-action waiting-actions)
-
-(def seconds-per-minute 60)
+(export ->notice-clock ->waiting-action notice-clock
+        notice-message notice-number notice-step
+        notify-command owner plan-notices show-text
+        step-action subject-id waiting-action
+        waiting-actions)
 
 (defenum notice-step
   (announce waiting-action)
-  (repeat notice)
-  (resend notice)
-  (keep notice))
-
-(defstruct notice
-  :action waiting-action
-  :delivery delivery
-  :seen-at int
-  :told-at int)
-
-(defenum delivery
-  delivered
-  undelivered)
+  (repeat waiting-action line-notice))
 
 (defstruct notice-clock
   :now int
@@ -34,7 +24,8 @@
 (defstruct waiting-action
   :subject subject
   :kind action-kind
-  :owner owner)
+  :owner owner
+  :recorded (option line-notice))
 
 (defenum owner
   manager
@@ -48,33 +39,52 @@
   (reduce lines (vec) with-line-actions))
 
 (type plan-notices
-  (fn ((ref (vec notice))
-       (ref (vec waiting-action))
+  (fn ((ref (vec waiting-action))
        (ref notice-clock))
     (vec notice-step)))
 
-(defn plan-notices (previous waiting clock)
-  (collect (map waiting
-             (fn (action) (step-for previous action clock)))))
+(defn plan-notices (waiting clock)
+  (reduce waiting (vec)
+    (fn (steps action) (with-due-step steps action clock))))
 
-(defn notice-message (action)
-  (str (subject-prefix action)
-       "waiting for "
-       (owner->text (:owner action))
-       (read-hint action)))
+(defn notice-number (step)
+  (match step
+    ((announce _) 1)
+    ((repeat _ recorded) (inc (:count recorded)))))
 
-(type stall-message
-  (fn ((ref notice) (ref notice-clock))
-    string))
+(defn notice-message (step)
+  (let (action (step-action step))
+    (str (subject-prefix action)
+         (wait-words step)
+         (owner->text (:owner action))
+         (number-hint step)
+         (read-hint action))))
 
-(defn stall-message (sent clock)
-  (str (subject-prefix (:action sent))
-       "still waiting for "
-       (owner->text (:owner (:action sent)))
-       " after "
-       (waited-minutes sent clock)
-       " minutes"
-       (read-hint (:action sent))))
+(defn step-action (step)
+  (match step
+    ((announce action) (clone action))
+    ((repeat action _) (clone action))))
+
+(type notify-command
+  (fn ((ref waiting-action) (ref str))
+    command))
+
+(defn notify-command (action manager)
+  (let (noun (subject-noun (:subject action))
+        id (subject-id (:subject action))
+        kind (action-kind->text (:kind action)))
+    (->command :program (str "rmap")
+               :args (vec (clone noun)
+                          (str "notify")
+                          (clone id)
+                          (str "--session")
+                          (str manager)
+                          (str "--notice")
+                          (clone kind)
+                          (str "--json"))
+               :label (str "rmap " noun " notify " id
+                           " --session " manager
+                           " --notice " kind " --json"))))
 
 (defn subject-id (subject)
   (match subject
@@ -88,23 +98,48 @@
     ((decision id _) (str "rmap decision show " id))
     ((ruling id) (str "rmap ruling show " id))))
 
-(defn waited-minutes (sent clock)
-  (/ (- (:now clock) (:seen-at sent))
-     seconds-per-minute))
+(type with-line-actions
+  (fn ((vec waiting-action) (ref next-line))
+    (vec waiting-action)))
 
 (defn with-line-actions (waiting line)
-  (reduce (:actions line) waiting
-    (fn (found action)
-      (with-owned-action found (:subject line) action))))
+  (if (notice-subject? (:subject line))
+    (reduce (:actions line) waiting
+      (fn (found action) (with-owned-action found line action)))
+    waiting))
 
-(defn with-owned-action (waiting subject action)
+(defn notice-subject? (subject)
+  (match subject
+    ((ruling _) false)
+    (_ true)))
+
+(type with-owned-action
+  (fn ((vec waiting-action)
+       (ref next-line)
+       (ref next-action))
+    (vec waiting-action)))
+
+(defn with-owned-action (waiting line action)
   (match (owner-of (:actor action))
     ((some owner)
      (with-action! waiting
-                   (->waiting-action :subject (clone subject)
-                                     :kind (clone (:kind action))
-                                     :owner owner)))
+                   (->waiting-action
+                     :subject (clone (:subject line))
+                     :kind (clone (:kind action))
+                     :owner owner
+                     :recorded (recorded-notice line (:kind action)))))
     (none waiting)))
+
+(type recorded-notice
+  (fn ((ref next-line) (ref action-kind))
+    (option line-notice)))
+
+(defn recorded-notice (line kind)
+  (let (kind-text (action-kind->text kind))
+    (map-some (find (:notices line)
+                (fn (notice)
+                  (= (:kind notice) kind-text)))
+              clone)))
 
 (defn with-action! (waiting action)
   (do (push! waiting action) waiting))
@@ -115,41 +150,33 @@
     ((some actor/user) (some owner/user))
     (_ none)))
 
-(type step-for
-  (fn ((ref (vec notice))
-       (ref waiting-action)
-       (ref notice-clock))
-    notice-step))
+(defn with-due-step (steps action clock)
+  (match (due-step action clock)
+    ((some step) (do (push! steps step) steps))
+    (none steps)))
 
-(defn step-for (previous action clock)
-  (match (find previous
-           (fn (sent) (notice-of? sent action)))
-    ((some sent) (known-step sent clock))
-    (none (notice-step/announce (clone action)))))
+(type due-step
+  (fn ((ref waiting-action) (ref notice-clock))
+    (option notice-step)))
 
-(type notice-of?
-  (fn ((ref notice) (ref waiting-action))
-    bool))
+(defn due-step (action clock)
+  (match (:recorded action)
+    ((some recorded) (stalled-step action recorded clock))
+    (none (some (notice-step/announce (clone action))))))
 
-(defn notice-of? (sent action)
-  (let (known (:action sent))
-    (and (= (subject-id (:subject known))
-            (subject-id (:subject action)))
-         (= (:kind known) (:kind action))
-         (= (:owner known) (:owner action)))))
+(defn stalled-step (action recorded clock)
+  (if (stalled? recorded clock)
+    (some (notice-step/repeat (clone action) (clone recorded)))
+    none))
 
-(defn known-step (sent clock)
-  (cond
-    ((stalled? sent clock) (notice-step/repeat (clone sent)))
-    ((undelivered? sent) (notice-step/resend (clone sent)))
-    (else (notice-step/keep (clone sent)))))
-
-(defn stalled? (sent clock)
-  (>= (- (:now clock) (:told-at sent))
+(defn stalled? (recorded clock)
+  (>= (- (:now clock) (:notified-at recorded))
       (:stall clock)))
 
-(defn undelivered? (sent)
-  (= (:delivery sent) delivery/undelivered))
+(defn wait-words (step)
+  (match step
+    ((announce _) (str "waiting for "))
+    ((repeat _ _) (str "still waiting for "))))
 
 (defn subject-prefix (action)
   (str (action-kind->text (:kind action))
@@ -157,8 +184,19 @@
        (subject-id (:subject action))
        ": "))
 
+(defn number-hint (step)
+  (match step
+    ((announce _) (str))
+    ((repeat _ _) (str " (notice " (notice-number step) ")"))))
+
 (defn read-hint (action)
   (str ". Read `" (show-text (:subject action)) "`."))
+
+(defn subject-noun (subject)
+  (match subject
+    ((item _ _) (str "item"))
+    ((decision _ _) (str "decision"))
+    ((ruling _) (str "ruling"))))
 
 (defn owner->text (owner)
   (match owner
