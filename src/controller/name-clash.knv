@@ -10,7 +10,7 @@
 (use controller/runner ->delete-request delete-force)
 (use controller/session-watch repo-sessions session-view)
 
-(export ->start-guard check-session-name name-clash
+(export ->start-guard clear-session-name name-clash
         start-guard)
 
 (defstruct start-guard
@@ -24,6 +24,7 @@
   (cleared string)
   (kept string)
   held
+  waiting
   stopped)
 
 (defstruct clashing-start
@@ -32,15 +33,15 @@
   :worktree (option string))
 
 (defenum clearing
-  cleared
-  (refused string)
-  stopped)
+  (deleting delete-outcome)
+  unrecorded
+  (unreadable string))
 
-(type check-session-name
+(type clear-session-name
   (fn ((ref start-guard) (ref str) (ref str))
     name-clash))
 
-(defn check-session-name (guard item session)
+(defn clear-session-name (guard item session)
   (match (listed-session guard session)
     (none name-clash/start)
     ((some worktree)
@@ -71,14 +72,33 @@
   (fn ((ref start-guard) (ref clashing-start) clearing)
     name-clash))
 
-(defn settle-clearing (guard clash outcome)
+(defn settle-clearing (guard clash attempt)
+  (match attempt
+    ((deleting outcome) (settle-delete guard clash outcome))
+    (unrecorded (keep-session guard clash
+                              (str "rmap recorded no session of that name for the item")))
+    ((unreadable _) name-clash/waiting)))
+
+(type settle-delete
+  (fn ((ref start-guard)
+       (ref clashing-start)
+       (ref delete-outcome))
+    name-clash))
+
+(defn settle-delete (guard clash outcome)
   (match outcome
-    (cleared (name-clash/cleared (clone (:session clash))))
+    (deleted (name-clash/cleared (clone (:session clash))))
     (stopped name-clash/stopped)
-    ((refused reason)
-     (do
-       (tell-manager (:cleanup guard) (kept-message clash reason))
-       (name-clash/kept (clone (:session clash)))))))
+    ((refused reason) (keep-session guard clash (clone reason)))))
+
+(type keep-session
+  (fn ((ref start-guard) (ref clashing-start) string)
+    name-clash))
+
+(defn keep-session (guard clash reason)
+  (do
+    (tell-manager (:cleanup guard) (kept-message clash reason))
+    (name-clash/kept (clone (:session clash)))))
 
 (type clear-session
   (fn ((ref start-guard) (ref clashing-start))
@@ -88,23 +108,15 @@
   (match (read-ledger (:cleanup guard))
     ((ok ledger) (clear-recorded guard clash ledger))
     ((err failure)
-     (clearing/refused (str "could not read the sessions rmap recorded: "
-                            (cleanup-error->reason failure))))))
+     (clearing/unreadable (cleanup-error->reason failure)))))
 
 (defn clear-recorded (guard clash ledger)
   (if (recorded-for? (ref ledger)
                      (as-str (:session clash))
                      (as-str (:item clash)))
-    (delete-old-session guard clash)
-    (clearing/refused (str
-                        "rmap recorded no session of that name for the item"))))
-
-(defn delete-old-session (guard clash)
-  (match (delete-session (:cleanup guard)
-                         (ref (planned-delete-of clash)))
-    (deleted clearing/cleared)
-    (stopped clearing/stopped)
-    ((refused detail) (clearing/refused detail))))
+    (clearing/deleting (delete-session (:cleanup guard)
+                                       (ref (planned-delete-of clash))))
+    clearing/unrecorded))
 
 (defn planned-delete-of (clash)
   (->planned-delete :request (->delete-request :session (clone (:session clash))
