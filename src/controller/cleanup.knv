@@ -6,6 +6,11 @@
                              cleanup-requests failure-notice
                              parse-cleanup-ledger)
 
+(use controller/cleanup-notice cleanup-error
+                               cleanup-error->message
+                               refused-message)
+
+(use controller/log-mark last-line)
 (use controller/merge-time read-clock)
 
 (use controller/process ->command command command-detail
@@ -26,9 +31,8 @@
                          worktree-check->text)
 
 (export ->cleanup-route ->planned-delete clean-sessions
-        cleanup-error cleanup-error->reason cleanup-pass
-        cleanup-route delete-outcome delete-session
-        read-ledger tell-manager)
+        cleanup-pass cleanup-route delete-outcome
+        delete-session read-ledger tell-manager)
 
 (defstruct cleanup-route
   :repo string
@@ -36,10 +40,6 @@
   :manager string
   :roadmap string
   :keep-seconds int)
-
-(defenum cleanup-error
-  clock-unreadable
-  (read-failed string string))
 
 (defstruct planned-delete
   :request delete-request
@@ -52,7 +52,8 @@
 
 (defstruct cleanup-pass
   :memory cleanup-memory
-  :deleted (vec string))
+  :deleted (vec string)
+  :last-line last-line)
 
 (type clean-sessions
   (fn ((ref cleanup-route)
@@ -66,7 +67,8 @@
      (cleaned-pass route (planned-for view requests) memory))
     ((err failure)
      (->cleanup-pass :memory (failed-cleanup route memory failure)
-                     :deleted (vec)))))
+                     :deleted (vec)
+                     :last-line last-line/silent))))
 
 (defn read-ledger (route)
   (let (command (export-command))
@@ -84,12 +86,6 @@
   (if (stop-pending?)
     delete-outcome/stopped
     (delete-listed-session route plan)))
-
-(defn cleanup-error->reason (failure)
-  (match failure
-    (clock-unreadable (str "the clock is unreadable."))
-    ((read-failed command detail)
-     (str "`" command "` failed: " detail))))
 
 (defn tell-manager (route message)
   (let (command (send-command-for (:runner route)
@@ -151,7 +147,8 @@
           (->cleanup-pass :memory (->cleanup-memory
                                     :refused (clone (:refused memory))
                                     :failure-notice failure-notice/unsent)
-                          :deleted (vec))
+                          :deleted (vec)
+                          :last-line last-line/silent)
           (fn (pass plan)
             (with-delete-outcome route pass
                                  (:request plan)
@@ -162,9 +159,17 @@
     (deleted (with-deleted pass request))
     (stopped pass)
     ((refused detail)
-     (do
-       (tell-manager route (refused-message request detail))
-       (with-refused pass request)))))
+     (let (message (refused-message request detail))
+       (tell-manager route (clone message))
+       (print-refused-line (with-refused pass request) message)))))
+
+(type print-refused-line
+  (fn (cleanup-pass string) cleanup-pass))
+
+(defn print-refused-line (pass message)
+  (do
+    (eprintln message)
+    (assoc pass :last-line (last-line/printed (now)))))
 
 (defn with-deleted (pass request)
   (let (deleted (clone (:deleted pass)))
@@ -221,12 +226,3 @@
   (if (stop-pending?)
     delete-outcome/stopped
     (delete-outcome/refused detail)))
-
-(defn refused-message (request detail)
-  (str "kogworks controller could not delete session `"
-       (:session request)
-       "`: " detail "; it keeps the session."))
-
-(defn cleanup-error->message (failure)
-  (str "kogworks controller could not clean up finished sessions: "
-       (cleanup-error->reason failure)))
