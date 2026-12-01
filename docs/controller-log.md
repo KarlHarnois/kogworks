@@ -150,6 +150,7 @@ The status is at most 11 characters, except `approval carried`. It carries no SH
 | `new head` | build | a new head is recorded during a review | yellow |
 | `approval carried` | build | rmap carries the approved head's verdicts to a new head that only merges the base cleanly | green |
 | `abandoned` | build | a review session ends with no verdict | yellow |
+| `waiting` | build | the build's review waits on an open pull request that changes a file in common and is closer to merging | yellow |
 | `waiting` | any | the controller starts a worker or reviewer session that ringleader does not list | yellow |
 | `waiting` | any | an action of the item first waits on the manager or the user, or still waits when the stall time passes | yellow |
 | `merging` | build | the item moves to `merging` | gray |
@@ -346,6 +347,15 @@ When the controller starts a missing session, the `waiting` line carries one `wo
 15:12:40  rm-2f77  build ▸ review ○ merge ○  waiting      Start the worker again
           ╰─ worker       started build-rm-2f77 · was missing
 ```
+
+Under `waiting` for a build whose review waits on an overlapping pull request, one `overlap` sub-line names the pull request it waits on, that pull request's item, and the files both pull requests change:
+
+```
+15:12:40  rm-2c37  build ✓ review ○ merge ○  waiting      Build one
+          ╰─ overlap      waits on #117 (rm-945e) · tests/controller-loop-test.knv
+```
+
+Two open pull requests overlap when they change at least one file in common. When a build's review waits for the controller and its pull request overlaps another that is closer to merging, the controller starts no review for it on that pass. Closest to merging means, in this order: merging, then approved at its head, then the earliest latest `done` or `fixed` report, then the lower item ID. The controller prints the `waiting` line when the wait starts, and again when the pull request waited on or the shared files change. It reads the files fresh on each pass, so the review starts on the first pass after the other pull request merges or leaves review and merging.
 
 Under `fixing (n)`, only when no review verdict came before it: `moved`, reading `in_review to fixing with no review verdict`.
 
@@ -551,6 +561,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 | Notice number on a repeated `waiting` line | `rmap next --roadmap <name> --json`, fields `notices[].kind`, `notices[].count` and `notices[].notified_at` of the line |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
 | Minutes of a running item in the alive line and the stop block | the `at` time of the event that set its status, against the wall clock |
+| The pull request and files under `overlap` | `rmap item show <id> --json`, fields `item.status`, `pull_request.number` and `pull_request.approved`, for each `in_review` or `merging` build in `rmap next`; `gh pr diff <n> --name-only` for its files; `rmap report list --item <id> --json`, the latest `done` or `fixed` report's `created_at` |
 | Failures | the controller's own errors |
 
 The controller keeps the ID of the latest event at start, then of the last event it has printed, and asks only for later events.
