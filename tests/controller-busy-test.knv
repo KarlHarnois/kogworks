@@ -1,5 +1,10 @@
-(use support/factories/rmap-items ready-item
+(use support/factories/rmap-items a-session-document
+                                  an-item-document
+                                  an-item-show-document
+                                  item-show->json ready-item
                                   ready-list->json)
+
+(use support/factories/rmap-pull-requests a-pull-request-document)
 
 (use support/factories/rmap-next item-entry next-action-of
                                  next-list->json
@@ -41,6 +46,41 @@
   (str "ringleader send fake-manager next: -: "
        "`rmap next --roadmap fake-roadmap --json` exited 3: "
        "{\"error\":{\"code\":\"busy\",\"message\":\"database is locked\"},\"schema_version\":4}\n"))
+
+(def fixing-notice
+  "ringleader send fake-manager merge: rm-0009: rmap lists merge, but the item is fixing")
+
+(defn setup-fixing-then-busy-claim (name)
+  (let (root (str "target/knave/controller-tests/" name))
+    (let-try (busy (read-text busy-error)
+              _ (prepare-repo (as-str root))
+              _ (write-fakes (as-str root)
+                             (assoc (default-settings (merge-then-dispatch-next)
+                                                      (build-ready))
+                                    :item-json (fixing-item)
+                                    :claim-exit 3
+                                    :claim-error (str (trim (as-str busy))))))
+      (ok root))))
+
+(defn merge-then-dispatch-next ()
+  (next-list->json (vec (item-entry "rm-0009" "build"
+                                    (next-action-of "merge" "controller")))))
+
+(defn fixing-item ()
+  (item-show->json (assoc (an-item-show-document)
+                          :item (assoc (an-item-document)
+                                       :id (str "rm-0009")
+                                       :title (str "Merge the approved head")
+                                       :kind (str "build")
+                                       :status (str "fixing")
+                                       :session (some (assoc (a-session-document)
+                                                             :name (str "build-rm-0009")
+                                                             :branch (str "build-rm-0009"))))
+                          :pull-request (some (assoc (a-pull-request-document)
+                                                     :number 12
+                                                     :head (str "abcdef0123456789abcdef0123456789abcdef01")
+                                                     :approved true
+                                                     :approval-head (str "abcdef0123456789abcdef0123456789abcdef01"))))))
 
 (defn setup (name stop-after)
   (let (root (str "target/knave/controller-tests/" name))
@@ -90,6 +130,14 @@
   (run-controller (as-str (str root "/bin"))
                   (as-str (str root "/repo"))
                   (vec (str "--poll") (str "0"))))
+
+(defn run-with-limit (root limit)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll")
+                       (str "0")
+                       (str "--max-merge-failures")
+                       limit)))
 
 (defn sequence-text (root)
   (unwrap-ok (read-text (as-str (str root "/sequence")))))
@@ -183,3 +231,13 @@
       (assert (= (count-of (as-str (sequence-text root))
                            (as-str send-fixes-notice))
                  1)))))
+
+(deftest keeps-the-merge-failure-count-across-a-busy-retry
+  (let (root (unwrap-ok (setup-fixing-then-busy-claim "busy-after-kept-merge"))
+        output (unwrap-ok (run-with-limit root (str "1")))
+        text (stderr-text output))
+    (assert (= (exit-code output) 1))
+    (assert (= (count-of (as-str text) "retrying") 1))
+    (assert (= (count-of (as-str (sequence-text root)) fixing-notice)
+               2))
+    (assert (contains? text "· 3 failed ·"))))

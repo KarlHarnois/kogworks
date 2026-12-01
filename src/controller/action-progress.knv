@@ -1,0 +1,136 @@
+(module
+  "Holds what the actions of one pass did, and joins the progress of held actions with the action that ends the pass.")
+
+(use controller/failure build-merge-error)
+(use controller/pass-failures pass-stop)
+(use controller/log-lines log-item)
+(use controller/log-mark last-line later-line)
+(use controller/session-watch start-note)
+
+(export ->action-progress ->held-output action-progress
+        carried-progress failed-build-progress held-outcome?
+        held-output held-progress idle-progress pass-outcome
+        with-earlier-items with-held-output with-start-note)
+
+(defstruct action-progress
+  :outcome pass-outcome
+  :items (vec log-item)
+  :held (vec build-merge-error)
+  :last-line last-line
+  :start-notes (vec start-note))
+
+(defstruct held-output
+  :items (vec log-item)
+  :held (vec build-merge-error)
+  :last-line last-line)
+
+(defenum pass-outcome
+  dispatched
+  merge-started
+  held
+  idle)
+
+(type with-held-output
+  (fn (held-output (ref (option (result action-progress pass-stop))))
+    held-output))
+
+(defn with-held-output (held outcome)
+  (match outcome
+    ((some (ok progress))
+     (->held-output :items (joined-items (clone (:items held))
+                                         (:items progress))
+                    :held (joined-held (clone (:held held))
+                                       (:held progress))
+                    :last-line (later-line (clone (:last-line held))
+                                           (clone (:last-line progress)))))
+    (_ held)))
+
+(type with-earlier-items
+  (fn (held-output (result action-progress pass-stop))
+    (result action-progress pass-stop)))
+
+(defn with-earlier-items (held result)
+  (match result
+    ((ok progress) (ok (after-held held progress)))
+    ((err stop) (err (stop-after-held held stop)))))
+
+(defn held-outcome? (outcome)
+  (match outcome
+    ((some (ok progress)) (held? (:outcome progress)))
+    (_ false)))
+
+(defn failed-build-progress (cause)
+  (->action-progress :outcome pass-outcome/held
+                     :items (vec)
+                     :held (vec cause)
+                     :last-line last-line/silent
+                     :start-notes (vec)))
+
+(defn held-progress (mark)
+  (->action-progress :outcome pass-outcome/held
+                     :items (vec)
+                     :held (vec)
+                     :last-line mark
+                     :start-notes (vec)))
+
+(defn carried-progress ()
+  (->action-progress :outcome pass-outcome/dispatched
+                     :items (vec)
+                     :held (vec)
+                     :last-line last-line/silent
+                     :start-notes (vec)))
+
+(defn with-start-note (note result)
+  (map-ok result
+    (fn (progress)
+      (let (notes (clone (:start-notes progress)))
+        (push! notes note)
+        (assoc progress :start-notes notes)))))
+
+(defn idle-progress ()
+  (->action-progress :outcome pass-outcome/idle
+                     :items (vec)
+                     :held (vec)
+                     :last-line last-line/silent
+                     :start-notes (vec)))
+
+(type after-held
+  (fn ((ref held-output) action-progress) action-progress))
+
+(defn after-held (held progress)
+  (assoc progress
+         :items (joined-items (clone (:items held))
+                              (:items progress))
+         :held (joined-held (clone (:held held))
+                            (:held progress))
+         :last-line (later-line (clone (:last-line held))
+                                (clone (:last-line progress)))))
+
+(type stop-after-held
+  (fn ((ref held-output) pass-stop) pass-stop))
+
+(defn stop-after-held (held stop)
+  (assoc stop
+         :held (joined-held (clone (:held held))
+                            (:held stop))))
+
+(type joined-items
+  (fn ((vec log-item) (ref (vec log-item)))
+    (vec log-item)))
+
+(defn joined-items (earlier later)
+  (reduce later earlier pushed-clone))
+
+(type joined-held
+  (fn ((vec build-merge-error)
+       (ref (vec build-merge-error)))
+    (vec build-merge-error)))
+
+(defn joined-held (earlier later)
+  (reduce later earlier pushed-clone))
+
+(defn pushed-clone (values value)
+  (do (push! values (clone value)) values))
+
+(defn held? (outcome)
+  (match outcome (pass-outcome/held true) (_ false)))
