@@ -561,7 +561,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 | Notice number on a repeated `waiting` line | `rmap next --roadmap <name> --json`, fields `notices[].kind`, `notices[].count` and `notices[].notified_at` of the line |
 | Round `n` in `fixing (n)` | the count of moves to `fixing` for the item, plus 1 |
 | Minutes of a running item in the alive line and the stop block | the `at` time of the event that set its status, against the wall clock |
-| The pull request and files under `overlap` | `rmap item show <id> --json`, fields `item.status`, `pull_request.number` and `pull_request.approved`, for each `in_review` or `merging` build in `rmap next`; `gh pr diff <n> --name-only` for its files; `rmap report list --item <id> --json`, the latest `done` or `fixed` report's `created_at` |
+| The pull request and files under `overlap` | `rmap item show <id> --json`, fields `item.status`, `pull_request.number` and `pull_request.approved`, for each `in_review` or `merging` build in `rmap next`; `gh api --paginate repos/{owner}/{repo}/pulls/<n>/files --jq .[].filename` for its files; `rmap report list --item <id> --json`, the latest `done` or `fixed` report's `created_at` |
 | Failures | the controller's own errors |
 
 The controller keeps the ID of the latest event at start, then of the last event it has printed, and asks only for later events.

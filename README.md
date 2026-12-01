@@ -61,7 +61,7 @@ On each pass, the controller reads every build in `merging` once. When GitHub re
 
 If an approved build's new head only merges the base branch cleanly, the controller carries the approval to that head. The controller runs `rmap pr carry` and starts no review. A merge that resolves a conflict, or any other change, gets a review as before.
 
-The controller reviews overlapping pull requests one at a time. Two pull requests overlap when they change at least one file in common. On each pass, the controller reads the files of each open pull request with `gh pr diff <n> --name-only`. When overlapping pull requests wait for a review, the controller starts the review of only the one closest to merging: merging first, then approved, then the earliest `done` or `fixed` report. The others wait until that pull request merges or leaves review and merging.
+The controller reviews overlapping pull requests one at a time. Two pull requests overlap when they change at least one file in common. On each pass, the controller reads the files of each open pull request with `gh api --paginate repos/{owner}/{repo}/pulls/<n>/files`. When overlapping pull requests wait for a review, the controller starts the review of only the one closest to merging: merging first, then approved, then the earliest `done` or `fixed` report. The others wait until that pull request merges or leaves review and merging.
 
 [`docs/controller-log.md`](docs/controller-log.md) lists what the log prints for each merge state.
 
