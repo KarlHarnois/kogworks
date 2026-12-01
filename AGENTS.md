@@ -21,11 +21,14 @@ knave lint
 knave build
 knave task sync-readme-help
 knave task ledelint
+knave task check-file-lengths
 ./target/knave/kogworks/kogworks check .kogworks
 knave test
 ```
 
 `knave check`, `knave fmt` and `knave lint` do not reach `.kogworks` on their own. `kogworks check .kogworks` runs `knave check`, `knave lint` and `knave fmt --check` on `.kogworks/factory.knv`. `kogworks check .kogworks` then evaluates the factory and fails when the committed `.kogworks/factory.json` is stale. It changes no file in `.kogworks`.
+
+`knave task check-file-lengths` fails when a `.knv` file under `src/` passes 150 lines, unless `tasks/file-lengths-baseline.txt` lists the file with a count it does not pass. NEVER add a file to the baseline or raise its count. When you split a listed file to 150 lines or fewer, delete its line from the baseline. When you delete or rename a listed file, delete its line from the baseline. When you shorten a listed file that still passes 150 lines, lower its count to the new line count.
 
 **After `knave build`, `knave task sync-readme-help` rewrites the Usage section of `README.md` from `kogworks --help`.** If the task changes `README.md`, commit `README.md` with your change. NEVER edit the Usage section by hand: the `Kogworks` workflow fails when the section differs from the help output.
 
