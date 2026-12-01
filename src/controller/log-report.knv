@@ -2,13 +2,12 @@
   "Prints the controller log lines to standard error.")
 
 (use controller/events advanced-status changes-verdict?
-                       event-entry event-error
-                       event-error->message event-log
-                       event-time event-time->seconds
-                       fixing-baselines latest-id
-                       lifecycle-change parse-event-log
-                       roadmap-id-of roadmap-lookup
-                       skipped-after skipped-event->message)
+                       event-entry event-log event-time
+                       event-time->seconds fixing-baselines
+                       judged? latest-id lifecycle-change
+                       parse-event-log roadmap-id-of
+                       roadmap-lookup skipped-after
+                       skipped-event->message)
 
 (use controller/failure ->action-failure command-effect
                         controller-error)
@@ -54,7 +53,12 @@
                                 parse-review-evidence
                                 review-evidence-read)
 
-(use controller/merge-commands show-command)
+(use controller/judgment decision-judgment?)
+(use controller/log-read-error invalid-log log-read-error)
+
+(use controller/merge-commands decision-show-command
+                               show-command)
+
 (use controller/rules item-kind-of)
 
 (use controller/surroundings local-time local-time->text
@@ -85,11 +89,6 @@
 (defstruct log-opening
   :progress log-progress
   :replay (vec item-line))
-
-(defenum log-read-error
-  (malformed event-error)
-  (missing-roadmap string)
-  (unnamed-roadmap int string))
 
 (defstruct item-read
   :item string
@@ -345,6 +344,7 @@
 (defn active-entry? (roadmap-id active entry)
   (and (= (some (clone (:roadmap-id entry)))
           roadmap-id)
+       (not (judged? (:change entry)))
        (contains? active (event-item-id (:change entry)))))
 
 (type logged-items
@@ -634,7 +634,8 @@
     item-event))
 
 (defn shown-item-event (repo item entry)
-  (match (show-item-document repo item)
+  (match (show-document repo
+                        (event-show-command (:change entry) item))
     ((ok document)
      (document-item-event (log-item-of-document (str item) document)
                           entry document))
@@ -718,26 +719,6 @@
     (fn (found)
       (= (:id (clone found)) item))))
 
-(defn invalid-log (command failure)
-  (controller-error/command-failed (->action-failure
-                                     :effect command-effect/no-ledger-change
-                                     :action (str "log")
-                                     :item none
-                                     :command (clone (:label command))
-                                     :code 0
-                                     :detail (log-read-error->message failure)
-                                     :rmap-error none)))
-
-(defn log-read-error->message (failure)
-  (match failure
-    ((malformed cause) (event-error->message cause))
-    ((missing-roadmap name)
-     (str "roadmap \"" name "\" not found in the event log"))
-    ((unnamed-roadmap event-id name)
-     (str "event " event-id
-          " creates a roadmap with no `changes.name`, so roadmap \""
-          name "\" cannot be found"))))
-
 (defn log-failure (command outcome)
   (controller-error/command-failed (->action-failure
                                      :effect command-effect/no-ledger-change
@@ -770,9 +751,21 @@
     (fn (document)
       (log-item-of-document (str item) document))))
 
+(defn event-show-command (change item)
+  (match change
+    ((judged judgment) (judgment-show-command judgment item))
+    (_ (show-command item))))
+
+(defn judgment-show-command (judgment item)
+  (if (decision-judgment? judgment)
+    (decision-show-command item)
+    (show-command item)))
+
 (defn show-item-document (repo item)
-  (let (command (show-command item)
-        outcome (execute repo command))
+  (show-document repo (show-command item)))
+
+(defn show-document (repo command)
+  (let (outcome (execute repo command))
     (if (successful? outcome)
       (parse-item-document (:stdout outcome) command)
       (err (item-read-error/show-failed (clone (:label command))

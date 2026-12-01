@@ -1,0 +1,92 @@
+(use fixtures/controller-fixture default-settings exit-code
+                                 prepare-repo run-controller
+                                 stderr-text write-fakes
+                                 write-text)
+
+(def judgment-ids
+  (vec (str "rm-0740")
+       (str "rm-fa61")
+       (str "rm-3325")))
+
+(def judgment-lines
+  (vec (str "rm-0740  build ▸ review ○ merge ○  building     Stop a merge wait from blocking the controller")
+       (str "rm-0740  build ▸ review ○ merge ○  ruling       Stop a merge wait from blocking the controller")
+       (str "rm-0740  ╰─ ruling       The merge poll flag is removed, since no merge sleeps anymore")
+       (str "rm-fa61  raise ✓ decide ✓          accepted     Nitpicks never block a review")
+       (str "rm-3325  raise ✓ decide ↺          rejected     Keep a running list in a file")))
+
+(def replayed-line
+  (str "rm-0740  build ▸ review ○ merge ○  building     Stop a merge wait from blocking the controller"))
+
+(def wait-next
+  (str "{\"next\":[{\"item\":\"rm-9999\",\"kind\":\"build\",\"status\":\"open\",\"title\":\"Fake item\",\"actions\":["
+       "{\"action\":\"wait\",\"actor\":\"controller\"}]}]}"))
+
+(def empty-ready (str "{\"ready\":[]}"))
+
+(def no-items (str "{\"items\":[]}"))
+
+(defn setup (name items-json)
+  (let (root (str "target/knave/controller-tests/" name))
+    (let-try (_ (prepare-repo (as-str root))
+              _ (write-fakes (as-str root)
+                             (assoc (default-settings (clone wait-next)
+                                                      (clone empty-ready))
+                                    :items-json items-json))
+              _ (copy-fixture (as-str root) "events.log")
+              _ (copy-fixture (as-str root) "item-rm-0740.json")
+              _ (copy-fixture (as-str root) "decision-rm-fa61.json")
+              _ (copy-fixture (as-str root) "decision-rm-3325.json"))
+      (ok root))))
+
+(defn copy-fixture (root name)
+  (write-text (as-str (str root "/" name))
+              (as-str (judgment-fixture name))))
+
+(defn judgment-fixture (name)
+  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/judgment/" name)))))
+
+(defn run (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--once"))))
+
+(type judgment-output
+  (fn ((ref string)) (vec string)))
+
+(defn judgment-output (text)
+  (collect (map (filter (lines text) judgment-line?) strip-time)))
+
+(defn judgment-line? (line)
+  (any? judgment-ids
+    (fn (id)
+      (contains? line (as-str (str "  " id "  "))))))
+
+(defn strip-time (line)
+  (let (characters (collect (chars line)))
+    (join (collect (map (range 10 (len characters))
+                     (fn (index)
+                       (str (deref (at characters index))))))
+          "")))
+
+(deftest prints-settled-decisions-and-a-ruling-once-in-event-order
+  (let (root (unwrap-ok (setup "judgment-lines" (clone no-items))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 0))
+      (assert (= (judgment-output (stderr-text output)) judgment-lines)))))
+
+(deftest prints-no-judgment-from-before-the-start
+  (let (root (unwrap-ok (setup "judgment-history" (clone no-items))))
+    (unwrap-ok (write-text (as-str (str root "/log-history")) ""))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 0))
+      (assert (empty? (judgment-output (stderr-text output)))))))
+
+(deftest replays-an-active-item-without-its-ruling
+  (let (root (unwrap-ok (setup "judgment-replay"
+                               (judgment-fixture "items.json"))))
+    (unwrap-ok (write-text (as-str (str root "/log-history")) ""))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 0))
+      (assert (= (judgment-output (stderr-text output))
+                 (vec (clone replayed-line)))))))
