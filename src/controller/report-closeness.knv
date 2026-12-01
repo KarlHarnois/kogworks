@@ -1,0 +1,134 @@
+(module
+  "Ranks a waiting build by its latest done or fixed report in rmap.")
+
+(use controller/closeness closeness)
+(use controller/failure controller-error)
+
+(use controller/fields field-error->message required-array
+                       required-text)
+
+(use controller/json json json-error->message parse-json)
+
+(use controller/merge-target invalid-output
+                             rmap-merge-failure)
+
+(use controller/overlap changed-pull-request
+                        review-progress)
+
+(use controller/process ->command execute successful?)
+(use controller/timestamp timestamp-seconds)
+
+(export read-closeness)
+
+(defenum report-kind
+  done
+  fixed
+  question
+  (other string))
+
+(type read-closeness
+  (fn ((ref str)
+       (ref changed-pull-request)
+       (ref (vec string)))
+    (result closeness controller-error)))
+
+(defn read-closeness (repo changed unranked)
+  (match (:progress changed)
+    (merging (ok closeness/merging))
+    (approved (ok closeness/approved))
+    (under-review (reported-closeness repo changed unranked))))
+
+(defn reported-closeness (repo changed unranked)
+  (if (contains? unranked (clone (:item changed)))
+    (read-report-closeness repo (:item changed))
+    (ok closeness/unreported)))
+
+(defn read-report-closeness (repo item)
+  (let (command (report-list-command item)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (map-err (report-closeness (:stdout outcome))
+        (fn (reason)
+          (invalid-output item command
+                          (str "invalid report list JSON")
+                          reason)))
+      (err (rmap-merge-failure item command outcome)))))
+
+(type report-closeness
+  (fn ((ref string))
+    (result closeness string)))
+
+(defn report-closeness (text)
+  (let-try (document (map-err (parse-json (as-str text)) json-error->message)
+            reports (map-err (required-array (ref document) "reports" "reports")
+                             field-error->message)
+            times (review-report-times (ref reports)))
+    (ok (latest-closeness (ref times)))))
+
+(type review-report-times
+  (fn ((ref (vec json)))
+    (result (vec int) string)))
+
+(defn review-report-times (reports)
+  (collect-times reports 0 (vec)))
+
+(defn collect-times (reports index times)
+  (if (>= index (len reports))
+    (ok times)
+    (let-try (time (review-report-time (at reports index)))
+      (collect-times reports (inc index) (with-time times time)))))
+
+(type review-report-time
+  (fn ((ref json))
+    (result (option int) string)))
+
+(defn review-report-time (report)
+  (let-try (kind (report-text report "kind" "reports[].kind"))
+    (if (review-report? (text->report-kind kind))
+      (map-ok (report-seconds report) some)
+      (ok none))))
+
+(defn text->report-kind (text)
+  (cond
+    ((= text (str "done")) report-kind/done)
+    ((= text (str "fixed")) report-kind/fixed)
+    ((= text (str "question")) report-kind/question)
+    (else (report-kind/other text))))
+
+(defn review-report? (kind)
+  (match kind
+    (done true)
+    (fixed true)
+    (_ false)))
+
+(defn report-seconds (report)
+  (let-try (text (report-text report "created_at" "reports[].created_at"))
+    (ok-or (timestamp-seconds (as-str text))
+           (str "`reports[].created_at` is `" text
+                "`, not an RFC 3339 time"))))
+
+(defn report-text (report key path)
+  (map-err (required-text report key path)
+           field-error->message))
+
+(defn with-time (times time)
+  (match time
+    ((some seconds) (with-pushed! times seconds))
+    (none times)))
+
+(defn latest-closeness (times)
+  (match (last times)
+    ((some seconds) (closeness/reported (deref seconds)))
+    (none closeness/unreported)))
+
+(defn report-list-command (item)
+  (->command :program (str "rmap")
+             :args (vec (str "report")
+                        (str "list")
+                        (str "--item")
+                        (clone item)
+                        (str "--json"))
+             :label (str "rmap report list --item " item " --json")))
+
+(defn with-pushed! (values value)
+  (do (push! values value) values))
