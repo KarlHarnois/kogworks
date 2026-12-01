@@ -1,0 +1,152 @@
+(use fixtures/carry-fixture head-fixture replace-text)
+
+(use fixtures/controller-fixture default-settings exit-code
+                                 prepare-repo read-text
+                                 run-controller write-fakes
+                                 write-text)
+
+(use fixtures/git-fixture build-merge-repo merge-scenario)
+
+(def behind-item (str "rm-c84f"))
+
+(def behind-pr (str "7"))
+
+(def behind-view-head
+  (str "95be162e1b255b5f821b8d2703f24f39e447a420"))
+
+(def mergeable-view-head
+  (str "c22a04573809a42cc7b28808791fd02a03738654"))
+
+(defstruct behind-repo
+  :root string
+  :approved string
+  :merged string)
+
+(defn setup-behind (name)
+  (let (root (str "target/knave/controller-tests/behind-merge-" name))
+    (let-try (_ (prepare-repo (as-str root))
+              heads (build-merge-repo (clone root) merge-scenario/clean-merge))
+      (write-behind-fakes (->behind-repo :root root
+                                         :approved (clone (:approved heads))
+                                         :merged (clone (:merged heads)))))))
+
+(defn write-behind-fakes (repo)
+  (let (settings (behind-merge-settings (ref repo))
+        behind (behind-view (ref repo))
+        updated (updated-view (ref repo) "BLOCKED"))
+    (let-try (_ (write-fakes (as-str (:root repo)) settings)
+              _ (write-behind-fixture (ref repo)
+                                      (str "item-" behind-item ".json")
+                                      "rmap/moved-merging-item")
+              _ (write-behind-view (:root repo)
+                                   (str "view-" behind-pr ".json")
+                                   behind)
+              _ (write-behind-view (:root repo)
+                                   (str "view-" behind-pr "-after-update.json")
+                                   updated))
+      (ok repo))))
+
+(defn behind-merge-settings (repo)
+  (assoc (default-settings (behind-fixture repo "rmap/moved-merging-next")
+                           (str "{\"ready\":[]}"))
+         :items-json (behind-fixture repo "rmap/moved-merging-items")
+         :slug (str "fake-owner/fake-repo")
+         :required-checks (str "1")))
+
+(defn behind-view (repo)
+  (replace-text (behind-fixture repo "gh/pr-view-133-behind")
+                behind-view-head
+                (:approved repo)))
+
+(defn updated-view (repo merge-state)
+  (replace-text (replace-text (behind-fixture repo "gh/pr-view-113-mergeable")
+                              mergeable-view-head
+                              (:merged repo))
+                (str "\"BLOCKED\"")
+                (str "\"" merge-state "\"")))
+
+(defn write-behind-view (root name text)
+  (write-text (as-str (str root "/" name))
+              (as-str text)))
+
+(defn carry-behind-to-merge (repo)
+  (let-try (_ (write-behind-fixture repo
+                                    (str "item-" behind-item ".json")
+                                    "rmap/moved-carried-item")
+            _ (write-behind-fixture repo
+                                    (str "item-" behind-item
+                                         "-after-advance.json")
+                                    "rmap/moved-carried-merging-item")
+            _ (write-behind-fixture repo "next.json"
+                                    "rmap/moved-carried-next")
+            _ (write-behind-fixture repo "items.json"
+                                    "rmap/moved-carried-items"))
+    (write-behind-fixture repo "items-after-advance.json"
+                          "rmap/moved-carried-merging-items")))
+
+(defn pass-checks (repo)
+  (let (text (updated-view repo "CLEAN"))
+    (write-behind-view (:root repo)
+                       (str "view-" behind-pr ".json")
+                       text)))
+
+(defn write-behind-fixture (repo name fixture-name)
+  (write-text (as-str (str (:root repo) "/" name))
+              (as-str (behind-fixture repo fixture-name))))
+
+(defn behind-fixture (repo name)
+  (head-fixture name (:approved repo) (:merged repo)))
+
+(defn run-behind-once (repo)
+  (run-controller (as-str (str (:root repo) "/bin"))
+                  (as-str (str (:root repo) "/repo"))
+                  (vec (str "--once")
+                       (str "--merge-retry-delay")
+                       (str "0"))))
+
+(defn behind-sequence-text (repo)
+  (unwrap-ok (read-text (as-str (str (:root repo) "/sequence")))))
+
+(defn update-to-merge-lines (repo)
+  (vec (str "gh pr update-branch " behind-pr "\n")
+       (str "rmap pr head " behind-item " " (:merged repo) "\n")
+       (str
+         "rmap pr carry " behind-item " --from "
+         (:approved repo)
+         " --to "
+         (:merged repo)
+         " --reason the head only merges main cleanly into the approved head\n")
+       (str "rmap item advance " behind-item " merging\n")
+       (str "gh pr merge " behind-pr)))
+
+(defn in-order? (text lines)
+  (loop (index 0
+         rest (str text))
+    (if (>= index (len lines))
+      true
+      (match (text-after rest (at lines index))
+        ((some later) (recur (inc index) later))
+        (none false)))))
+
+(defn text-after (text needle)
+  (let (parts (collect (split (as-str text) (as-str needle))))
+    (if (< (len parts) 2)
+      none
+      (some (join (collect (map (range 1 (len parts))
+                             (fn (part) (str (at parts part)))))
+                  (as-str needle))))))
+
+(deftest merges-a-behind-build-through-the-update-and-the-carry
+  (let (repo (unwrap-ok (setup-behind "carry"))
+        first (unwrap-ok (run-behind-once repo))
+        _ (unwrap-ok (carry-behind-to-merge repo))
+        second (unwrap-ok (run-behind-once repo))
+        _ (unwrap-ok (pass-checks (ref repo)))
+        third (unwrap-ok (run-behind-once repo))
+        sequence (behind-sequence-text repo))
+    (assert (= (exit-code first) 0))
+    (assert (= (exit-code second) 0))
+    (assert (= (exit-code third) 0))
+    (assert (in-order? sequence (update-to-merge-lines repo)))
+    (assert (not (contains? (as-str sequence) "rmap review start")))
+    (assert (not (contains? (as-str sequence) "ringleader new")))))
