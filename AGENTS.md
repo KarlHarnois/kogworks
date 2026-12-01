@@ -71,7 +71,7 @@ knave test
 **Build a record or an rmap JSON document in a test only through its test factory.** Change a field with `assoc` on the factory's result. The test factories cover two kinds of value:
 
 - every record that tests build in two or more files
-- every rmap JSON document that a test feeds to the fake rmap or to a parser
+- every rmap JSON document that a test writes by hand and feeds to the fake rmap or to a parser
 
 **If a test builds a record in a second file and the record has no test factory, add one.**
 
@@ -80,6 +80,8 @@ knave test
 **Set every value that a test asserts on, even when the factory default holds that value.**
 
 **If a test feeds a malformed or partial rmap document to a parser, the test MAY hold that text inline.**
+
+**Keep captured rmap output in `tests/fixtures/rmap/` as a snapshot file.** Capture each snapshot from a scratch ledger. NEVER capture a snapshot from the ledger of this repository.
 
 ## State
 
