@@ -75,25 +75,21 @@ When 5 minutes pass with no other line, the controller prints a line that says n
 
 ## Session cleanup
 
-The controller deletes runner sessions at each session check, at start and then once every `--session-check` seconds. It reads the sessions from `rmap export`. It uses the listing of the session check and makes no listing of its own. It deletes only a session that the runner still lists in this repo.
+The controller deletes runner sessions on every pass. It reads the sessions from `rmap export`. It uses the listing of the last session check and makes no listing of its own. It deletes only a session that the listing holds in this repo.
 
-The controller deletes these sessions:
+The controller deletes each session of its roadmap whose rmap session has ended. rmap ends a review session when the reviewer records its verdict or a new head supersedes the review. rmap ends a worker session when its item closes or when someone ends the session. If rmap holds several sessions of one name, the controller waits until every one has ended.
 
-| Session | Grace time starts at |
-| --- | --- |
-| Each session of a `merged`, `accepted` or `dropped` item of its roadmap | The close time rmap recorded |
-| Each review session of an open item that a later review session replaced | The `started_at` of the later review session |
+It waits `--keep-sessions` seconds after the latest end time rmap recorded, 0 by default. Set `--keep-sessions` to attach to a finished session before the controller deletes it. The end time comes from rmap, so it holds across a restart. The controller passes `--force` for a review session and never for a worker session.
 
-It waits `--keep-sessions` seconds after the grace time starts, 600 by default. A person can attach to a session during that wait. The grace time comes from rmap, so it holds across a restart. The controller passes `--force` for a review session and never for a worker session.
+A session that starts and ends between two session checks is missing from the listing. The controller deletes such a session on the first pass after the next check.
 
 The controller keeps these sessions:
 
 - the manager session
-- the worker session of an open item
-- the latest review session of an open item
+- every session whose rmap session is live
 - every session rmap did not record for an item of the roadmap
 
-If the runner refuses a delete, the controller keeps the session for the rest of the run and keeps running. It sends the manager one message that names the session. If the controller cannot read `rmap export`, it sends the manager one message and keeps running. It sends no further message until a check reads the export again.
+If the runner refuses a delete, the controller keeps the session for the rest of the run and keeps running. It sends the manager one message that names the session. If the controller cannot read `rmap export`, it sends the manager one message and keeps running. It sends no further message until a pass reads the export again.
 
 ## Design-review stop
 
