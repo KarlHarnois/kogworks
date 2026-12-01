@@ -11,28 +11,25 @@
 
 (use controller/process join-path read-text-file text-file?)
 (use controller/runner-adapter runner text->runner)
+(use factory/types design-round-limit)
 
-(export ->design-review-limit ->factory-config ->role
-        design-review-limit factory-config factory-path
-        merge-method read-factory read-factory-document
-        read-manager read-runner role)
+(export ->design-reviewer ->factory-config ->role
+        config-from-json design-reviewer factory-config
+        factory-path merge-method read-factory
+        read-factory-document read-manager read-runner role
+        whole-number)
 
-(def default-design-review-limit
-  (->design-review-limit :rounds 3))
+(def max-rounds-path "roles.design_reviewer.max_rounds")
 
 (defstruct factory-config
   :manager string
   :roadmap string
   :merge merge-method
-  :manager-role (option role)
+  :manager-role role
   :runner runner
   :worker role
   :reviewer role
-  :design-reviewer (option role)
-  :design-review-limit design-review-limit)
-
-(defstruct design-review-limit
-  :rounds int)
+  :design-reviewer (option design-reviewer))
 
 (defenum merge-method gh-direct)
 
@@ -40,13 +37,17 @@
   :agent string
   :brief string)
 
+(defstruct design-reviewer
+  :role role
+  :max-rounds design-round-limit)
+
 (defn read-factory (repo)
   (let-try (document (read-factory-document repo))
     (config-from-json document)))
 
 (defn read-manager (repo)
-  (match (read-factory-document repo)
-    ((ok document) (manager-from-document document))
+  (match (read-manager-session repo)
+    ((ok name) (some name))
     ((err _) none)))
 
 (defn read-factory-document (repo)
@@ -63,6 +64,44 @@
   (match (read-factory-document repo)
     ((ok document) (runner-from-document document))
     ((err _) none)))
+
+(defn config-from-json (document)
+  (let-try (roadmap (factory-text document "roadmap" "roadmap")
+            merge-text (factory-text document "merge" "merge")
+            merge (merge-method-of merge-text)
+            roles (factory-object document "roles" "roles")
+            manager (manager-session roles)
+            manager-role (required-role roles "manager" "roles.manager")
+            worker (required-role roles "worker" "roles.worker")
+            reviewer (required-role roles "reviewer" "roles.reviewer")
+            design (optional-design-reviewer roles)
+            runner-text (runner-field document)
+            runner (required-runner runner-text
+                                    (text->runner (as-str runner-text))))
+    (ok (->factory-config :manager manager
+                          :roadmap roadmap
+                          :merge merge
+                          :runner runner
+                          :manager-role manager-role
+                          :worker worker
+                          :reviewer reviewer
+                          :design-reviewer design))))
+
+(type whole-number
+  (fn ((ref string) (ref str))
+    (result int factory-error)))
+
+(defn whole-number (text path)
+  (match (parse (as-str text))
+    ((ok value) (ok value))
+    ((err cause)
+     (err (factory-error/field (field-error/non-whole-number-field (str path)
+                                                                   cause))))))
+
+(defn read-manager-session (repo)
+  (let-try (document (read-factory-document repo)
+            roles (factory-object document "roles" "roles"))
+    (manager-session roles)))
 
 (defn runner-from-document (document)
   (match (runner-field document)
@@ -81,61 +120,9 @@
       (factory-error/malformed-factory (clone path)
                                        (json-error->message failure)))))
 
-(defn manager-from-document (document)
-  (match (json-field document "manager")
-    ((some value) (json-text value))
-    (none none)))
-
-(defn config-from-json (document)
-  (let-try (manager (factory-text document "manager" "manager")
-            roadmap (factory-text document "roadmap" "roadmap")
-            merge-text (factory-text document "merge" "merge")
-            merge (merge-method-of merge-text)
-            roles (factory-object document "roles" "roles")
-            manager-role (optional-role roles "manager" "roles.manager")
-            worker (required-role roles "worker" "roles.worker")
-            reviewer (required-role roles "reviewer" "roles.reviewer")
-            design (optional-role roles "design_reviewer"
-                                  "roles.design_reviewer")
-            runner-text (runner-field document)
-            runner (required-runner runner-text
-                                    (text->runner (as-str runner-text)))
-            limit (read-design-review-limit document))
-    (ok (->factory-config :manager manager
-                          :roadmap roadmap
-                          :merge merge
-                          :runner runner
-                          :manager-role manager-role
-                          :worker worker
-                          :reviewer reviewer
-                          :design-reviewer design
-                          :design-review-limit limit))))
-
-(defn read-design-review-limit (document)
-  (match (json-field document "design_review_limit")
-    (none (ok (clone default-design-review-limit)))
-    ((some _) (present-design-review-limit document))))
-
-(defn present-design-review-limit (document)
-  (let-try (text (map-err (required-number document
-                                           "design_review_limit"
-                                           "design_review_limit")
-                          factory-field-error)
-            rounds (whole-rounds text))
-    (if (>= rounds 1)
-      (ok (->design-review-limit :rounds rounds))
-      (err (factory-error/design-review-limit-below-one rounds)))))
-
-(type whole-rounds
-  (fn ((ref string))
-    (result int factory-error)))
-
-(defn whole-rounds (text)
-  (match (parse (as-str text))
-    ((ok rounds) (ok rounds))
-    ((err cause)
-     (err (factory-error/field (field-error/non-whole-number-field (str "design_review_limit")
-                                                                   cause))))))
+(defn manager-session (roles)
+  (let-try (role (factory-object roles "manager" "roles.manager"))
+    (factory-text role "session" "roles.manager.session")))
 
 (defn runner-field (document)
   (match (json-field document "runner")
@@ -157,20 +144,34 @@
     ((= text (str "gh-direct")) (ok merge-method/gh-direct))
     (else (err (factory-error/unsupported-merge-method (clone text))))))
 
+(defn optional-design-reviewer (roles)
+  (match (json-field roles "design_reviewer")
+    (none (ok none))
+    ((some value)
+     (map-ok (present-design-reviewer roles value) some))))
+
+(defn present-design-reviewer (roles value)
+  (let-try (role (required-role roles "design_reviewer"
+                                "roles.design_reviewer")
+            max-rounds (round-limit-of value))
+    (ok (->design-reviewer :role role :max-rounds max-rounds))))
+
 (defn required-role (roles name path)
   (let-try (value (factory-object roles name path)
             agent (factory-text value "agent" (as-str (str path ".agent")))
             brief (factory-text value "brief" (as-str (str path ".brief"))))
     (ok (->role :agent agent :brief brief))))
 
-(defn optional-role (roles name path)
-  (match (json-field roles name)
-    (none (ok none))
-    ((some _) (present-role roles name path))))
+(defn round-limit-of (role)
+  (match (json-field role "max_rounds")
+    (none (ok design-round-limit/unlimited))
+    ((some _) (present-round-limit role))))
 
-(defn present-role (roles name path)
-  (map-ok (required-role roles name path)
-    (fn (role) (some role))))
+(defn present-round-limit (role)
+  (let-try (text (map-err (required-number role "max_rounds" max-rounds-path)
+                          factory-field-error)
+            rounds (whole-number text max-rounds-path))
+    (ok (design-round-limit/limited rounds))))
 
 (defn factory-text (value key path)
   (map-err (required-text value key path) factory-field-error))

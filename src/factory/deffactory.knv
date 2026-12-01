@@ -2,8 +2,7 @@
   "Defines deffactory, the form a factory file holds.")
 
 (use code bool-not empty? fail first keyword-name keyword?
-          list list? number-lt number? rest string
-          string-contains? symbol symbol-name symbol?
+          list list? rest string symbol symbol-name symbol?
           value-eq)
 
 (use controller/runner-adapter known-runner-name?
@@ -21,29 +20,26 @@
 (export deffactory)
 
 (def setting-names
-  (list "manager" "roadmap" "max-active"
-        "design-review-limit" "merge" "runner"))
+  (list "roadmap" "max-active" "merge" "runner"))
+
+(def retired-limit-key "design-review-limit")
 
 (defmacro deffactory (name parts ...)
   "Defines `factory-value` and `factory-json` from a factory definition, as in
-  `(deffactory acme :manager \"manager\" :roadmap \"roadmap\" :max-active 1
-     :design-review-limit 3 :merge gh-direct (roles (worker ...)))`, where
-  `:design-review-limit` is optional."
+  `(deffactory acme :roadmap \"roadmap\" :max-active 1
+     :merge gh-direct (roles (manager :agent \"claude\" :session \"acme-manager\")
+                             (worker ...)))`.
+  The manager role names the manager session with `:session`."
   (do
     (check-parts parts)
-    (check-design-review-limit parts)
     (template (do
                 (export (unquote (symbol name "factory-json"))
                         (unquote (symbol name "factory-value")))
                 (def (unquote (symbol name "factory-value"))
                   (->factory :schema 0
                              :name (str (unquote (symbol-name name)))
-                             :manager (str (unquote (setting parts "manager")))
                              :roadmap (str (unquote (setting parts "roadmap")))
                              :max-active (unquote (setting parts "max-active"))
-                             :design-review-limit (unquote (optional-setting
-                                                             parts
-                                                             "design-review-limit"))
                              :merge (unquote (checked-merge-symbol
                                                (setting parts "merge")))
                              :roles (unquote (roles-form parts))
@@ -63,47 +59,33 @@
      (check-parts (rest parts)))
     (else (unknown-atom (first parts)))))
 
-(defn check-design-review-limit (parts)
-  (let (found (key-value parts "design-review-limit"))
-    (if (invalid-limit? found)
-      (invalid-limit (first found))
-      (do))))
-
-(defn invalid-limit? (found)
-  (and (bool-not (empty? found))
-       (bool-not (whole-limit? (first found)))))
-
-(defn whole-limit? (form)
-  (and (number? form)
-       (integer-text? (string form))
-       (bool-not (number-lt form 1))))
-
-(defn integer-text? (text)
-  (bool-not (or (string-contains? text ".")
-                (string-contains? text "e")
-                (string-contains? text "E"))))
-
-(defn invalid-limit (form)
-  (fail (string "deffactory needs `:design-review-limit` to be a whole number of at least 1, not `"
-                form "`")
-    form
-    "write a whole number of at least 1, or remove `:design-review-limit` for the default of 3"))
-
 (defn check-setting (parts)
   (let (key (keyword-name (first parts)))
     (check-known-setting (first parts) key)
     (check-repeated-setting (first parts) key (after-key parts))))
 
 (defn check-known-setting (form key)
-  (if (known-setting? key)
-    (do)
-    (unknown-setting form key)))
+  (cond
+    ((known-setting? key) (do))
+    ((value-eq key retired-limit-key) (retired-limit form))
+    ((value-eq key "manager") (moved-manager-setting form))
+    (else (unknown-setting form key))))
+
+(defn retired-limit (form)
+  (fail "deffactory does not know `:design-review-limit`; the design-reviewer role sets `:max-rounds`"
+    form
+    "remove `:design-review-limit`, and write `:max-rounds` in the design-reviewer role"))
+
+(defn moved-manager-setting (form)
+  (fail "deffactory no longer takes `:manager`; the manager role names the manager session with `:session`"
+    form
+    "move the name into the manager role, as `(roles (manager :agent ... :session \"name\") ...)`"))
 
 (defn known-setting? (key) (member-name? setting-names key))
 
 (defn unknown-setting (form key)
   (fail (string "deffactory does not know `:" key
-                "`; write `:manager`, `:roadmap`, `:max-active`, `:design-review-limit`, `:merge` or `:runner`")
+                "`; write `:roadmap`, `:max-active`, `:merge` or `:runner`")
     form
     (string "remove `:" key "`, or correct its spelling")))
 
@@ -119,8 +101,29 @@
 
 (defn check-roles-list (form later-parts)
   (if (named? form "roles")
-    (check-no-later-roles later-parts)
+    (do
+      (check-manager-role form)
+      (check-no-later-roles later-parts))
     (unknown-list form)))
+
+(defn check-manager-role (form)
+  (if (manager-clause-present? (rest form))
+    (do)
+    (missing-manager-role form)))
+
+(defn manager-clause-present? (clauses)
+  (cond
+    ((empty? clauses) false)
+    ((manager-clause? (first clauses)) true)
+    (else (manager-clause-present? (rest clauses)))))
+
+(defn manager-clause? (clause)
+  (and (list? clause) (named? clause "manager")))
+
+(defn missing-manager-role (form)
+  (fail "deffactory needs a `manager` role"
+    form
+    "write `(manager :agent ... :session \"name\")` in the `roles` form"))
 
 (defn check-no-later-roles (parts)
   (cond
@@ -158,12 +161,6 @@
     (if (empty? found)
       (missing-setting parts key)
       (first found))))
-
-(defn optional-setting (parts key)
-  (let (found (key-value parts key))
-    (if (empty? found)
-      (template none)
-      (template (some (unquote (first found)))))))
 
 (defn missing-setting (parts key)
   (fail (string "deffactory needs `:" key "`")

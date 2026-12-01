@@ -2,6 +2,17 @@
                    real-rmap require-real-rmap
                    roadmap-max-active)
 
+(use controller/cap ->roadmap-cap ->roadmap-settings
+                    design-review-gate settings-command
+                    settings-from-document)
+
+(use controller/failure factory-error)
+(use factory/types design-round-limit)
+(use controller/fields field-error)
+
+(use controller/json json json-array json-field json-text
+                     parse-json)
+
 (use fixtures/controller-fixture default-settings exit-code
                                  max-active-call-count
                                  max-active-command
@@ -18,19 +29,52 @@
 (def no-ready (str "{\"ready\":[]}"))
 
 (def real-factory
-  (str "{\"schema\":0,\"name\":\"cap\",\"manager\":\"fake-manager\","
+  (str "{\"schema\":0,\"name\":\"cap\","
        "\"roadmap\":\"real-roadmap\",\"max_active\":3,"
-       "\"merge\":\"gh-direct\",\"runner\":\"ringleader\",\"roles\":{"
+       "\"merge\":\"gh-direct\",\"runner\":\"ringleader\",\"roles\":{\"manager\":{\"agent\":\"fake-manager-agent\",\"session\":\"fake-manager\",\"brief\":\".kogworks/briefs/manager.md\"},"
        "\"worker\":{\"agent\":\"fake-agent\","
        "\"brief\":\".kogworks/briefs/worker.md\"},"
        "\"reviewer\":{\"agent\":\"fake-reviewer-agent\","
-       "\"brief\":\".kogworks/briefs/reviewer.md\"}}}"))
+       "\"brief\":\".kogworks/briefs/reviewer.md\"},"
+       "\"design_reviewer\":{\"agent\":\"fake-reviewer-agent\","
+       "\"brief\":\".kogworks/briefs/reviewer.md\",\"max_rounds\":2}}}"))
+
+(defn design-factory (design-reviewer-json)
+  (str "{\"schema\":0,\"name\":\"cap\","
+       "\"roadmap\":\"fake-roadmap\",\"max_active\":3,"
+       "\"merge\":\"gh-direct\",\"runner\":\"ringleader\",\"roles\":{"
+       "\"manager\":{\"agent\":\"fake-manager-agent\",\"session\":\"fake-manager\","
+       "\"brief\":\".kogworks/briefs/manager.md\"},"
+       "\"worker\":{\"agent\":\"fake-agent\","
+       "\"brief\":\".kogworks/briefs/worker.md\"},"
+       "\"reviewer\":{\"agent\":\"fake-reviewer-agent\","
+       "\"brief\":\".kogworks/briefs/reviewer.md\"}"
+       design-reviewer-json "}}"))
+
+(defn settings-label (text)
+  (clone (:label (settings-command (ref (unwrap-ok (settings-of text)))))))
+
+(defn settings-of (text)
+  (settings-from-document (ref (unwrap-ok (parse-json (as-str text))))))
+
+(defn roadmap-field (document name key)
+  (-> (json-field document "roadmaps")
+      (then-some json-array)
+      (then-some (fn (roadmaps)
+                   (map-some (find (iter roadmaps)
+                               (fn (found)
+                                 (= (-> (json-field found "name")
+                                        (then-some json-text))
+                                    (some (str name)))))
+                             clone)))
+      (then-some (fn (found)
+                   (json-field (ref found) key)))))
 
 (defn factory-with (max-active-text)
-  (str "{\"schema\":0,\"name\":\"cap\",\"manager\":\"fake-manager\","
+  (str "{\"schema\":0,\"name\":\"cap\","
        "\"roadmap\":\"fake-roadmap\",\"max_active\":"
        max-active-text ","
-       "\"merge\":\"gh-direct\",\"runner\":\"ringleader\",\"roles\":{"
+       "\"merge\":\"gh-direct\",\"runner\":\"ringleader\",\"roles\":{\"manager\":{\"agent\":\"fake-manager-agent\",\"session\":\"fake-manager\",\"brief\":\".kogworks/briefs/manager.md\"},"
        "\"worker\":{\"agent\":\"fake-agent\","
        "\"brief\":\".kogworks/briefs/worker.md\"},"
        "\"reviewer\":{\"agent\":\"fake-reviewer-agent\","
@@ -69,10 +113,11 @@
                      "  \"repo list\")\n"
                      "    printf '{\"result\":{\"repos\":[{\"name\":\"real\",\"path\":\"%s\"}]}}' "
                      "\"$(cd \"$root/repo\" && pwd -P)\" ;;\n"
-                     "  \"list --json\") printf '{\"result\":{\"sessions\":[]}}' ;;\n"
+                     "  \"list --json\") printf '{\"result\":{\"sessions\":[{\"name\":\"fake-manager\",\"state\":\"waiting\"}]}}' ;;\n"
                      "  *) printf '%s' '{\"result\":{\"agents\":"
                      "[{\"name\":\"fake-agent\"},"
-                     "{\"name\":\"fake-reviewer-agent\"}]}}' ;;\n"
+                     "{\"name\":\"fake-reviewer-agent\"},"
+                     "{\"name\":\"fake-manager-agent\"}]}}' ;;\n"
                      "esac\n")))
 
 (defn sequence-text (root)
@@ -89,7 +134,7 @@
                                  (vec (str "--poll") (str "0")))))
       (assert (= (exit-code output) 1))
       (assert (= (max-active-command (as-str root))
-                 (some (str "rmap roadmap set fake-roadmap --max-active 1"))))
+                 (some (str "rmap roadmap set fake-roadmap --max-active 1 --design-review off"))))
       (assert (= (stored-max-active (as-str root))
                  (some (str "1"))))
       (assert (= (max-active-call-count (as-str root)) 1))
@@ -153,9 +198,8 @@
                                                  (clone no-ready)))))
     (unwrap-ok (write-factory (as-str root)
                               (str "{\"schema\":0,\"name\":\"cap\","
-                                   "\"manager\":\"fake-manager\","
                                    "\"roadmap\":\"fake-roadmap\","
-                                   "\"merge\":\"gh-direct\",\"runner\":\"ringleader\",\"roles\":{"
+                                   "\"merge\":\"gh-direct\",\"runner\":\"ringleader\",\"roles\":{\"manager\":{\"agent\":\"fake-manager-agent\",\"session\":\"fake-manager\",\"brief\":\".kogworks/briefs/manager.md\"},"
                                    "\"worker\":{\"agent\":\"fake-agent\","
                                    "\"brief\":\".kogworks/briefs/worker.md\"},"
                                    "\"reviewer\":{\"agent\":\"fake-reviewer-agent\","
@@ -179,7 +223,7 @@
       (assert (contains? (stderr-text output) "rmap roadmap set failed"))
       (assert (contains? (stderr-text output) "exit 5"))
       (assert (contains? (stderr-text output)
-                         "rmap roadmap set fake-roadmap --max-active 3"))
+                         "rmap roadmap set fake-roadmap --max-active 3 --design-review off"))
       (assert (= (max-active-call-count (as-str root)) 1))
       (assert (= (stored-max-active (as-str root)) none))
       (assert (not (contains? (sequence-text (as-str root)) "rmap next"))))))
@@ -196,4 +240,40 @@
                  (assert (= (exit-code output) 0))
                  (let (document (unwrap-ok (export-document (as-str root))))
                    (assert (= (roadmap-max-active document "real-roadmap")
-                              (some (str "3"))))))))))
+                              (some (str "3"))))
+                   (assert (= (roadmap-field (ref document)
+                                             "real-roadmap"
+                                             "design_review")
+                              (some (json/text (str "required")))))
+                   (assert (= (roadmap-field (ref document)
+                                             "real-roadmap"
+                                             "max_design_rounds")
+                              (some (json/number (str "2")))))))))))
+
+(deftest turns-the-design-review-off-without-a-design-reviewer
+  (assert (= (settings-label (design-factory (str)))
+             (str "rmap roadmap set fake-roadmap --max-active 3 --design-review off"))))
+
+(deftest requires-the-design-review-with-the-max-rounds-of-the-design-reviewer
+  (assert (= (settings-label (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
+                                                  "\"brief\":\"b\",\"max_rounds\":3}")))
+             (str "rmap roadmap set fake-roadmap --max-active 3 --design-review required --max-design-rounds 3"))))
+
+(deftest clears-the-design-round-limit-without-max-rounds
+  (assert (= (settings-label (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
+                                                  "\"brief\":\"b\"}")))
+             (str "rmap roadmap set fake-roadmap --max-active 3 --design-review required --no-max-design-rounds"))))
+
+(deftest reads-the-design-review-settings-of-the-factory
+  (assert (= (settings-of (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
+                                               "\"brief\":\"b\",\"max_rounds\":4}")))
+             (ok (->roadmap-settings :cap (->roadmap-cap :roadmap (str "fake-roadmap")
+                                                         :max-active 3)
+                                     :design-review (design-review-gate/required
+                                                      (design-round-limit/limited
+                                                        4)))))))
+
+(deftest rejects-max-rounds-that-are-not-a-number
+  (assert (= (settings-of (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
+                                               "\"brief\":\"b\",\"max_rounds\":\"3\"}")))
+             (err (factory-error/field (field-error/non-number-field (str "roles.design_reviewer.max_rounds")))))))
