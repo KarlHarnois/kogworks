@@ -1,0 +1,62 @@
+(module
+  "Reads what a session check works from: the runner's sessions in this repository and the rmap event that started each turn.")
+
+(use controller/failure controller-error)
+(use controller/json json-error->message parse-json)
+(use controller/merge-commands log-command)
+(use controller/runner runner-request)
+
+(use controller/runner-listing listed-repo-name
+                               listed-sessions)
+
+(use controller/session-check-failure check-failed)
+
+(use controller/session-command run-rmap-command run-runner
+                                runner-of session-route)
+
+(use controller/session-watch ->session-view session-turn
+                              session-view with-turn-start)
+
+(export read-session-view read-turn-starts)
+
+(type read-session-view
+  (fn ((ref session-route))
+    (result session-view controller-error)))
+
+(defn read-session-view (route)
+  (let-try (repos-text (run-runner route runner-request/list-repos)
+            name (listed-repo-name (runner-of route)
+                                   (as-str (:repo route))
+                                   (as-str repos-text))
+            sessions-text (run-runner route runner-request/list-sessions)
+            sessions (listed-sessions (runner-of route) (as-str sessions-text)))
+    (ok (->session-view :repo name :listed sessions))))
+
+(type read-turn-starts
+  (fn ((ref session-route) (vec session-turn))
+    (result (vec session-turn) controller-error)))
+
+(defn read-turn-starts (route turns)
+  (reduce turns (ok (vec))
+    (fn (read turn)
+      (then-ok read
+        (fn (found)
+          (map-ok (read-turn-start route turn)
+            (fn (started)
+              (do (push! found started) found))))))))
+
+(type read-turn-start
+  (fn ((ref session-route) (ref session-turn))
+    (result session-turn controller-error)))
+
+(defn read-turn-start (route turn)
+  (let (command (log-command (:item turn)))
+    (let-try (text (run-rmap-command route (clone command))
+              log (map-err (parse-json (as-str text))
+                    (fn (failure)
+                      (check-failed (as-str (:label command))
+                                    0
+                                    (as-str (str "invalid JSON: "
+                                                 (json-error->message failure)))
+                                    none))))
+      (ok (with-turn-start (clone turn) (ref log))))))
