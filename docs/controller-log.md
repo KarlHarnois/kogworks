@@ -87,7 +87,7 @@ When no manager is configured, the start line reads `no manager` in yellow in pl
 When the controller starts, it replays the work already in progress, so the log shows the state of the roadmap without waiting for the next change.
 
 1. An active item is an item of the controller's roadmap in the status `dispatched`, `reported`, `in_review`, `fixing` or `merging`.
-2. For each active item, the controller prints one item line for the latest event that the live log prints a line for. The line is the same line, with the same track, status, title, colors and sub-lines, as the live log prints for that event.
+2. For each active item, the controller prints one item line for the latest event that the live log prints a line for. The line is the same line, with the same track, status, title, colors and sub-lines, as the live log prints for that event. A settled decision or a ruling is never that event.
 3. The time of a replayed line is the local time of its event, with no date.
 4. The replayed lines are in event order, oldest first. The start line prints after them with the start time.
 5. `n` in a replayed `fixing (n)` counts every move of the item to `fixing`, as the live log does.
@@ -117,7 +117,7 @@ The track shows the lifecycle. The status shows the kind.
 |---|---|---|
 | build | `build review merge` | `dispatched`, `in_review`, `fixing`, `merging`, `merged` |
 | research, design, any other kind | `write accept` | `dispatched`, `reported`, `accepted` |
-| decision | `raise decide` | the actor of the decision's action in `rmap next`: `manager` to raise, `user` to decide |
+| decision | `raise decide` | the actor of the decision's action in `rmap next`: `manager` to raise, `user` to decide; `raise ✓ decide ✓` once the decision is accepted, `raise ✓ decide ↺` once it is rejected |
 
 Each stage is followed by one glyph:
 
@@ -157,6 +157,9 @@ The status is at most 11 characters, except `approval carried`. It carries no SH
 | `merged #n` | build | the item closes as `merged`; `#n` is the pull request | `merged` green |
 | `reported` | research, design | the item moves to `reported` | gray |
 | `accepted` | research, design | the item closes as `accepted` | green |
+| `accepted` | decision | the owner accepts the decision | green |
+| `rejected` | decision | the owner rejects the decision | yellow |
+| `ruling` | any | a ruling is recorded for the item; the track is the item's current track | gray |
 | `head moved` | build | merge failure: the head is not the approved head | bold red |
 | `timed out` | build | merge failure: the pull request did not merge in time | bold red |
 | `refused` | build | merge failure: a repository setting blocks the merge | bold red |
@@ -210,6 +213,21 @@ If the check fails, the controller starts the review as before and prints nothin
           ╰─ carried      9f1c2ab to 4f5a6b7
 ```
 
+### Settled decisions and rulings
+
+When the owner accepts or rejects a decision, the controller prints one line for the decision. The ID column holds the decision's ID and the title is the decision's title.
+
+When a session records a ruling for an item, the controller prints one item line for that item, with the item's current track, the status `ruling` and the item's title. The current track is the track of the item's latest status that the controller has seen in this run or in the replay at start. With no such status, the track is empty. A `ruling` sub-line holds the choice.
+
+```
+05:52:30  rm-4ea7  raise ✓ decide ✓          accepted     Nitpicks never block a review, and the manager triages each
+05:53:10  rm-77c1  raise ✓ decide ↺          rejected     Keep the running list in a file
+05:41:07  rm-43da  build ▸ review ○ merge ○  ruling       Stop a merge wait from blocking the controller's other act…
+          ╰─ ruling       --merge-poll is removed, since no merge sleeps anymore
+```
+
+These lines print in event order with the other lifecycle lines, once each. They neither stop the controller nor send a message. A settled decision or a ruling from before the start never prints, and the replay at start skips them.
+
 ### Title
 
 The title is last on the line. It uses the default text color. It is cut with `…` to fit the terminal width, and never for any other reason.
@@ -256,6 +274,8 @@ Under `verifying`: one `criterion <n>` line reading `no verdict on this head` fo
 Under `abandoned`: `session`, with the session that ended.
 
 Under `approval carried`: `carried`, reading `<approved head> to <new head>` with each head cut to 7 characters.
+
+Under `ruling`: `ruling`, with the choice of the ruling in the default text color.
 
 Under `waiting` for an item or a decision whose action waits on the manager or the user, one sub-line names who must act:
 
@@ -542,6 +562,8 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
           rm-35cb  ├─ pr           #34  build-rm-35cb
           rm-35cb  ├─ manager      message sent to kw-manager
           rm-35cb  ╰─ next         rerun, the new head needs a review
+05:41:07  rm-43da  build ▸ review ○ merge ○  ruling       Stop a merge wait from blocking the controller's other act…
+          rm-43da  ╰─ ruling       --merge-poll is removed, since no merge sleeps anymore
 14:23:02  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
           controller  ├─ running      rm-9a01 building 4m · its session keeps running
           controller  ├─ running      rm-d210 designing 3m · its session keeps running
@@ -553,6 +575,8 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 |---|---|
 | Replayed lines at start | `rmap log --json`, the latest printable event of each active item, and its field `at` for the time |
 | Lifecycle changes | `rmap log --since <event id> --json`, event types `item-claimed`, `item-reported`, `review-started`, `item-reviewed`, `item-advanced`, `head-recorded`, `session-ended`, `item-closed` |
+| Settled decisions and rulings | `rmap log --since <event id> --json`, event types `decision-accepted` and `decision-rejected` with the field `decision_id`, and `ruling-recorded` with the fields `item_id` and `changes.choice` |
+| Title of a settled decision | `rmap decision show <id> --json`, field `decision.title` |
 | Title, kind, criteria, verdicts, reviews | `rmap item show <id> --json`, fields `item`, `criterion_verdicts`, `pull_request.reviews` |
 | `<n>` in `<n>/<max> active` | `rmap item list --roadmap <name> --json`, the count of items in an active status, read at start and again at stop |
 | `<max>` in `<n>/<max> active` | `rmap list --json`, field `max_active` of the roadmap |
