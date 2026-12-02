@@ -1,26 +1,44 @@
 (module
-  "Reads the design problems of each design review from the review records that rmap prints.")
+  "Reads the findings of each design review from the review records that rmap prints.")
 
-(use controller/design-findings ->design-problem
-                                ->design-review-findings
-                                design-problem
-                                design-problem-place
+(use controller/design-findings ->design-review-findings
                                 design-review-findings)
 
-(use controller/fields field-error required-array
+(use controller/fields required-array required-object
                        required-text)
 
-(use controller/json json json-field)
+(use controller/finding-record finding-of
+                               review-records-error)
 
-(export parse-design-review-findings)
+(use controller/item review-kind text->review-kind)
+(use controller/json json)
 
-(type parse-design-review-findings
-  (fn ((ref json) (ref str) (ref str))
-    (result (vec design-review-findings) field-error)))
+(export parse-earlier-reviews parse-pull-request-reviews)
 
-(defn parse-design-review-findings (document key path)
-  (let-try (entries (required-array document key path))
-    (design-reviews-from entries (str path) 0 (vec))))
+(type parse-earlier-reviews
+  (fn ((ref json))
+    (result (vec design-review-findings) review-records-error)))
+
+(defn parse-earlier-reviews (document)
+  (let-try (entries (required-array document
+                                    "earlier_reviews"
+                                    "earlier_reviews"))
+    (design-reviews-from entries
+                         (str "earlier_reviews")
+                         0
+                         (vec))))
+
+(type parse-pull-request-reviews
+  (fn ((ref json))
+    (result (vec design-review-findings) review-records-error)))
+
+(defn parse-pull-request-reviews (document)
+  (let-try (pull (required-object document "pull_request" "pull_request")
+            entries (required-array pull "reviews" "pull_request.reviews"))
+    (design-reviews-from entries
+                         (str "pull_request.reviews")
+                         0
+                         (vec))))
 
 (defn design-reviews-from (entries path index found)
   (if (>= index (len entries))
@@ -33,98 +51,45 @@
 
 (type design-review-at
   (fn ((ref json) string)
-    (result (option design-review-findings) field-error)))
+    (result (option design-review-findings)
+            review-records-error)))
 
 (defn design-review-at (entry path)
-  (let-try (kind (required-text entry "kind" (as-str (str path ".kind"))))
-    (if (= kind (str "design"))
-      (map-ok (design-review-of entry path) some)
-      (ok none))))
+  (let-try (kind-path (ok (str path ".kind"))
+            kind (required-text entry "kind" (as-str kind-path)))
+    (match (text->review-kind (as-str kind))
+      ((some review-kind/design)
+       (map-ok (design-review-of entry path) some))
+      ((some review-kind/behavior) (ok none))
+      (none (err (review-records-error/unknown-review-kind kind-path kind))))))
 
 (type design-review-of
   (fn ((ref json) string)
-    (result design-review-findings field-error)))
+    (result design-review-findings review-records-error)))
 
 (defn design-review-of (entry path)
   (let-try (reviewer (required-text entry "reviewer"
                                     (as-str (str path ".reviewer")))
             head (required-text entry "head" (as-str (str path ".head")))
-            findings (required-array entry "findings"
-                                     (as-str (str path ".findings")))
-            problems (problems-from findings (str path ".findings") 0 (vec)))
+            entries (required-array entry "findings"
+                                    (as-str (str path ".findings")))
+            findings (findings-from entries (str path ".findings") 0 (vec)))
     (ok (->design-review-findings :reviewer reviewer
                                   :head head
-                                  :problems problems))))
+                                  :findings findings))))
 
-(defn problems-from (findings path index found)
-  (if (>= index (len findings))
+(defn findings-from (entries path index found)
+  (if (>= index (len entries))
     (ok found)
-    (let-try (next (problem-at (at findings index) (str path "[" index "]")))
-      (problems-from findings path
+    (let-try (next (finding-of (at entries index) (str path "[" index "]")))
+      (findings-from entries path
                      (inc index)
-                     (with-some! found next)))))
-
-(type problem-at
-  (fn ((ref json) string)
-    (result (option design-problem) field-error)))
-
-(defn problem-at (finding path)
-  (let-try (kind (required-text finding "kind" (as-str (str path ".kind"))))
-    (if (= kind (str "blocking"))
-      (map-ok (problem-of finding path) some)
-      (ok none))))
-
-(type problem-of
-  (fn ((ref json) string)
-    (result design-problem field-error)))
-
-(defn problem-of (finding path)
-  (let-try (text (required-text finding "text" (as-str (str path ".text")))
-            file (optional-text finding "file" (str path ".file"))
-            line (optional-number finding "line" (str path ".line")))
-    (ok (->design-problem :text text :place (place-of file line)))))
-
-(defn place-of (file line)
-  (match file
-    (none design-problem-place/unplaced)
-    ((some name) (place-in-file name line))))
-
-(defn place-in-file (name line)
-  (match line
-    (none (design-problem-place/in-file name))
-    ((some number) (design-problem-place/at-line name number))))
-
-(type optional-text
-  (fn ((ref json) (ref str) string)
-    (result (option string) field-error)))
-
-(defn optional-text (value key path)
-  (match (json-field value key)
-    (none (ok none))
-    ((some found) (present-text found path))))
-
-(defn present-text (found path)
-  (match found
-    ((text text) (ok (some (clone text))))
-    (null (ok none))
-    (_ (err (field-error/non-text-field path)))))
-
-(type optional-number
-  (fn ((ref json) (ref str) string)
-    (result (option string) field-error)))
-
-(defn optional-number (value key path)
-  (match (json-field value key)
-    (none (ok none))
-    ((some found) (present-number found path))))
-
-(defn present-number (found path)
-  (match found
-    ((number text) (ok (some (clone text))))
-    (null (ok none))
-    (_ (err (field-error/non-number-field path)))))
+                     (with-finding! found next)))))
 
 (defn with-some! (found next)
   (match next
     ((some value) (do (push! found value) found))
     (none found)))
+
+(defn with-finding! (found next)
+  (do (push! found next) found))
