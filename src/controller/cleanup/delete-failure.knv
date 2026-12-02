@@ -1,0 +1,121 @@
+(module
+  "Reads why the session runner refused to delete a session: processes that still run in its worktree, or another reason.")
+
+(export delete-reason)
+
+(def processes-marker "processes still run in ")
+
+(def path-end ": ")
+
+(def entry-separator ", ")
+
+(def command-start " (")
+
+(defenum delete-failure
+  (processes-run (vec int))
+  (other string))
+
+(defn delete-reason (text)
+  (delete-failure->text (text->delete-failure text)))
+
+(defn text->delete-failure (text)
+  (match (running-pids text)
+    ((some pids) (delete-failure/processes-run pids))
+    (none (delete-failure/other (str text)))))
+
+(defn delete-failure->text (failure)
+  (match failure
+    ((processes-run pids)
+     (str "processes still run in its worktree: "
+          (pids->text pids)))
+    ((other text) (clone text))))
+
+(defn pids->text (pids)
+  (join (collect (map pids (fn (pid) (str pid))))
+        ", "))
+
+(defn running-pids (text)
+  (let (parts (collect (split text processes-marker)))
+    (if (< (len parts) 2)
+      none
+      (listed-pids (process-list (deref (at parts 1)))))))
+
+(defn process-list (text)
+  (let (parts (collect (split text path-end)))
+    (join (collect (map (range 1 (len parts))
+                     (fn (index)
+                       (str (deref (at parts index))))))
+          path-end)))
+
+(defn listed-pids (list)
+  (let (pids (pids-from (collect (chars (as-str list)))
+                        0
+                        (vec)))
+    (if (empty? pids)
+      none
+      (some (distinct-pids pids)))))
+
+(defn distinct-pids (pids)
+  (reduce pids (vec)
+    (fn (kept pid)
+      (if (contains? kept (deref pid))
+        kept
+        (do (push! kept (deref pid)) kept)))))
+
+(defn pids-from (characters start pids)
+  (let (end (digits-end characters start))
+    (if (= end start)
+      pids
+      (pid-entry characters start end pids))))
+
+(defn pid-entry (characters start end pids)
+  (match (parse (as-str (text-between characters start end)))
+    ((ok pid)
+     (do (push! pids pid) (next-entry characters end pids)))
+    ((err _) pids)))
+
+(defn next-entry (characters index pids)
+  (match (command-end characters index)
+    ((some after) (following-entry characters after pids))
+    (none pids)))
+
+(defn following-entry (characters index pids)
+  (if (text-at? characters index entry-separator)
+    (pids-from characters (+ index (len entry-separator)) pids)
+    pids))
+
+(defn command-end (characters index)
+  (if (text-at? characters index command-start)
+    (closing-end characters (+ index (len command-start)) 1)
+    none))
+
+(defn closing-end (characters index depth)
+  (cond
+    ((= depth 0) (some index))
+    ((>= index (len characters)) none)
+    (else (closing-end characters
+                       (inc index)
+                       (+ depth
+                          (paren-step (deref (at characters index))))))))
+
+(defn paren-step (character)
+  (cond
+    ((= character (char "(")) 1)
+    ((= character (char ")")) -1)
+    (else 0)))
+
+(defn digits-end (characters index)
+  (if (and (< index (len characters))
+           (digit? (deref (at characters index))))
+    (digits-end characters (inc index))
+    index))
+
+(defn text-at? (characters index expected)
+  (= (text-between characters index (+ index (len expected)))
+     (str expected)))
+
+(defn text-between (characters start end)
+  (join (collect (map (range start (min end (len characters)))
+                   (fn (index)
+                     (str (deref (at characters index))))))
+        ""))
