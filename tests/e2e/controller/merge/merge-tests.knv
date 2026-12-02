@@ -13,6 +13,7 @@
                                  next-list->json)
 
 (use support/factories/rmap-pull-requests a-pull-request-document)
+(use support/fixtures/kill-fixture arm-kill kill-number)
 
 (use support/fixtures/controller-fixture default-settings
                                          exit-code
@@ -346,24 +347,6 @@
 (defn kill-total (root)
   (unwrap-ok (parse-int-text (sequence-file root "kill-count"))))
 
-(defn kill-number (root command)
-  (let (lines (collect (split (as-str (sequence-file root "kill-commands"))
-                              "\n"))
-        found (find-line lines command))
-    (unwrap-ok (parse-int-text (first-word (unwrap-or found (str)))))))
-
-(defn find-line (lines command)
-  (match (first (collect (filter (iter lines)
-                           (fn (line)
-                             (contains? (deref line) (as-str command))))))
-    ((some line) (some (str line)))
-    (none none)))
-
-(defn first-word (line)
-  (match (first (collect (split (as-str line) " ")))
-    ((some word) (str word))
-    (none (str))))
-
 (defn assert-merged-after-kill (baseline kill-after)
   (let (root (unwrap-ok (setup-kill (str baseline "-" kill-after) kill-after))
         codes (run-times root kill-runs))
@@ -396,10 +379,6 @@
   (assoc (merge-settings)
          :view-json (clone clean-view)
          :later-view-json (clone clean-view)))
-
-(defn arm-kill (root kill-after signal)
-  (let-try (_ (write-file root (str "kill-after") (str kill-after)))
-    (write-file root (str "kill-signal") signal)))
 
 (defn write-file (root name text)
   (write-text (as-str (str root "/" name))
@@ -1126,7 +1105,8 @@
         second-output (unwrap-ok (run root)))
     (assert (= (exit-code first-output) 0))
     (assert (= first-merges 1))
-    (assert (not (stderr-has? first-output (str "TLS handshake timeout"))))
+    (assert (stderr-has? first-output (str "retrying each pass")))
+    (assert (not (stderr-has? first-output (str "retried for"))))
     (assert (= (exit-code second-output) 0))
     (assert (= (merge-count root) 2))
     (assert (closed? root))))
@@ -1140,6 +1120,31 @@
     (assert (= (merge-count root) 3))
     (assert (closed? root))))
 
+(deftest prints-one-retrying-line-until-a-retried-merge-succeeds
+  (let (root (unwrap-ok (setup-merging "merge-retrying-line"
+                                       (assoc
+                                         (merging-settings (clone clean-view))
+                                         :later-view-json (clone clean-view)
+                                         :merge-network-failures 2
+                                         :network-error (clone merge-in-progress-error)
+                                         :stop-after 5)
+                                       (merging-item-json)))
+        _ (unwrap-ok (write-file root (str "merged-view.json") merged-view))
+        output (unwrap-ok (poll root))
+        log (stderr-text output)
+        lines (collect (split (as-str log) "\n")))
+    (assert (closed? root))
+    (assert (= (occurrences (clone log) (str "retrying each pass"))
+               1))
+    (assert (contains? (as-str log)
+                       (as-str (str "rm-0009  build ✓ review ✓ merge ▸  retrying            Merge the approved head\n"
+                                    "          rm-0009  ├─ error  "
+                                    merge-in-progress-error
+                                    "\n"
+                                    "          rm-0009  ╰─ next   retrying each pass for up to 10m\n"))))
+    (assert (< (unwrap-or (position lines "retrying") 0)
+               (unwrap-or (position lines "merged #12") 0)))))
+
 (deftest stops-when-a-transient-failure-outlasts-the-network-patience
   (let (root (unwrap-ok (setup-transient-merge "merge-network-patience"
                                                endless-failures
@@ -1152,6 +1157,9 @@
     (assert (= (exit-code output) 1))
     (assert (stderr-has? output
                          (str "TLS handshake timeout (retried for ")))
+    (assert (= (occurrences (stderr-text output)
+                            (str "retrying each pass"))
+               1))
     (assert (> (merge-count root) 1))
     (assert (not (closed? root)))))
 

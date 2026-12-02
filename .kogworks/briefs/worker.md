@@ -74,6 +74,27 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 
 **Build each test fixture from captured real output.** NEVER write a fixture from the format the change expects.
 
+<!-- build -->
+## Self-review
+
+**Run one self-review after the gate passes and before the first done report.** The self-review is one fresh subagent that you start in this session before you push. Start exactly one subagent.
+
+**Give the subagent these steps.**
+
+1. Read the description and acceptance criteria with `rmap item show {{item}}`.
+2. Read `.kogworks/briefs/reviewer.md` and `AGENTS.md`.
+3. Fetch the base with `git fetch origin`.
+4. Read every changed line with `git diff origin/{{base}}...HEAD`.
+5. Review the diff against each acceptance criterion and against the Findings section of `.kogworks/briefs/reviewer.md`.
+6. Return each finding as `blocking` or `non-blocking`, with its file and line when it has a place in the code.
+
+**Tell the subagent to return its findings to you and to change nothing.** The subagent NEVER edits a file, commits or pushes. The subagent NEVER runs `rmap item verify`, `rmap pr review` or any other command that records in rmap, and writes no findings document.
+
+**Fix each blocking finding, then run every command of the gate again.** Then push and report. NEVER start a second self-review, even after the fixes.
+
+**NEVER run a self-review in a fix round, or for a research or design item.** A fix round is the work that a fix list from the controller starts.
+
+<!-- /build -->
 ## Finish
 
 <!-- build -->
@@ -121,6 +142,7 @@ rmap report add {{item}} --session {{session}} --kind done --file -
 - each commit hash with its title
 - the pull request link
 - the gate results
+- each self-review finding, with whether you fixed it or why you did not
 - the changed snapshots
 - each departure
 <!-- /build -->
