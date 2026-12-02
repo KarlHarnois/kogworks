@@ -16,11 +16,12 @@
 
 (use support/fixtures/fake-factory fake-factory)
 
-(export ->world cap-state final-state fixture-error
-        merge-clock pass-end prepare-world
-        pull-request-state read-commands read-final-state
-        read-violations review-roles run-pass set-stop-after
-        stage unknown-state world)
+(export ->listed-session ->world cap-state final-state
+        fixture-error keep-clock listed-state merge-clock
+        pass-end prepare-world pull-request-state
+        read-commands read-final-state read-violations
+        review-roles run-pass set-stop-after stage
+        unknown-state world)
 
 (def fixtures-dir (str "tests/fixtures/convergence"))
 
@@ -41,6 +42,8 @@
 
 (def past-timeout-seconds (str "1"))
 
+(def past-keep-seconds (str "1"))
+
 (def agent (str "claude-personal"))
 
 (def file-names
@@ -59,14 +62,27 @@
 (defstruct world
   :stage stage
   :cap cap-state
-  :runner (vec string)
+  :runner (vec listed-session)
   :pull-request pull-request-state
   :roles review-roles
-  :merge-clock merge-clock)
+  :merge-clock merge-clock
+  :keep-clock keep-clock)
+
+(defstruct listed-session
+  :name string
+  :state listed-state)
+
+(defenum listed-state
+  working
+  exited)
 
 (defenum merge-clock
   within-timeout
   past-timeout)
+
+(defenum keep-clock
+  within-keep
+  past-keep)
 
 (defenum stage
   empty
@@ -109,7 +125,7 @@
 (defstruct final-state
   :stage stage
   :cap cap-state
-  :runner (vec string)
+  :runner (vec listed-session)
   :pull-request pull-request-state)
 
 (defenum pass-end
@@ -152,9 +168,10 @@
 
 (defn run-pass (root)
   (let-try (merge-timeout (read-state-text root "merge-timeout")
+            keep-seconds (read-state-text root "keep-seconds")
             output (run-controller (as-str (str root "/bin"))
                                    (as-str (str root "/repo"))
-                                   (pass-args merge-timeout)))
+                                   (pass-args merge-timeout keep-seconds)))
     (ok (code->pass-end (exit-code output)))))
 
 (type read-commands
@@ -178,7 +195,7 @@
 (defn read-final-state (root)
   (let-try (stage (text->stage (try (read-state-text root "stage")))
             cap (text->cap-state (try (read-state-text root "cap")))
-            runner (file-names (as-str (state-path root "runner")))
+            runner (read-runner root)
             pull-request (text->pull-request-state
                            (try (read-state-text root "pull-request"))))
     (ok (->final-state :stage stage
@@ -186,19 +203,50 @@
                        :runner runner
                        :pull-request pull-request))))
 
+(type read-runner
+  (fn ((ref string))
+    (result (vec listed-session) fixture-error)))
+
+(defn read-runner (root)
+  (let-try (names (file-names (as-str (state-path root "runner"))))
+    (read-listed-from root names 0 (vec))))
+
+(type read-listed-from
+  (fn ((ref string)
+       (vec string)
+       int
+       (vec listed-session))
+    (result (vec listed-session) fixture-error)))
+
+(defn read-listed-from (root names index found)
+  (if (>= index (len names))
+    (ok found)
+    (let-try (session (read-listed root (clone (at names index))))
+      (push! found session)
+      (recur root names (inc index) found))))
+
+(type read-listed
+  (fn ((ref string) string)
+    (result listed-session fixture-error)))
+
+(defn read-listed (root name)
+  (let-try (text (read-state-text root (as-str (str "runner/" name)))
+            state (text->listed-state text))
+    (ok (->listed-session :name name :state state))))
+
 (defn code->pass-end (code)
   (if (= code stopped-code)
     pass-end/stopped
     (pass-end/exited code)))
 
-(defn pass-args (merge-timeout)
+(defn pass-args (merge-timeout keep-seconds)
   (vec (str "--once")
        (str "--merge-retry-delay")
        (str "0")
        (str "--merge-timeout")
        merge-timeout
        (str "--keep-sessions")
-       (clone far-seconds)
+       keep-seconds
        (str "--stall")
        (clone far-seconds)))
 
@@ -290,14 +338,49 @@
                                 (pull-request->text (:pull-request world)))
             _ (write-state-text root "merge-timeout"
                                 (merge-clock->seconds (:merge-clock world)))
+            _ (write-state-text root "keep-seconds"
+                                (keep-clock->seconds (:keep-clock world)))
             _ (write-state-text root "commands" (str))
             _ (write-state-text root "violations" (str))
             _ (set-stop-after root 0))
-    (write-each (:runner world)
-      (fn (session)
-        (write-state-text root
-                          (as-str (str "runner/" session))
-                          (str))))))
+    (write-runner root (ref (:runner world)) 0)))
+
+(type write-runner
+  (fn ((ref string)
+       (ref (vec listed-session))
+       int)
+    (result unit fixture-error)))
+
+(defn write-runner (root sessions index)
+  (if (>= index (len sessions))
+    (ok (do))
+    (let-try (_ (write-listed root (at sessions index)))
+      (write-runner root sessions (inc index)))))
+
+(type write-listed
+  (fn ((ref string) (ref listed-session))
+    (result unit fixture-error)))
+
+(defn write-listed (root session)
+  (write-state-text root
+                    (as-str (str "runner/" (:name session)))
+                    (listed-state->text (:state session))))
+
+(defn listed-state->text (state)
+  (match state
+    (working (str "working"))
+    (exited (str "exited"))))
+
+(defn text->listed-state (text)
+  (match (as-str text)
+    ("working" (ok listed-state/working))
+    ("exited" (ok listed-state/exited))
+    (_ (err (unknown-state-error "runner" text)))))
+
+(defn keep-clock->seconds (clock)
+  (match clock
+    (within-keep (clone far-seconds))
+    (past-keep (clone past-keep-seconds))))
 
 (defn merge-clock->seconds (clock)
   (match clock
