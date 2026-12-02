@@ -1,0 +1,115 @@
+(module
+  "Tells the manager about each controller action of an unknown kind, records the notice with rmap notify, and prints its log line.")
+
+(use controller/manager/unknown-action unknown-action
+                                       unknown-action-message
+                                       unknown-action-sub-lines
+                                       unknown-notice-kind
+                                       unknown-notice-outcome)
+
+(use controller/log/log-mark last-line later-line)
+(use controller/log/item/item-printer print-delivery)
+
+(use controller/process ->command command command-detail
+                        execute outcome successful?)
+
+(use controller/runner/runner ->send-request runner)
+(use controller/runner/runner-adapter send-command-for)
+
+(export ->unknown-action-route notify-unknown-actions
+        unknown-action-route)
+
+(defstruct unknown-action-route
+  :repo string
+  :manager string
+  :runner runner
+  :remote (option string))
+
+(type notify-unknown-actions
+  (fn ((ref unknown-action-route)
+       (ref (vec unknown-action)))
+    last-line))
+
+(defn notify-unknown-actions (route actions)
+  (reduce actions last-line/silent
+    (fn (mark action)
+      (later-line mark (notify route action)))))
+
+(type notify
+  (fn ((ref unknown-action-route) (ref unknown-action))
+    last-line))
+
+(defn notify (route action)
+  (let (outcome (notice-outcome route action))
+    (print-delivery (:remote route)
+                    (clone (:item action))
+                    (clone (:title action))
+                    (unknown-action-sub-lines action
+                                              (as-str (:manager route))
+                                              (ref outcome)))))
+
+(type notice-outcome
+  (fn ((ref unknown-action-route) (ref unknown-action))
+    unknown-notice-outcome))
+
+(defn notice-outcome (route action)
+  (let (sent (send-message route action))
+    (if (successful? sent)
+      (record-notice route action)
+      (unknown-notice-outcome/unsent (send-failure-reason sent)))))
+
+(defn send-failure-reason (outcome)
+  (let (detail (command-detail outcome))
+    (if (empty? detail)
+      (str "exit code " (:code outcome))
+      detail)))
+
+(type send-message
+  (fn ((ref unknown-action-route) (ref unknown-action))
+    outcome))
+
+(defn send-message (route action)
+  (let (request (->send-request :session (clone (:manager route))
+                                :message (unknown-action-message action)))
+    (execute (as-str (:repo route))
+             (send-command-for (:runner route) request))))
+
+(type record-notice
+  (fn ((ref unknown-action-route) (ref unknown-action))
+    unknown-notice-outcome))
+
+(defn record-notice (route action)
+  (let (command (notify-command route action)
+        recorded (execute (as-str (:repo route)) command))
+    (if (successful? recorded)
+      unknown-notice-outcome/recorded
+      (unknown-notice-outcome/unrecorded (failure-text command recorded)))))
+
+(type notify-command
+  (fn ((ref unknown-action-route) (ref unknown-action))
+    command))
+
+(defn notify-command (route action)
+  (let (item (clone (:item action))
+        manager (clone (:manager route))
+        kind (unknown-notice-kind action))
+    (->command :program (str "rmap")
+               :args (vec (str "item")
+                          (str "notify")
+                          (clone item)
+                          (str "--session")
+                          (clone manager)
+                          (str "--notice")
+                          (clone kind)
+                          (str "--json"))
+               :label (str "rmap item notify " item
+                           " --session " manager
+                           " --notice " kind " --json"))))
+
+(defn failure-text (command outcome)
+  (str "`"
+       (:label command)
+       "` exited "
+       (:code outcome)
+       ": "
+       (command-detail outcome)))
