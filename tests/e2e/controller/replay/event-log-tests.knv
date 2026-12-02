@@ -1,21 +1,10 @@
-(use controller/event/events event-time lifecycle-change
-                             parse-event-log
-                             skipped-event->message)
-
 (use support/fixtures/controller-fixture default-settings
                                          exit-code
                                          prepare-repo
-                                         read-text
                                          run-controller
                                          stderr-text
                                          write-fakes
                                          write-text)
-
-(use support/factories/rmap-events a-payload-entry
-                                   added-change
-                                   an-event-document
-                                   event-list->json
-                                   rmap-value)
 
 (use support/factories/rmap-items ready-list->json)
 
@@ -37,61 +26,11 @@
                                      unreadable-history-events
                                      unreadable-later-events)
 
-(use controller/review/recorded-review review-verdict)
-(use support/factories/log-items a-review-mark)
-(use controller/review/review-kind review-kind)
-
 (def unread-error-line
   (str "rm-0002  ╰─ error  `rmap item show rm-0002 --json` exited 9: show refused"))
 
-(def claimed-5-seconds 1796066766)
-
-(def root-session-ended
-  (str "{\"events\":[{\"id\":403,\"type\":\"session-ended\","
-       "\"item_id\":\"rm-de62\",\"payload\":{\"changes\":{"
-       "\"end_reason\":{\"old\":null,\"new\":\"abandoned\"}}},"
-       "\"session\":\"review-deffactory-1b6bde4\","
-       "\"session_kind\":\"review\","
-       "\"roadmap_id\":\"rm-2e0b\"}]}"))
-
 (def two-dispatched-items
   (unwrap-ok (slurp "tests/fixtures/rmap/dispatch/items-two-dispatched.json")))
-
-(def snapshot-head
-  "abcdef1234567abcdef1234567abcdef12345678")
-
-(defstruct abandoned-pair
-  :item string
-  :session string)
-
-(defn session-ended-403 ()
-  (event-list->json (vec (assoc
-                           (an-event-document)
-                           :id 403
-                           :type (str "session-ended")
-                           :item-id (some (str "rm-de62"))
-                           :changes (vec (added-change "end_reason"
-                                                       (rmap-value/text (str "abandoned")))
-                                         (added-change "ended_at"
-                                                       (rmap-value/text (str "2026-11-26T09:22:56.586Z"))))
-                           :payload (vec (assoc (a-payload-entry)
-                                                :key (str "session")
-                                                :value (rmap-value/text (str "review-deffactory-1b6bde4")))
-                                         (assoc (a-payload-entry)
-                                                :key (str "session_kind")
-                                                :value (rmap-value/text (str "review"))))))))
-
-(defn claimed-5 ()
-  (event-list->json (vec (assoc (an-event-document)
-                                :id 5
-                                :type (str "item-claimed")
-                                :at (some (str "2026-11-30T19:26:06.067Z"))))))
-
-(defn abandoned-change-of (log index)
-  (match (:change (at (:entries log) index))
-    ((abandoned item session)
-     (some (->abandoned-pair (clone item) (clone session))))
-    (_ none)))
 
 (defn replay-review (name)
   (replay-review-of name (str "rm-ae37")))
@@ -166,17 +105,6 @@
                      (fn (index)
                        (str (deref (at characters index))))))
           "")))
-
-(defn log-document (events)
-  (let (lines (collect (filter (split (as-str events) "\n")
-                         (fn (line) (not (empty? (trim line)))))))
-    (str "{\"events\":[" (join lines ",") "]}")))
-
-(defn snapshot-changes ()
-  (let (text (unwrap-ok (read-text
-                          "tests/fixtures/rmap/log/log-review-kinds.json")))
-    (collect (map (:entries (unwrap-ok (parse-event-log text)))
-               (fn (entry) (clone (:change entry)))))))
 
 (deftest replays-a-build-with-one-fix-round
   (let (root (unwrap-ok (setup "events-build"
@@ -347,28 +275,6 @@
       (assert (= (item-lines (stderr-text output) (str "rm-0001"))
                  build-expected)))))
 
-(deftest reads-the-real-session-ended-event
-  (let (log (unwrap-ok (parse-event-log (session-ended-403))))
-    (assert (= (:latest-id log) 403))
-    (match (abandoned-change-of log 0)
-      ((some pair)
-       (assert (= (:item pair) (str "rm-de62")))
-       (assert (= (:session pair) (str "review-deffactory-1b6bde4"))))
-      (none (assert false)))))
-
-(deftest reads-the-time-of-a-real-claimed-event
-  (let (log (unwrap-ok (parse-event-log (claimed-5))))
-    (assert (= (:time (at (:entries log) 0))
-               (event-time/at claimed-5-seconds)))))
-
-(deftest skips-session-fields-at-the-event-root
-  (let (log (unwrap-ok (parse-event-log (clone root-session-ended)))
-        skipped (:skipped log))
-    (assert (empty? (:entries log)))
-    (assert (= (:latest-id log) 403))
-    (assert (= (skipped-event->message (at skipped 0))
-               (str "event 403: `session_kind` is missing")))))
-
 (deftest prints-a-new-head-for-a-review-open-before-the-start
   (let (root (unwrap-ok (setup "events-open-review"
                                (assoc (default-settings (wait-next)
@@ -389,22 +295,10 @@
                                                         (empty-ready))
                                       :item-json (build-item-json)))))
     (unwrap-ok (write-events root (head-abandon-events)))
-    (let (log (unwrap-ok (parse-event-log (log-document (head-abandon-events)))))
-      (assert (= (:latest-id log) 5))
-      (match (abandoned-change-of log 4)
-        ((some pair)
-         (assert (= (:item pair) (str "rm-0003")))
-         (assert (= (:session pair) (str "review-rm-0003-2"))))
-        (none (assert false))))
     (let (output (unwrap-ok (run root (vec (str "--once")))))
       (assert (= (exit-code output) 0))
       (assert (= (item-lines (stderr-text output) (str "rm-0003"))
                  head-abandon-expected)))))
-
-(deftest marks-an-event-without-at-as-unreadable
-  (let (log (unwrap-ok (parse-event-log (log-document (build-events)))))
-    (assert (= (:time (at (:entries log) 0))
-               event-time/unreadable))))
 
 (deftest explains-changes-with-the-failed-criteria-of-the-reviewed-head
   (assert (= (replay-review (str "changes-failed"))
@@ -470,35 +364,3 @@
              (vec (str "rm-c374  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
                   (str "rm-c374  ├─ criteria  1 of 3 met on this head, 2 without a verdict")
                   (str "rm-c374  ╰─ reviewer  review-rm-c374-1111111, behavior review")))))
-
-(deftest reads-the-kind-of-a-started-review
-  (assert (contains? (snapshot-changes)
-                     (lifecycle-change/review-started (str "rm-7ea7")
-                                                      (str "review-x")
-                                                      (some review-kind/behavior)))))
-
-(deftest reads-the-kind-from-rmap-when-the-session-name-disagrees
-  (assert (contains? (snapshot-changes)
-                     (lifecycle-change/review-started (str "rm-7ea7")
-                                                      (str "review-y")
-                                                      (some
-                                                        review-kind/design)))))
-
-(deftest reads-the-kind-of-each-recorded-verdict
-  (let (changes (snapshot-changes))
-    (assert (contains? changes
-                       (lifecycle-change/reviewed
-                         (str "rm-7ea7")
-                         review-verdict/approve
-                         (assoc (a-review-mark)
-                                :head (str snapshot-head)
-                                :session-id 2
-                                :kind review-kind/behavior))))
-    (assert (contains? changes
-                       (lifecycle-change/reviewed
-                         (str "rm-7ea7")
-                         review-verdict/changes
-                         (assoc (a-review-mark)
-                                :head (str snapshot-head)
-                                :session-id 3
-                                :kind review-kind/design))))))

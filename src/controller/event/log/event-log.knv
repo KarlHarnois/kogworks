@@ -1,0 +1,105 @@
+(module
+  "Holds what the controller read from the rmap event log: its entries, its roadmaps, the events it skipped and the latest event id.")
+
+(use controller/event/log/event-entry event-entry)
+
+(use controller/event/log/roadmap-link roadmap-link
+                                       roadmap-lookup
+                                       roadmap-lookup-of)
+
+(use controller/event/log/skipped-event skipped-event
+                                        skipped-since?)
+
+(export event-log event-read event-reads->log latest-id
+        roadmap-id-of skipped-after)
+
+(defstruct event-log
+  :entries (vec event-entry)
+  :roadmaps (vec roadmap-link)
+  :skipped (vec skipped-event)
+  :latest-id int)
+
+(defenum event-read
+  (changed event-entry)
+  (roadmap-created roadmap-link)
+  (unchanged int))
+
+(defn latest-id (log) (:latest-id log))
+
+(type roadmap-id-of
+  (fn ((ref event-log) (ref string))
+    roadmap-lookup))
+
+(defn roadmap-id-of (log name)
+  (roadmap-lookup-of (:roadmaps log) name))
+
+(type skipped-after
+  (fn ((ref event-log)
+       int
+       (ref (option string)))
+    (vec skipped-event)))
+
+(defn skipped-after (log event-id roadmap-id)
+  (-> (:skipped log)
+      (filter (fn (skipped) (skipped-since? skipped event-id roadmap-id)))
+      (map (fn (skipped) (clone skipped)))
+      collect))
+
+(type event-reads->log
+  (fn ((ref (vec (result event-read skipped-event))))
+    event-log))
+
+(defn event-reads->log (reads)
+  (loop (index 0
+         log (->event-log :entries (vec)
+                          :roadmaps (vec)
+                          :skipped (vec)
+                          :latest-id 0))
+    (if (>= index (len reads))
+      log
+      (recur (inc index)
+             (add-read log (at reads index))))))
+
+(defn add-read (log read)
+  (match read
+    ((ok event) (add-event log event))
+    ((err skipped) (add-skipped log skipped))))
+
+(type add-event
+  (fn (event-log (ref event-read)) event-log))
+
+(defn add-event (log event)
+  (match event
+    ((changed entry) (add-entry log entry))
+    ((roadmap-created link) (add-roadmap log link))
+    ((unchanged id) (with-latest log (deref id)))))
+
+(defn add-entry (log entry)
+  (let (entries (push-entry (clone (:entries log)) entry))
+    (with-latest (assoc log :entries entries) (:id entry))))
+
+(defn add-roadmap (log link)
+  (let (roadmaps (push-roadmap (clone (:roadmaps log)) link))
+    (with-latest (assoc log :roadmaps roadmaps)
+                 (:event-id link))))
+
+(type add-skipped
+  (fn (event-log (ref skipped-event)) event-log))
+
+(defn add-skipped (log skipped)
+  (let (skipped-events (push-skipped (clone (:skipped log)) skipped))
+    (with-latest (assoc log :skipped skipped-events)
+                 (unwrap-or (:id skipped) 0))))
+
+(defn with-latest (log event-id)
+  (let (latest (max (:latest-id log) event-id))
+    (assoc log :latest-id latest)))
+
+(defn push-entry (entries entry)
+  (do (push! entries (clone entry)) entries))
+
+(defn push-roadmap (roadmaps roadmap)
+  (do (push! roadmaps (clone roadmap)) roadmaps))
+
+(defn push-skipped (skipped-events skipped)
+  (do (push! skipped-events (clone skipped)) skipped-events))
