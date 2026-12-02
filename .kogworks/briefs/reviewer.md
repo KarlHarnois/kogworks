@@ -12,14 +12,6 @@
 1. Invoke the `reviewing-prs` skill first.
 2. Read the description and acceptance criteria with `rmap item show {{item}}`.
 3. Read `AGENTS.md`.
-4. Choose the findings mode with `rmap pr review --help`.
-
-## Findings mode
-
-**The findings mode is how this review records its findings.** Run `rmap pr review --help` before you review.
-
-- If the help lists `--findings`, the findings mode is rmap findings. Follow the section Rmap findings.
-- Otherwise, the findings mode is notes and messages. Follow the section Notes and messages.
 
 ## Review
 
@@ -63,7 +55,7 @@ rmap item verify {{item}} <position> --failed --head {{head}} --reviewer {{sessi
 
 **A real problem is a blocking finding.**
 
-**Keep reviewing after the first blocking finding.** Find every blocking finding you can on the head before you record the review verdict. If the findings mode is rmap findings, `rmap pr review` records the findings with the verdict. If the findings mode is notes and messages, record every blocking finding before the review verdict.
+**Keep reviewing after the first blocking finding.** Find every blocking finding you can on the head before you record the review verdict. `rmap pr review` records the findings with the verdict.
 
 **Check each of these places before you stop reviewing:**
 
@@ -74,9 +66,9 @@ rmap item verify {{item}} <position> --failed --head {{head}} --reviewer {{sessi
 
 **If a criterion already has a verdict, run `rmap item verify` for that criterion again with the whole note.** The latest verdict on a criterion counts.
 
-## Rmap findings
+## Findings document
 
-**Follow this section only when the findings mode is rmap findings.** The manager reads every finding only from rmap.
+**The manager reads every finding only from rmap.**
 
 **The findings document is `target/scratch/{{session}}-findings.json`.** Create its directory with `mkdir -p target/scratch`. Write the findings document in this format:
 
@@ -96,24 +88,11 @@ rmap item verify {{item}} <position> --failed --head {{head}} --reviewer {{sessi
 
 **If a finding makes an acceptance criterion fail, record that criterion as `--failed`.** Write that finding as a `blocking` finding too.
 
-**A criterion note states only why that criterion is met or failed.** NEVER write a `BLOCKING:` sentence in a criterion note.
+**A criterion note states only why that criterion is met or failed.**
 
 **If no finding stands, write the findings document as `{"findings": []}`.**
 
 **NEVER send a finding to the manager by message.** The `{{message-manager}}` message is only for a question or a block.
-
-## Notes and messages
-
-**Follow this section only when the findings mode is notes and messages.**
-
-**When only nitpicks remain, record the verdict `approve` and list the nitpicks in one `{{message-manager}}` message.**
-
-**Send the follow-up suggestion to the manager with one `{{message-manager}}` before the review verdict.** If the send exits nonzero, retry it once. If it still fails, re-run the last criterion verdict with the same `--met` or `--failed`. Put the findings and the send failure in the re-run's `--note`. Record the review verdict either way.
-
-**Record in rmap every finding that forces the verdict `changes`, before you record the review verdict.** The manager reads these findings only from rmap.
-
-- If the finding makes an acceptance criterion fail, record that criterion as `--failed`. State the finding in the `--note` of that criterion.
-- Otherwise, state the finding in the `--note` of the last acceptance criterion, in a sentence that starts with `BLOCKING:`. Keep the verdict that the evidence for that criterion gives.
 
 ## Rulings
 
@@ -163,22 +142,14 @@ rmap ruling list --item {{item}}
 
 **An `approve` verdict needs neither `rebuts` nor `--accepts-dismissal`.**
 
-**If the findings mode is notes and messages, rmap takes no rebuttal.** If a prior dismissal then needs a rebuttal, send the rebuttal to the manager as a block and stop.
-
 ## Review verdict
 
 **Record the review LAST, after every criterion verdict.** `rmap pr review` ends the live review session.
 
-**If the findings mode is rmap findings, run:**
+**Record the review verdict with `rmap pr review`.** Run:
 
 ```sh
 rmap pr review {{item}} --verdict <approve|changes> --kind behavior --head {{head}} --reviewer {{session}} --findings target/scratch/{{session}}-findings.json
-```
-
-**If the findings mode is notes and messages, run:**
-
-```sh
-rmap pr review {{item}} --verdict <approve|changes> --kind behavior --head {{head}} --reviewer {{session}}
 ```
 
 **Choose the verdict by the criteria and the findings.** If every criterion holds and no blocking finding stands, use `--verdict approve`. If any criterion fails, or a blocking finding stands, use `--verdict changes`.
