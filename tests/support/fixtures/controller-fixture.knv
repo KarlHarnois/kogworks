@@ -17,13 +17,13 @@
 (use factory/types design-round-limit role-name)
 (use support/fixtures/fake-factory fake-factory)
 
-(export ->fake-settings absolute-path default-settings
-        design-controller-factory exit-code fake-settings
-        make-dir max-active-call-count max-active-command
-        prepare-design-repo prepare-repo read-text reset-dir
-        run-controller run-controller-colored
-        run-controller-in run-controller-in-terminal
-        saved-brief stderr-text stdout-text
+(export ->fake-settings absolute-path brief-store-written?
+        default-settings design-controller-factory exit-code
+        fake-settings make-dir max-active-call-count
+        max-active-command prepare-design-repo prepare-repo
+        process-output read-text reset-dir run-controller
+        run-controller-colored run-controller-in
+        run-controller-in-terminal stderr-text stdout-text
         stored-max-active write-fakes write-script
         write-text)
 
@@ -78,16 +78,14 @@
        "manager={{manager}} message-manager={{message-manager}}\n"))
 
 (def design-brief
-  (str "design item={{item}} roadmap={{roadmap}} session={{session}} "
-       "pr={{pr}} head={{head}} criteria={{criteria}} base={{base}} "
-       "manager={{manager}}\n"
-       "findings-file={{findings-file}}\n"
-       "<!-- first-review -->\n" "first design review\n"
-       "<!-- /first-review -->\n" "<!-- repeat-review -->\n"
-       "last={{last-design-head}}\n"
-       "findings:\n{{design-findings}}\n"
-       "rulings:\n{{rulings}}\n"
-       "<!-- /repeat-review -->\n"))
+  (str
+    "design item={{item}} roadmap={{roadmap}} session={{session}} "
+    "pr={{pr}} head={{head}} criteria={{criteria}} base={{base}} "
+    "manager={{manager}}\n" "<!-- first-review -->\n"
+    "first design review\n" "<!-- /first-review -->\n"
+    "<!-- repeat-review -->\n" "last={{last-design-head}}\n"
+    "findings:\n{{design-findings}}\n"
+    "rulings:\n{{rulings}}\n" "<!-- /repeat-review -->\n"))
 
 (def write-text
   (rust "std::fs::write({0}, {1}).map_err(|error| error.to_string())"
@@ -97,6 +95,10 @@
 (def read-text
   (rust "std::fs::read_to_string({0}).map_err(|error| error.to_string())"
     (fn ((ref str)) (result string string))))
+
+(def read-dir
+  (rust "std::fs::read_dir({0}).map(|_| ()).map_err(|error| error.to_string())"
+    (fn ((ref str)) (result unit string))))
 
 (def make-dir
   (rust "std::fs::create_dir_all({0}).map_err(|error| error.to_string())"
@@ -257,7 +259,7 @@
     "    ;;\n" "  item)\n" "    case \"$2\" in\n"
     "      list)\n"
     "        calls=$(wc -l < \"$root/list-calls\")\n"
-    "        if [ [LIST_EXIT] -ne 0 ] && [ \"$calls\" -ge [LIST_FAIL_FROM] ]; then\n"
+    "        if [ [LIST_EXIT] -ne 0 ] && [ \"$calls\" -ge [LIST_FAIL_FROM] ] && [ \"$calls\" -le [LIST_FAIL_TO] ]; then\n"
     "          printf '%s\\n' '[LIST_ERROR]' >&2\n"
     "          exit [LIST_EXIT]\n" "        fi\n"
     "        if [ -f \"$root/closed\" ]; then\n"
@@ -297,6 +299,10 @@
     "        : > \"$root/closed\"\n" "        ;;\n"
     "      notify) record_notice \"$3\" \"$7\" ;;\n"
     "      claim)\n"
+    "        if [ -f \"$root/claim-fail-once\" ]; then\n"
+    "          cat \"$root/claim-fail-once\" >&2\n"
+    "          rm \"$root/claim-fail-once\"\n"
+    "          exit 3\n" "        fi\n"
     "        if [ [CLAIM_EXIT] -ne 0 ]; then\n"
     "          printf '%s\\n' '[CLAIM_ERROR]' >&2\n"
     "          exit [CLAIM_EXIT]\n" "        fi\n"
@@ -305,7 +311,9 @@
     "    if [ [REVIEW_EXIT] -ne 0 ]; then\n"
     "      printf '%s\\n' '[REVIEW_ERROR]' >&2\n"
     "      exit [REVIEW_EXIT]\n" "    fi\n"
-    "    if [ \"$2\" = \"start\" ]; then emit_review \"$3\" \"$5\" \"$7\"; fi\n"
+    "    if [ \"$2\" = \"start\" ]; then\n"
+    "      emit_review \"$3\" \"$5\" \"$7\"\n"
+    "      cat \"$root/review-start.json\"\n" "    fi\n"
     "    ;;\n" "  pr)\n"
     "    if [ \"$2\" = \"head\" ]; then emit_head \"$3\" \"$4\"; fi\n"
     "    if [ \"$2\" = \"carry\" ]; then emit_carry \"$3\" \"$5\" \"$7\"; fi\n"
@@ -324,7 +332,10 @@
     "    elif [ -f \"$root/export.json\" ]; then\n"
     "      cat \"$root/export.json\"\n" "    else\n"
     "      printf '{\"items\":[],\"sessions\":[]}'\n"
-    "    fi\n" "    ;;\n" "  session) ;;\n" "  decision)\n"
+    "    fi\n" "    ;;\n" "  session)\n"
+    "    if [ -f \"$root/session-end-error\" ]; then\n"
+    "      cat \"$root/session-end-error\" >&2\n"
+    "      exit 1\n" "    fi\n" "    ;;\n" "  decision)\n"
     "    case \"$2\" in\n"
     "      show) cat \"$root/decision-$3.json\" ;;\n"
     "      notify)\n"
@@ -474,6 +485,9 @@
        "  if [ -f \"$file\" ]; then count=$(cat \"$file\"); fi\n"
        "  count=$((count + 1))\n"
        "  printf '%s' \"$count\" > \"$file\"\n"
+       "  if [ -f \"$root/$name-fail-$count\" ]; then\n"
+       "    printf '%s\\n' '[NETWORK_ERROR]' >&2\n"
+       "    exit 1\n" "  fi\n"
        "  if [ \"$limit\" -gt 0 ] && [ \"$count\" -le \"$limit\" ]; then\n"
        "    printf '%s\\n' '[NETWORK_ERROR]' >&2\n"
        "    exit 1\n" "  fi\n" "}\n" "case \"$1 $2\" in\n"
@@ -516,8 +530,8 @@
        "            printf '%s\\n' '[MERGE_ERROR]' >&2\n"
        "            exit [MERGE_EXIT]\n" "          fi\n"
        "        fi\n" "        : > \"$root/pr-merged\"\n"
-       "        ;;\n" "    esac\n" "    ;;\n"
-       "  \"pr update-branch\")\n"
+       "        : > \"$root/pr-merged-$3\"\n" "        ;;\n"
+       "    esac\n" "    ;;\n" "  \"pr update-branch\")\n"
        "    if [ -f \"$root/view-$3-after-update.json\" ]; then\n"
        "      cp \"$root/view-$3-after-update.json\" \"$root/view-$3.json\"\n"
        "    fi\n"
@@ -528,6 +542,13 @@
        "      printf '%s\\n' '[UPDATE_BRANCH_ERROR]' >&2\n"
        "      exit [UPDATE_BRANCH_EXIT]\n" "    fi\n"
        "    ;;\n" "  \"pr view\")\n"
+       "    if [ -f \"$root/view-$3-error\" ]; then\n"
+       "      cat \"$root/view-$3-error\" >&2\n"
+       "      exit 1\n" "    fi\n"
+       "    check_network \"view-$3\" 0\n"
+       "    if [ -f \"$root/pr-merged-$3\" ] && [ -f \"$root/merged-view-$3.json\" ]; then\n"
+       "      cat \"$root/merged-view-$3.json\"\n"
+       "      exit 0\n" "    fi\n"
        "    if [ -f \"$root/pr-merged\" ] && [ -f \"$root/merged-view.json\" ]; then\n"
        "      cat \"$root/merged-view.json\"\n"
        "      exit 0\n" "    fi\n"
@@ -659,6 +680,7 @@
   :item-json string
   :item-later-json string
   :rulings-json string
+  :review-start-json string
   :stop-after int
   :claim-exit int
   :claim-error string
@@ -684,6 +706,7 @@
   :later-show-error string
   :list-exit int
   :list-fail-from int
+  :list-fail-to int
   :list-error string
   :log-exit int
   :log-error string
@@ -724,6 +747,7 @@
                    :item-json (dispatch-item-json)
                    :item-later-json (str)
                    :rulings-json (unwrap-ok (read-text "tests/fixtures/rmap/design-review/rulings-empty.json"))
+                   :review-start-json (unwrap-ok (read-text "tests/fixtures/rmap/design-review/review-start-first-design.json"))
                    :stop-after 0
                    :claim-exit 0
                    :claim-error (str)
@@ -749,6 +773,7 @@
                    :later-show-error (str)
                    :list-exit 0
                    :list-fail-from 1
+                   :list-fail-to 1000000
                    :list-error (str)
                    :log-exit 0
                    :log-error (str)
@@ -834,8 +859,8 @@
 (defn stored-max-active (root)
   (read-option (as-str (str root "/stored-max-active"))))
 
-(defn saved-brief (root session)
-  (read-text (as-str (str root "/git-common/kogworks/briefs/" session ".md"))))
+(defn brief-store-written? (root)
+  (ok? (read-dir (as-str (str root "/git-common/kogworks/briefs")))))
 
 (defn write-script (path text)
   (let-try (_ (write-text (as-str path) (as-str text)))
@@ -914,6 +939,8 @@
                      (str (:list-exit settings)))
       (replace-token (str "[LIST_FAIL_FROM]")
                      (str (:list-fail-from settings)))
+      (replace-token (str "[LIST_FAIL_TO]")
+                     (str (:list-fail-to settings)))
       (replace-token (str "[LIST_ERROR]")
                      (clone (:list-error settings)))
       (replace-token (str "[LOG_EXIT]")
@@ -983,6 +1010,8 @@
                           (as-str (:item-json settings)))
             _ (write-text (as-str (str root "/rulings.json"))
                           (as-str (:rulings-json settings)))
+            _ (write-text (as-str (str root "/review-start.json"))
+                          (as-str (:review-start-json settings)))
             _ (write-text (as-str (str root "/view.json"))
                           (as-str (:view-json settings)))
             _ (write-text (as-str (str root "/later-view.json"))

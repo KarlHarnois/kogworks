@@ -16,7 +16,7 @@
 
 (use support/fixtures/controller-fixture absolute-path
                                          default-settings
-                                         exit-code make-dir
+                                         exit-code
                                          prepare-design-repo
                                          read-text
                                          run-controller
@@ -77,13 +77,15 @@
 
 (def repeat-session (str "design-rm-19dd-bbbbbbb"))
 
-(def earlier-design-session (str "design-rm-19dd-aaaaaaa"))
+(def earlier-design-session (str "design-r-aaaaaaa"))
 
 (def last-design-head
   (str "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
 
-(def earlier-finding
-  (str "1. src/parser.knv: split the parser from the printer."))
+(def earlier-findings
+  (str "1. `src/parser.knv:12`: Split the parser from the printer.\n"
+       "2. `src/errors.knv`: Name the error enum after its domain.\n"
+       "3. Keep the clock out of the pure modules."))
 
 (deftype process-output (rust "std::process::Output"))
 
@@ -107,12 +109,16 @@
   (assoc (design-settings)
          :next-json (design-review-next repeat-item)
          :item-json (fixture-text "design-review/repeat-design-item.json")
+         :review-start-json (fixture-text
+                              "design-review/review-start-repeat-design.json")
          :rulings-json (fixture-text "design-review/rulings.json")))
 
 (defn twice-settings ()
   (assoc (design-settings)
          :next-json (design-review-next twice-item)
          :item-json (fixture-text "design-review/twice-design-item.json")
+         :review-start-json (fixture-text
+                              "design-review/review-start-twice-design.json")
          :rulings-json (fixture-text "design-review/rulings-empty.json")))
 
 (defn merge-next (item)
@@ -122,22 +128,12 @@
 (defn fixture-text (name)
   (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/" name)))))
 
-(defn write-earlier-finding (root item)
-  (let (directory (findings-directory root item))
-    (unwrap-ok (make-dir (as-str directory)))
-    (unwrap-ok (write-text (as-str (str directory "/" last-design-head ".md"))
-                           (as-str (str earlier-finding "\n"))))))
-
 (defn occurrences (text needle)
   (dec (len (collect (split (as-str text) (as-str needle))))))
 
 (defn without (text part)
   (join (collect (split (as-str text) (as-str part)))
         ""))
-
-(defn findings-directory (root item)
-  (str (unwrap-ok (absolute-path (as-str root)))
-       "/git-common/kogworks/design-findings/" item))
 
 (defn design-settings ()
   (assoc (default-settings (design-next)
@@ -202,9 +198,7 @@
 (defn run (root)
   (run-controller (as-str (str root "/bin"))
                   (as-str (str root "/repo"))
-                  (vec (str "--once")
-                       (str "--merge-retry-delay")
-                       (str "0"))))
+                  (vec (str "--once"))))
 
 (defn sequence-text (root)
   (unwrap-ok (read-text (as-str (str root "/sequence")))))
@@ -220,7 +214,7 @@
          "gh pr view 12 --json state,headRefOid,mergeStateStatus,"
          "mergeable,baseRefName,statusCheckRollup\n"
          "rmap review start " design-item " --session "
-         design-session " --kind design\n"
+         design-session " --kind design --json\n"
          "ringleader new --name " design-session " --repo "
          repo " --agent fake-design-agent" " --base-branch "
          design-branch " --prompt <filled>\n")))
@@ -319,34 +313,30 @@
       (assert (= (exit-code output) 0))
       (assert (contains? (prompt-text root) "first design review"))
       (assert (not (contains? (prompt-text root) "last=")))
-      (assert (not (contains? (sequence-text root) "rmap ruling list")))
-      (assert (contains? (prompt-text root)
-                         (as-str (str "findings-file="
-                                      (findings-directory root design-item)
-                                      "/" design-head
-                                      ".md")))))))
+      (assert (not (contains? (sequence-text root) "rmap ruling list"))))))
 
 (deftest gives-a-repeat-design-reviewer-the-earlier-findings-and-rulings
   (let (root (unwrap-ok (setup "design-repeat" (repeat-settings))))
-    (write-earlier-finding root repeat-item)
     (let (output (unwrap-ok (run root))
           prompt (prompt-text root))
       (assert (= (exit-code output) 0))
       (assert (contains? (sequence-text root)
-                         (as-str (str
-                                   "rmap ruling list --item "
-                                   repeat-item " --json\n"
-                                   "rmap review start "
-                                   repeat-item " --session "
-                                   repeat-session
-                                   " --kind design\n"))))
+                         (as-str
+                           (str "rmap review start "
+                                repeat-item " --session "
+                                repeat-session
+                                " --kind design --json\n"
+                                "rmap ruling list --item "
+                                repeat-item " --json\n"))))
       (assert (contains? prompt (as-str (str "last=" last-design-head))))
       (assert (contains? prompt
                          (as-str
                            (str "#### Design review `"
                                 earlier-design-session
                                 "` at `" last-design-head
-                                "`\n\n" earlier-finding))))
+                                "`\n\n" earlier-findings))))
+      (assert (not (contains? prompt "Rename the helper later.")))
+      (assert (not (contains? prompt "review-r-aaaaaaa")))
       (assert (contains? prompt
                          (as-str (str
                                    "- `rm-1724`: How should the two findings "
@@ -356,12 +346,19 @@
                                    "reopens an owner decision."))))
       (assert (not (contains? prompt "first design review"))))))
 
-(deftest notes-an-earlier-design-review-without-a-findings-file
-  (let (root (unwrap-ok (setup "design-repeat-no-findings" (repeat-settings))))
+(deftest notes-an-earlier-design-review-without-a-design-problem
+  (let (root (unwrap-ok (setup "design-repeat-no-findings"
+                               (assoc (repeat-settings)
+                                      :review-start-json (fixture-text "design-review/review-start-approved-design.json")))))
     (let (output (unwrap-ok (run root)))
       (assert (= (exit-code output) 0))
       (assert (contains? (prompt-text root)
-                         "No design problem was recorded for this head.")))))
+                         (as-str (str
+                                   "#### Design review `design-a-aaaaaaa` at `"
+                                   last-design-head
+                                   "`\n\nNo design problem was recorded for this head."))))
+      (assert (not (contains? (prompt-text root)
+                              "Rename the helper later."))))))
 
 (deftest notes-an-item-without-rulings-in-a-repeat-design-review
   (let (root (unwrap-ok (setup "design-repeat-no-rulings"
@@ -378,31 +375,65 @@
     (let (output (unwrap-ok (run root)))
       (assert (= (exit-code output) 1))
       (assert (contains? (stderr-text output) "invalid rulings JSON"))
+      (assert (contains? (sequence-text root)
+                         (as-str (str "rmap session end "
+                                      repeat-session
+                                      " --reason abandoned"))))
       (assert (not (contains? (sequence-text root) "ringleader new"))))))
 
-(deftest prints-each-earlier-findings-file-once
+(deftest gives-only-the-latest-design-review-of-each-head
   (let (root (unwrap-ok (setup "design-repeat-twice" (twice-settings))))
-    (write-earlier-finding root twice-item)
     (let (output (unwrap-ok (run root))
           prompt (prompt-text root))
       (assert (= (exit-code output) 0))
-      (assert (= (occurrences prompt earlier-finding) 1))
-      (assert (contains?
-                prompt
-                (as-str (str "#### Design review `design-"
-                             twice-item "-aaaaaaa-2` at `"
-                             last-design-head "`")))))))
+      (assert (contains? prompt
+                         (as-str (str "#### Design review `design-t-aaaaaaa-2` at `"
+                                      last-design-head
+                                      "`\n\n"
+                                      "1. `src/rulings.knv`: Move the rulings table into its own module."))))
+      (assert (not (contains? prompt "Split the parser from the printer.")))
+      (assert (= (occurrences prompt (str "#### Design review")) 1)))))
 
-(deftest fails-the-review-when-a-findings-file-cannot-be-read
-  (let (root (unwrap-ok (setup "design-repeat-unreadable" (repeat-settings))))
-    (unwrap-ok (make-dir (as-str (str (findings-directory root repeat-item)
-                                      "/" last-design-head
-                                      ".md"))))
+(deftest fails-the-review-when-the-review-start-output-is-not-json
+  (let (root (unwrap-ok (setup "design-repeat-bad-start"
+                               (assoc (repeat-settings)
+                                      :review-start-json (str "not json")))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "invalid review start JSON"))
+      (assert (contains? (sequence-text root)
+                         (as-str (str "rmap session end "
+                                      repeat-session
+                                      " --reason abandoned"))))
+      (assert (not (contains? (sequence-text root) "ringleader new"))))))
+
+(deftest names-the-live-review-session-when-ending-it-fails
+  (let (root (unwrap-ok (setup "design-repeat-bad-start-abandon"
+                               (assoc (repeat-settings)
+                                      :review-start-json (str "not json")))))
+    (unwrap-ok (write-text (as-str (str root "/session-end-error"))
+                           "error[database]: the ledger is busy"))
+    (let (output (unwrap-ok (run root))
+          stderr (stderr-text output))
+      (assert (contains? (sequence-text root)
+                         (as-str (str "rmap session end "
+                                      repeat-session
+                                      " --reason abandoned"))))
+      (assert (contains? stderr "invalid review start JSON"))
+      (assert (contains? stderr "session end exited 1"))
+      (assert (contains? stderr "the ledger is busy"))
+      (assert (contains? stderr (as-str repeat-session)))
+      (assert (not (contains? (sequence-text root) "ringleader new"))))))
+
+(deftest fails-the-review-when-an-earlier-review-has-no-findings
+  (let (root (unwrap-ok (setup "design-repeat-no-findings-field"
+                               (assoc (repeat-settings)
+                                      :review-start-json (without (fixture-text "design-review/review-start-twice-design.json")
+                                                                  (str "\"findings\":[{\"file\":\"src/rulings.knv\",\"id\":5,\"kind\":\"blocking\",\"line\":null,\"rebuts_review_id\":null,\"rebuttal\":null,\"text\":\"Move the rulings table into its own module.\"}],"))))))
     (let (output (unwrap-ok (run root)))
       (assert (= (exit-code output) 1))
       (assert (contains? (stderr-text output)
-                         "cannot read the design findings file"))
-      (assert (not (contains? (sequence-text root) "ringleader new"))))))
+                         "`earlier_reviews[1].findings` is missing")))))
 
 (deftest fails-the-review-when-the-rulings-field-is-missing
   (let (root (unwrap-ok (setup "design-repeat-no-rulings-field"

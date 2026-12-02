@@ -1,0 +1,366 @@
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(use support/factories/rmap-items ready-list->json)
+
+(use support/factories/rmap-next a-next-action a-next-item
+                                 next-list->json
+                                 rmap-next-entry)
+
+(use support/fixtures/events-fixture build-events
+                                     build-expected
+                                     build-item-json
+                                     head-abandon-events
+                                     head-abandon-expected
+                                     open-review-events
+                                     open-review-head-event
+                                     research-events
+                                     research-expected
+                                     research-item-json
+                                     running-events
+                                     unreadable-history-events
+                                     unreadable-later-events)
+
+(def unread-error-line
+  (str "rm-0002  ╰─ error  `rmap item show rm-0002 --json` exited 9: show refused"))
+
+(def two-dispatched-items
+  (unwrap-ok (slurp "tests/fixtures/rmap/dispatch/items-two-dispatched.json")))
+
+(defn replay-review (name)
+  (replay-review-of name (str "rm-ae37")))
+
+(defn replay-review-of (name item)
+  (let (root (unwrap-ok (setup (as-str (str "events-review-" name))
+                               (assoc
+                                 (default-settings (wait-next) (empty-ready))
+                                 :item-json (review-fixture name ".json")))))
+    (unwrap-ok (write-events root
+                             (review-fixture (str "events-" name) ".log")))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 0))
+      (item-lines (stderr-text output) item))))
+
+(defn wait-next ()
+  (next-list->json (vec (rmap-next-entry/item
+                          (assoc (a-next-item)
+                                 :item (str "rm-9999")
+                                 :next-actions (vec (assoc (a-next-action)
+                                                           :action (str "wait")
+                                                           :actor (some (str "controller")))))))))
+
+(defn empty-ready ()
+  (ready-list->json (vec)))
+
+(defn review-fixture (name extension)
+  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/review/review-"
+                                 name extension)))))
+
+(defn setup (name settings)
+  (let (root (str "target/knave/controller-tests/" name))
+    (match (prepare-repo (as-str root))
+      ((err reason) (err reason))
+      ((ok _)
+       (match (write-fakes (as-str root) settings)
+         ((err reason) (err reason))
+         ((ok _) (ok root)))))))
+
+(defn run (root args)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  args))
+
+(defn write-events (root events)
+  (let-try (_ (write-text (as-str (str root "/events.log"))
+                          (as-str events))
+            _ (write-text (as-str (str root "/event-id")) "10"))
+    (ok (do))))
+
+(type item-lines
+  (fn ((ref string) (ref string))
+    (vec string)))
+
+(defn item-lines (text id)
+  (collect (map (filter (lines text)
+                  (fn (line)
+                    (contains? line (as-str (str "  " id "  ")))))
+                strip-time)))
+
+(type notice-lines
+  (fn ((ref string)) (vec string)))
+
+(defn notice-lines (text)
+  (collect (map (filter (lines text)
+                  (fn (line) (contains? line "controller  skipped")))
+                strip-time)))
+
+(defn strip-time (line)
+  (let (characters (collect (chars line)))
+    (join (collect (map (range 10 (len characters))
+                     (fn (index)
+                       (str (deref (at characters index))))))
+          "")))
+
+(deftest replays-a-build-with-one-fix-round
+  (let (root (unwrap-ok (setup "events-build"
+                               (assoc (default-settings (wait-next)
+                                                        (empty-ready))
+                                      :item-json (build-item-json)))))
+    (unwrap-ok (write-events root (build-events)))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 0))
+      (assert (= (item-lines (stderr-text output) (str "rm-0001"))
+                 build-expected)))))
+
+(deftest replays-a-research-item
+  (let (root (unwrap-ok (setup "events-research"
+                               (assoc (default-settings (wait-next)
+                                                        (empty-ready))
+                                      :item-json (research-item-json)))))
+    (unwrap-ok (write-events root (research-events)))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 0))
+      (assert (= (item-lines (stderr-text output) (str "rm-0002"))
+                 research-expected)))))
+
+(deftest prints-no-build-track-when-a-research-item-cannot-be-read
+  (let (root (unwrap-ok (setup "events-research-unread"
+                               (assoc (default-settings (wait-next)
+                                                        (empty-ready))
+                                      :item-json (research-item-json)))))
+    (unwrap-ok (write-events root (research-events)))
+    (unwrap-ok (write-text (as-str (str root "/show-fail")) ""))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 0))
+      (assert (= (item-lines (stderr-text output) (str "rm-0002"))
+                 (vec (str "rm-0002                            working             rm-0002")
+                      (clone unread-error-line)
+                      (str "rm-0002                            reported            rm-0002")
+                      (clone unread-error-line)
+                      (str "rm-0002                            accepted            rm-0002")
+                      (clone unread-error-line)))))))
+
+(deftest prints-no-history-from-before-the-controller-started
+  (let (root (unwrap-ok (setup "events-no-history"
+                               (assoc (default-settings (wait-next)
+                                                        (empty-ready))
+                                      :item-json (build-item-json)))))
+    (unwrap-ok (write-events root (build-events)))
+    (unwrap-ok (write-text (as-str (str root "/log-history")) ""))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 0))
+      (assert (empty? (item-lines (stderr-text output) (str "rm-0001")))))))
+
+(deftest stops-when-the-event-log-is-malformed
+  (let (root (unwrap-ok (setup "events-malformed"
+                               (default-settings (wait-next) (empty-ready)))))
+    (unwrap-ok (write-text (as-str (str root "/log-broken")) ""))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "controller  log failed"))
+      (assert (contains? (stderr-text output) "invalid JSON")))))
+
+(deftest starts-past-an-unreadable-event-before-the-start
+  (let (root (unwrap-ok (setup "events-structural"
+                               (default-settings (wait-next) (empty-ready)))))
+    (unwrap-ok (write-text (as-str (str root "/log-structural")) ""))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 0))
+      (assert (not (contains? (stderr-text output) "log failed")))
+      (assert (not (contains? (stderr-text output) "skipped"))))))
+
+(deftest skips-unreadable-events-and-keeps-running
+  (let (root (unwrap-ok (setup "events-unreadable"
+                               (assoc (default-settings (wait-next)
+                                                        (empty-ready))
+                                      :item-json (build-item-json)))))
+    (unwrap-ok (write-events root (clone unreadable-history-events)))
+    (unwrap-ok (write-text (as-str (str root "/log-history")) ""))
+    (unwrap-ok (write-text (as-str (str root "/events-later.log"))
+                           (as-str unreadable-later-events)))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 0))
+      (assert (= (item-lines (stderr-text output) (str "rm-0005"))
+                 (vec (str "rm-0005  build ▸ review ○ merge ○  building            Build the thing"))))
+      (assert (= (notice-lines (stderr-text output))
+                 (vec (str "controller  skipped event 5: `item_id` is missing")))))))
+
+(deftest stops-when-the-event-log-has-no-roadmap
+  (let (root (unwrap-ok (setup "events-no-roadmap"
+                               (default-settings (wait-next) (empty-ready)))))
+    (unwrap-ok (write-text (as-str (str root "/log-no-roadmap")) ""))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "controller  log failed"))
+      (assert (contains?
+                (stderr-text output)
+                "roadmap \"fake-roadmap\" not found in the event log")))))
+
+(deftest stops-when-the-roadmap-event-has-no-name
+  (let (root (unwrap-ok (setup "events-unnamed-roadmap"
+                               (default-settings (wait-next) (empty-ready)))))
+    (unwrap-ok (write-text (as-str (str root "/log-unnamed-roadmap")) ""))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "controller  log failed"))
+      (assert (contains? (stderr-text output)
+                         "event 1 creates a roadmap with no `changes.name`, so roadmap \"fake-roadmap\" cannot be found")))))
+
+(deftest stops-when-the-event-log-command-fails
+  (let (root (unwrap-ok (setup "events-failed"
+                               (default-settings (wait-next) (empty-ready)))))
+    (unwrap-ok (write-text (as-str (str root "/log-fail")) ""))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "controller  log failed"))
+      (assert (contains? (stderr-text output) "log refused")))))
+
+(deftest stop-line-lists-the-running-items-of-the-run
+  (let (root (unwrap-ok (setup "events-running"
+                               (assoc (default-settings (wait-next)
+                                                        (empty-ready))
+                                      :item-json (build-item-json)
+                                      :stop-after 2))))
+    (unwrap-ok (write-events root (running-events)))
+    (let (output (unwrap-ok (run root
+                                 (vec (str "--poll") (str "0")))))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output)
+                         (as-str (str "running  rm-0001 reviewing")))))))
+
+(deftest stop-line-counts-the-active-items-in-rmap
+  (let (root (unwrap-ok (setup "events-stop-active"
+                               (assoc (default-settings (wait-next)
+                                                        (empty-ready))
+                                      :items-json (clone two-dispatched-items)
+                                      :stop-after 2)))
+        output (unwrap-ok (run root
+                               (vec (str "--poll") (str "0")))))
+    (assert (= (exit-code output) 1))
+    (assert (contains? (stderr-text output)
+                       "0 merged · 0 accepted · 1 failed · 2/1 active"))
+    (assert (not (contains? (stderr-text output) "running ")))))
+
+(deftest stop-line-prints-an-unread-count-when-the-item-list-fails
+  (let (root (unwrap-ok (setup "events-stop-unread"
+                               (assoc (default-settings (wait-next)
+                                                        (empty-ready))
+                                      :items-json (clone two-dispatched-items)
+                                      :list-exit 9
+                                      :list-fail-from 2
+                                      :list-error (str "list refused"))))
+        output (unwrap-ok (run root
+                               (vec (str "--poll") (str "0")))))
+    (assert (= (exit-code output) 1))
+    (assert (contains? (stderr-text output) "list refused"))
+    (assert (contains? (stderr-text output)
+                       "0 merged · 0 accepted · 1 failed · ?/1 active"))))
+
+(deftest does-not-print-a-change-twice-when-a-pass-has-no-events
+  (let (root (unwrap-ok (setup "events-empty-pass"
+                               (assoc (default-settings (wait-next)
+                                                        (empty-ready))
+                                      :item-json (build-item-json)
+                                      :stop-after 4))))
+    (unwrap-ok (write-events root (build-events)))
+    (unwrap-ok (write-text (as-str (str root "/log-empty-third")) ""))
+    (let (output (unwrap-ok (run root
+                                 (vec (str "--poll") (str "0")))))
+      (assert (= (exit-code output) 1))
+      (assert (= (item-lines (stderr-text output) (str "rm-0001"))
+                 build-expected)))))
+
+(deftest prints-a-new-head-for-a-review-open-before-the-start
+  (let (root (unwrap-ok (setup "events-open-review"
+                               (assoc (default-settings (wait-next)
+                                                        (empty-ready))
+                                      :item-json (build-item-json)))))
+    (unwrap-ok (write-events root (open-review-events)))
+    (unwrap-ok (write-text (as-str (str root "/log-history")) ""))
+    (unwrap-ok (write-text (as-str (str root "/events-later.log"))
+                           (as-str (open-review-head-event))))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 0))
+      (assert (= (item-lines (stderr-text output) (str "rm-0004"))
+                 (vec (str "rm-0004  build ✓ review ○ merge ○  new head            Build the thing")))))))
+
+(deftest replays-a-recorded-head-and-an-abandoned-review
+  (let (root (unwrap-ok (setup "events-head-abandon"
+                               (assoc (default-settings (wait-next)
+                                                        (empty-ready))
+                                      :item-json (build-item-json)))))
+    (unwrap-ok (write-events root (head-abandon-events)))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 0))
+      (assert (= (item-lines (stderr-text output) (str "rm-0003"))
+                 head-abandon-expected)))))
+
+(deftest explains-changes-with-the-failed-criteria-of-the-reviewed-head
+  (assert (= (replay-review (str "changes-failed"))
+             (vec (str "rm-ae37  build ▸ review ○ merge ○  building            Demo item")
+                  (str "rm-ae37  build ✓ review ▸ merge ○  reviewing behavior  Demo item")
+                  (str "rm-ae37  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
+                  (str "rm-ae37  ├─ criterion 2  no test shows the second case")
+                  (str "rm-ae37  ╰─ reviewer     review-rm-ae37-1111111, behavior review")))))
+
+(deftest explains-changes-when-every-criterion-is-met
+  (assert (= (replay-review (str "changes-all-met"))
+             (vec (str "rm-ae37  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
+                  (str "rm-ae37  ├─ criteria  all 3 met on this head")
+                  (str "rm-ae37  ╰─ reviewer  verify-rm-ae37-2222222, behavior review")))))
+
+(deftest lists-the-criteria-without-a-verdict-on-the-current-head
+  (assert (= (replay-review (str "verifying"))
+             (vec (str "rm-ae37  build ✓ review ▸ merge ○  verifying           Demo item")
+                  (str "rm-ae37  ├─ criterion 2  no verdict on this head")
+                  (str "rm-ae37  ├─ criterion 3  no verdict on this head")
+                  (str "rm-ae37  ╰─ reviewer     review-rm-ae37-2222222 approved, verify starts")))))
+
+(deftest names-the-session-of-an-abandoned-review
+  (assert (= (replay-review (str "abandoned"))
+             (vec (str "rm-ae37  build ✓ review ○ merge ○  abandoned           Demo item")
+                  (str "rm-ae37  ╰─ session  review-rm-ae37-3333333 ended with no verdict")))))
+
+(deftest says-a-fix-round-moved-with-no-review-verdict
+  (assert (= (replay-review (str "fixing-no-verdict"))
+             (vec (str "rm-ae37  build ▸ review ○ merge ○  fixing (2)          Demo item")
+                  (str "rm-ae37  ╰─ moved  in_review to fixing with no review verdict")))))
+
+(deftest prints-no-moved-line-after-a-review-verdict
+  (assert (= (replay-review (str "fixing-after-changes"))
+             (vec (str "rm-ae37  build ▸ review ○ merge ○  fixing (2)          Demo item")))))
+
+(deftest shows-each-changes-line-with-the-review-its-event-names
+  (assert (= (replay-review-of (str "two-changes") (str "rm-58df"))
+             (vec (str "rm-58df  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
+                  (str "rm-58df  ├─ criterion 2  no test shows the second case")
+                  (str "rm-58df  ╰─ reviewer     review-rm-58df-1111111, behavior review")
+                  (str "rm-58df  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
+                  (str "rm-58df  ├─ criterion 3  the third case prints nothing")
+                  (str "rm-58df  ╰─ reviewer     review-rm-58df-2222222, behavior review")))))
+
+(deftest keeps-the-track-and-shows-an-error-when-the-verdicts-are-malformed
+  (assert (=
+            (replay-review (str "malformed-verdicts"))
+            (vec (str "rm-ae37  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
+                 (str "rm-ae37  ╰─ error  `criterion_verdicts` is not an array")
+                 (str "rm-ae37  build ▸ review ↺ merge ○  fixing (2)          Demo item")
+                 (str "rm-ae37  ╰─ error  `criterion_verdicts` is not an array")
+                 (str "rm-ae37  build ✓ review ▸ merge ○  verifying           Demo item")
+                 (str "rm-ae37  ╰─ error  `criterion_verdicts` is not an array")))))
+
+(deftest names-the-review-a-changes-event-points-at-when-it-is-missing
+  (assert (= (replay-review (str "missing-review"))
+             (vec (str "rm-ae37  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
+                  (str "rm-ae37  ╰─ error  `pull_request.reviews` holds no review by session_id 2 at 1111111")))))
+
+(deftest counts-the-criteria-without-a-verdict-on-the-reviewed-head
+  (assert (= (replay-review-of (str "changes-partial") (str "rm-c374"))
+             (vec (str "rm-c374  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
+                  (str "rm-c374  ├─ criteria  1 of 3 met on this head, 2 without a verdict")
+                  (str "rm-c374  ╰─ reviewer  review-rm-c374-1111111, behavior review")))))

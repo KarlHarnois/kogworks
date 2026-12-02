@@ -1,0 +1,106 @@
+(use support/factories/failures a-github-outage
+                                an-action-failure
+                                an-action-outage)
+
+(use controller/merge/build-merge-error build-merge-error)
+
+(use controller/failure/failure controller-error
+                                error->message merge-error)
+
+(use controller/outage/github-outage action-stage)
+
+(use controller/outage/outage-failure after-change
+                                      before-change
+                                      github-error
+                                      lasting-failure
+                                      outage-before-change?
+                                      outage-of)
+
+(use controller/pass/pass-failures signal-counted
+                                   waiting->failures
+                                   with-found)
+
+(use controller/failure/waiting-failures ->waiting-failures
+                                         joined-waiting
+                                         no-waiting
+                                         waiting-build
+                                         waiting-outage)
+
+(defn not-approved-cause ()
+  (build-merge-error/not-approved (str "rm-0009")
+                                  (str "#7")
+                                  (str "aaaaaaa")))
+
+(defn bare-view-outage ()
+  (the (result int github-error)
+       (err (github-error/transient (view-outage)))))
+
+(defn view-outage ()
+  (assoc (a-github-outage)
+         :item (str "rm-63bd")
+         :command (str "gh pr view 7")
+         :code 1
+         :detail (str "net/http: TLS handshake timeout")))
+
+(defn staged-view-outage (action stage)
+  (controller-error/outage (assoc (an-action-outage)
+                                  :action (str action)
+                                  :stage stage
+                                  :outage (view-outage))))
+
+(defn found-in-empty-pass (failure)
+  (with-found (waiting->failures (ref (no-waiting)))
+              failure))
+
+(deftest joins-the-held-failures-and-the-outages-of-two-actions
+  (assert (= (joined-waiting (waiting-build (not-approved-cause))
+                             (ref (waiting-outage (an-action-outage))))
+             (->waiting-failures :held (vec (not-approved-cause))
+                                 :github-outages (vec (an-action-outage))))))
+
+(deftest attaches-the-action-and-the-stage-before-a-change
+  (assert (= (before-change "review" (bare-view-outage))
+             (err (staged-view-outage "review" action-stage/before-change)))))
+
+(deftest attaches-the-action-and-the-stage-after-a-change
+  (assert (= (after-change "merge" (bare-view-outage))
+             (err (staged-view-outage "merge" action-stage/after-change)))))
+
+(deftest leaves-a-failure-that-is-not-an-outage
+  (let (failure (controller-error/command-failed (an-action-failure)))
+    (assert (= (before-change "merge"
+                              (the (result int github-error)
+                                   (err (lasting-failure (clone failure)))))
+               (err failure)))))
+
+(deftest names-the-action-in-the-outage-message
+  (assert (= (error->message (staged-view-outage "review"
+                                                 action-stage/before-change))
+             (str "review: rm-63bd: `gh pr view 7` exited 1: net/http: TLS handshake timeout"))))
+
+(deftest tells-an-outage-before-a-change
+  (assert (outage-before-change?
+            (ref (staged-view-outage "merge" action-stage/before-change))))
+  (assert (not (outage-before-change? (ref (staged-view-outage
+                                             "merge"
+                                             action-stage/after-change))))))
+
+(deftest keeps-an-outage-out-of-the-counted-merge-failures
+  (let (found (found-in-empty-pass (controller-error/outage (an-action-outage))))
+    (assert (= (:waiting-failures found)
+               (waiting-outage (an-action-outage))))
+    (assert (= (:stopping found) none))
+    (assert (= (signal-counted (ref found)) 0))))
+
+(deftest counts-a-one-build-merge-failure
+  (let (found (found-in-empty-pass (controller-error/merge-failed (merge-error/one-build
+                                                                    (not-approved-cause)))))
+    (assert (= (:waiting-failures found)
+               (waiting-build (not-approved-cause))))
+    (assert (= (signal-counted (ref found)) 1))))
+
+(deftest finds-the-attached-outage-of-a-failure
+  (assert (= (outage-of (ref (controller-error/outage (an-action-outage))))
+             (some (an-action-outage))))
+  (assert (= (outage-of (ref (controller-error/command-failed (an-action-failure))))
+             none)))
