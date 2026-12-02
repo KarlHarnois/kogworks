@@ -484,7 +484,7 @@ A busy failure of another command starts the count at 1. A pass that completes r
 
 ## Alive line
 
-The controller prints the alive line when 5 minutes pass with no other line. It prints it again after every further 5 quiet minutes. The time is measured from the last line printed, and the check also runs while the controller waits for a merge.
+The controller prints the alive line when 5 minutes pass with no other line. It prints it again after every further 5 quiet minutes. The time is measured from the last line printed.
 
 The line says that it printed because nothing changed. `<n>` is the whole minutes since the last line the controller printed:
 
