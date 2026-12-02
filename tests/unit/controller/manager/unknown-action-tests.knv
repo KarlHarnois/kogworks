@@ -1,0 +1,96 @@
+(use controller/manager/unknown-action unknown-action-message
+                                       unknown-action-sub-lines
+                                       unknown-actions
+                                       unknown-notice-kind
+                                       unknown-notice-outcome)
+
+(use controller/log/log sub-line)
+(use controller/rmap/json parse-json)
+
+(use controller/rmap/rules ->unstepped-action
+                           parse-next-response)
+
+(use controller/rmap/action-kind action-kind)
+
+(use support/factories/rmap-next item-entry next-action-of
+                                 next-list->json)
+
+(def unnotified-path
+  "tests/fixtures/rmap/unknown-action/unknown-action-next.json")
+
+(def notified-path
+  "tests/fixtures/rmap/unknown-action/unknown-action-notified-next.json")
+
+(def review-path
+  "tests/fixtures/rmap/unknown-action/known-action-next.json")
+
+(defn lines-from (path)
+  (lines-from-text (unwrap-ok (slurp path))))
+
+(defn lines-from-text (text)
+  (let (document (unwrap-ok (parse-json (as-str text))))
+    (unwrap-ok (parse-next-response document))))
+
+(defn deliver-fixes ()
+  (->unstepped-action :item (str "rm-f22a")
+                      :title (str "Skip an unknown action")
+                      :kind (action-kind/other (str "deliver-fixes"))))
+
+(defn listed-with (action actor)
+  (lines-from-text (next-list->json (vec (item-entry
+                                           "rm-0001" "build"
+                                           (next-action-of action actor))))))
+
+(deftest picks-an-unknown-controller-action-without-a-notice
+  (assert (= (unknown-actions (ref (lines-from unnotified-path)))
+             (vec (deliver-fixes)))))
+
+(deftest skips-an-unknown-action-the-manager-was-told-of
+  (assert (empty? (unknown-actions (ref (lines-from notified-path))))))
+
+(deftest skips-a-controller-action-the-controller-handles
+  (assert (empty? (unknown-actions (ref (lines-from review-path))))))
+
+(deftest skips-an-unknown-action-of-another-actor
+  (assert (empty? (unknown-actions (ref (listed-with "deliver-fixes"
+                                                     "manager"))))))
+
+(deftest picks-a-known-kind-the-controller-does-not-take
+  (assert (= (:kind (at (unknown-actions (ref (listed-with "send-fixes"
+                                                           "controller")))
+                        0))
+             action-kind/send-fixes)))
+
+(deftest records-the-notice-under-the-action-kind
+  (assert (= (unknown-notice-kind (ref (deliver-fixes)))
+             (str "deliver-fixes"))))
+
+(deftest tells-the-manager-the-action-and-the-item
+  (assert (= (unknown-action-message (ref (deliver-fixes)))
+             (str "deliver-fixes: rm-f22a: rmap lists this controller action, "
+                  "but the controller does not know it and skips it. "
+                  "Read `rmap item show rm-f22a`."))))
+
+(deftest a-recorded-notice-names-the-skipped-kind-and-the-manager
+  (assert (= (unknown-action-sub-lines (ref (deliver-fixes))
+                                       "mgr"
+                                       (ref unknown-notice-outcome/recorded))
+             (vec (sub-line/next (str "deliver-fixes · unknown controller action, skipped"))
+                  (sub-line/manager (str "mgr"))))))
+
+(deftest an-unsent-notice-shows-the-failed-message
+  (assert (= (unknown-action-sub-lines (ref (deliver-fixes))
+                                       "mgr"
+                                       (ref (unknown-notice-outcome/unsent (str "exit code 2"))))
+             (vec (sub-line/next (str "deliver-fixes · unknown controller action, skipped"))
+                  (sub-line/error (str
+                                    "message to mgr failed: exit code 2"))))))
+
+(deftest an-unrecorded-notice-shows-the-notify-failure
+  (assert (= (unknown-action-sub-lines (ref (deliver-fixes))
+                                       "mgr"
+                                       (ref (unknown-notice-outcome/unrecorded
+                                              (str "locked"))))
+             (vec (sub-line/next (str "deliver-fixes · unknown controller action, skipped"))
+                  (sub-line/manager (str "mgr"))
+                  (sub-line/error (str "locked"))))))
