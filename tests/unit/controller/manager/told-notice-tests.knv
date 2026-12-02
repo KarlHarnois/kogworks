@@ -1,0 +1,81 @@
+(use controller/manager/told-notice ->told-notice
+                                    notice-outcome
+                                    told->waiting-notice)
+
+(use controller/manager/notice ->waiting-action notice-step
+                               notice-subject owner)
+
+(use controller/log/log notice-wait send-outcome)
+(use controller/log/log-notice notice-source)
+(use controller/item/item-kind item-kind)
+(use controller/item/item-status item-status)
+(use controller/rmap/action-kind action-kind)
+(use support/factories/line-details a-line-detail)
+(use support/factories/failures an-action-failure)
+
+(defn item-step ()
+  (notice-step/announce (->waiting-action
+                          :subject (notice-subject/item
+                                     (str "rm-1")
+                                     (assoc (a-line-detail)
+                                            :kind item-kind/build
+                                            :status item-status/open
+                                            :title (str "Fake item")))
+                          :kind action-kind/merge
+                          :owner owner/manager)))
+
+(defn decision-step ()
+  (notice-step/announce (->waiting-action :subject (notice-subject/decision
+                                                     (str "rm-d1")
+                                                     (str "Fake decision"))
+                                          :kind action-kind/deliver-decision
+                                          :owner owner/user)))
+
+(defn waiting-notice-of (step outcome)
+  (told->waiting-notice (ref (->told-notice :step step :outcome outcome))
+                        "fake-manager"))
+
+(deftest names-the-item-its-title-and-its-show-command
+  (let (notice (waiting-notice-of (item-step) notice-outcome/sent))
+    (assert (= (:id notice) (str "rm-1")))
+    (assert (= (:title notice) (str "Fake item")))
+    (assert (= (:show-command notice) (str "rmap item show rm-1")))
+    (assert (= (:manager notice) (str "fake-manager")))))
+
+(deftest sources-an-item-notice-from-the-item-and-its-action
+  (assert (= (:source (waiting-notice-of (item-step) notice-outcome/sent))
+             (notice-source/item item-kind/build
+                                 item-status/open
+                                 action-kind/merge))))
+
+(deftest sources-a-decision-notice-from-the-decision
+  (let (notice (waiting-notice-of (decision-step) notice-outcome/sent))
+    (assert (= (:source notice) notice-source/decision))
+    (assert (= (:title notice) (str "Fake decision")))
+    (assert (= (:show-command notice) (str "rmap decision show rm-d1")))))
+
+(deftest waits-for-the-first-time-on-an-announced-notice
+  (assert (= (:wait (waiting-notice-of (item-step) notice-outcome/sent))
+             notice-wait/first)))
+
+(deftest shows-an-unrecorded-notice-as-sent-with-its-record-failure
+  (let (failure (assoc (an-action-failure)
+                       :command (str "rmap item notify rm-1")
+                       :code 2
+                       :detail (str "refused"))
+        notice (waiting-notice-of (item-step)
+                                  (notice-outcome/sent-unrecorded failure)))
+    (assert (= (:send notice) send-outcome/sent))
+    (assert (= (:record-failure notice)
+               (some (str "`rmap item notify rm-1` exited 2: refused"))))))
+
+(deftest shows-a-failed-send-with-its-reason-and-no-record-failure
+  (let (notice (waiting-notice-of (item-step)
+                                  (notice-outcome/failed (str "exit code 1"))))
+    (assert (= (:send notice)
+               (send-outcome/failed (str "exit code 1"))))
+    (assert (= (:record-failure notice) none))))
+
+(deftest shows-a-skipped-notice-as-skipped
+  (assert (= (:send (waiting-notice-of (item-step) notice-outcome/skipped))
+             send-outcome/skipped)))

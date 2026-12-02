@@ -1,0 +1,65 @@
+(use controller/manager/notice-pass first-pass notice-pass
+                                    notice-run pass-after
+                                    pass-result)
+
+(use controller/manager/told-notice notice-outcome)
+(use controller/failure/failure controller-error)
+(use controller/log/log-mark last-line)
+(use support/factories/failures an-action-failure)
+
+(def failed-send
+  (notice-outcome/failed (str "exit code 1")))
+
+(type pass-through
+  (fn ((iterator (ref notice-outcome)) last-line)
+    notice-pass))
+
+(defn pass-through (outcomes mark)
+  (reduce outcomes (first-pass)
+    (fn (pass outcome)
+      (pass-after (ref pass) outcome (clone mark)))))
+
+(defn last-line-of (pass)
+  (match (pass-result pass)
+    ((ok line) (some line))
+    ((err _) none)))
+
+(defn same-line? (actual expected) (= actual expected))
+
+(defn failure-of (pass)
+  (match (pass-result pass)
+    ((ok _) none)
+    ((err failure) (some failure))))
+
+(deftest a-pass-with-no-notice-ends-silent
+  (assert (same-line? (last-line-of (ref (pass-through (vec) last-line/silent)))
+                      (some last-line/silent))))
+
+(deftest a-pass-keeps-the-last-printed-line
+  (let (printed (last-line/printed (now))
+        pass (pass-after (ref (pass-through (vec notice-outcome/sent)
+                                            (clone printed)))
+                         (ref notice-outcome/sent)
+                         last-line/silent))
+    (assert (same-line? (last-line-of (ref pass))
+                        (some printed)))))
+
+(deftest a-sent-notice-keeps-the-pass-sending
+  (assert (= (:run (pass-through (vec notice-outcome/sent) last-line/silent))
+             notice-run/sending)))
+
+(deftest a-failed-send-halts-the-pass
+  (assert (= (:run (pass-through (vec (clone failed-send)) last-line/silent))
+             notice-run/halted)))
+
+(deftest a-halted-pass-ends-without-an-error
+  (assert (= (failure-of (ref (pass-through (vec (clone failed-send)
+                                                 notice-outcome/skipped)
+                                            last-line/silent)))
+             none)))
+
+(deftest an-unrecorded-notice-stops-the-pass-with-its-failure
+  (let (failure (assoc (an-action-failure) :code 2)
+        outcome (notice-outcome/sent-unrecorded (clone failure)))
+    (assert (= (failure-of (ref (pass-through (vec outcome) last-line/silent)))
+               (some (controller-error/command-failed failure))))))
