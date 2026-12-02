@@ -1,0 +1,108 @@
+(module
+  "Reads the actions of one rmap next line: what to do, who does it and when its actor was last told.")
+
+(use controller/rmap/action-kind action-kind
+                                 text->action-kind)
+
+(use controller/rmap/entry-fields field-text field-timestamp
+                                  optional-text
+                                  required-text)
+
+(use controller/review/review-kind text->review-kind)
+(use controller/rmap/json json json-field)
+
+(export actor controller-actor? next-action
+        parse-next-actions worker-session)
+
+(defstruct next-action
+  :kind action-kind
+  :actor (option actor)
+  :session (option string)
+  :notified-at (option int))
+
+(defenum actor
+  controller
+  manager
+  worker
+  user
+  (other string))
+
+(defenum next-action-step
+  (action next-action)
+  (failure string)
+  done)
+
+(defn parse-next-actions (values)
+  (loop (index 0
+         actions (vec))
+    (match (next-action-step-at values index)
+      ((action action)
+       (recur (inc index) (with-action! actions action)))
+      ((failure reason) (err reason))
+      (done (ok actions)))))
+
+(type controller-actor?
+  (fn ((ref (option actor))) bool))
+
+(defn controller-actor? (actor-value)
+  (match actor-value
+    ((some actor/controller) true)
+    (_ false)))
+
+(defn worker-session (action)
+  (match (:actor action)
+    ((some actor/worker) (clone (:session action)))
+    (_ none)))
+
+(defn with-action! (actions action)
+  (do (push! actions action) actions))
+
+(defn next-action-step-at (values index)
+  (if (>= index (len values))
+    next-action-step/done
+    (parsed-next-action (parse-next-action (at values index)))))
+
+(defn parsed-next-action (parsed)
+  (match parsed
+    ((ok action) (next-action-step/action action))
+    ((err failure) (next-action-step/failure failure))))
+
+(defn parse-next-action (value)
+  (let-try (text (required-text value "action")
+            actor-value (optional-actor value)
+            session (optional-text value "session")
+            review-kind (optional-review-kind value)
+            notified-at (optional-notice-time value))
+    (ok (->next-action :kind (text->action-kind text review-kind)
+                       :actor actor-value
+                       :session session
+                       :notified-at notified-at))))
+
+(defn optional-review-kind (value)
+  (match (json-field value "review_kind")
+    (none (ok none))
+    ((some found)
+     (let-try (text (field-text found "review_kind"))
+       (ok-or (map-some (text->review-kind (as-str text)) some)
+              (str "`review_kind` is not behavior or design"))))))
+
+(defn optional-notice-time (value)
+  (match (json-field value "notified_at")
+    ((some (null)) (ok none))
+    ((some found)
+     (map-ok (field-timestamp found "notified_at") some))
+    (none (ok none))))
+
+(defn optional-actor (value)
+  (match (unwrap-or (json-field value "actor") json/null)
+    (null (ok none))
+    ((text found) (ok (some (actor-of found))))
+    (_ (err (str "`actor` is not text")))))
+
+(defn actor-of (text)
+  (cond
+    ((= text (str "controller")) actor/controller)
+    ((= text (str "manager")) actor/manager)
+    ((= text (str "worker")) actor/worker)
+    ((= text (str "user")) actor/user)
+    (else (actor/other text))))
