@@ -3,8 +3,11 @@
 
 (use controller/worker/brief review-scope)
 (use controller/worker/brief-save save-rendered-brief)
-(use controller/review/design-history design-scope-for)
 (use controller/review/reviewer-brief fill-reviewer-brief)
+(use controller/design-review/design-findings design-review-findings)
+(use controller/review/design-history design-round-of)
+(use controller/design-review/design-review-records parse-pull-request-reviews)
+(use controller/design-review/finding-record review-records-error->message)
 
 (use controller/failure/failure ->action-failure
                                 ->session-start-failure
@@ -19,21 +22,21 @@
                           session-review-kind)
 
 (use controller/item/item-show read-item)
-
-(use controller/review/review-kind review-kind
-                                   review-kind->text)
+(use controller/review/review-kind review-kind)
+(use controller/process command execute successful?)
+(use controller/repo default-branch)
 
 (use controller/review/review-mode review-mode
                                    review-mode->kind
-                                   review-mode->text)
+                                   review-mode->text
+                                   reviewer-session)
 
-(use controller/failure/rmap-error rmap-error-of)
-
-(use controller/process ->command command command-detail
-                        execute successful?)
-
-(use controller/repo default-branch)
 (use controller/runner/runner-adapter command-for)
+
+(use controller/review/review-start ->review-opening
+                                    abandon-after-failure
+                                    open-review-session
+                                    start-output)
 
 (use controller/session/session abandon-command
                                 failed-start-detail)
@@ -44,6 +47,11 @@
 (export design-seat reviewer-start show-item start-review
         start-review-with-detail start-review-with-role
         started-review)
+
+(defstruct reviewer-restart
+  :detail item-detail
+  :seat review-seat
+  :reviews (vec design-review-findings))
 
 (defstruct review-seat
   :review-mode review-mode
@@ -72,16 +80,22 @@
     (result command controller-error)))
 
 (defn reviewer-start (repo config item session)
-  (let-try (detail (show-item repo review-mode/review item))
-    (let (seat (review-seat-of config session
-                               (session-review-kind (ref detail) session)))
+  (let-try (restart (read-item repo (str "review") item
+                      (fn (document) (restart-of config session document))))
+    (let (detail (:detail restart)
+          seat (:seat restart))
       (let-try (base (default-branch repo)
+                scope (scope-of repo item
+                                (:review-mode seat)
+                                (clone detail)
+                                (ref (:reviews restart)))
                 prompt (reviewer-prompt repo config item
                                         (:review-mode seat)
                                         (:role seat)
                                         (clone detail)
                                         session
-                                        (ref base)))
+                                        (ref base)
+                                        scope))
         (reviewer-start-command repo
                                 (:runner config)
                                 (:role seat)
@@ -106,6 +120,21 @@
      (->review-seat :review-mode review-mode/design
                     :role (clone (:role design-reviewer))))
     (none (behavior-seat config))))
+
+(defn restart-of (config session document)
+  (let-try (detail (item-detail-of document))
+    (let (seat (review-seat-of config session
+                               (session-review-kind (ref detail) session)))
+      (let-try (reviews (seat-reviews (:review-mode seat) document))
+        (ok (->reviewer-restart :detail detail
+                                :seat seat
+                                :reviews reviews))))))
+
+(defn seat-reviews (mode document)
+  (match mode
+    (review-mode/design (map-err (parse-pull-request-reviews document)
+                                 review-records-error->message))
+    (_ (ok (vec)))))
 
 (type review-seat-of
   (fn ((ref factory-config)
@@ -143,33 +172,37 @@
 
 (defn begin-review (repo config item mode role detail base)
   (let (session (reviewer-session item mode (clone (:head detail))))
-    (match (reviewer-prompt repo config item mode role
-                            (clone detail)
-                            session base)
-      ((err failure) (err failure))
-      ((ok prompt)
-       (start-review-session repo
-                             (:runner config)
-                             item mode role
-                             (clone detail)
-                             session prompt)))))
+    (let (opening (->review-opening :action (review-mode->text mode)
+                                    :item (clone item)
+                                    :session (clone session)
+                                    :kind (review-mode->kind mode)))
+      (let-try (reviews (open-review-session repo opening
+                                             (start-output-of mode)))
+        (match (then-ok (scope-of repo item mode detail (ref reviews))
+                 (fn (scope)
+                   (reviewer-prompt repo config item mode
+                                    role
+                                    (clone detail)
+                                    session base scope)))
+          ((ok prompt)
+           (start-reviewer repo
+                           (:runner config)
+                           item mode role
+                           (clone detail)
+                           session prompt))
+          ((err failure) (abandon-after-failure repo opening failure)))))))
 
-(type reviewer-session
-  (fn ((ref string) review-mode (ref string))
-    string))
-
-(defn reviewer-session (item mode head)
+(defn start-output-of (mode)
   (match mode
-    (design (str "design-" item "-" (head-prefix head)))
-    (_ (str "review-" item "-" (head-prefix head)))))
+    (review-mode/design start-output/earlier-reviews)
+    (_ start-output/ignored)))
 
-(type head-prefix
-  (fn ((ref str)) string))
-
-(defn head-prefix (head)
-  (join (collect (map (take (chars head) 7)
-                   (fn (character) (str character))))
-        ""))
+(defn scope-of (repo item mode detail reviews)
+  (match mode
+    (review-mode/design (map-ok
+                          (design-round-of repo item (:head detail) reviews)
+                          (fn (round) (review-scope/design round))))
+    (_ (ok review-scope/behavior))))
 
 (type reviewer-prompt
   (fn ((ref str)
@@ -179,26 +212,17 @@
        (ref role)
        item-detail
        (ref string)
-       (ref string))
+       (ref string)
+       review-scope)
     (result string controller-error)))
 
-(defn reviewer-prompt (repo config item mode role detail session base)
-  (let-try (scope (review-scope-for repo item mode (clone detail))
-            brief (fill-reviewer-brief repo config item role
+(defn reviewer-prompt (repo config item mode role detail session base scope)
+  (let-try (brief (fill-reviewer-brief repo config item role
                                        detail session base
                                        scope))
     (save-rendered-brief repo
                          (as-str session)
                          (stressed-prompt mode brief))))
-
-(defn review-scope-for (repo item mode detail)
-  (match mode
-    (review-mode/design (design-review-scope repo item detail))
-    (_ (ok review-scope/behavior))))
-
-(defn design-review-scope (repo item detail)
-  (let-try (scope (design-scope-for repo item detail))
-    (ok (review-scope/design scope))))
 
 (defn stressed-prompt (mode prompt)
   (match mode
@@ -210,27 +234,6 @@
        "criterion has no verdict on it. Record every missing "
        "`rmap item verify` verdict before `rmap pr review`.\n\n"
        prompt))
-
-(type start-review-session
-  (fn ((ref str)
-       runner
-       (ref string)
-       review-mode
-       (ref role)
-       item-detail
-       (ref string)
-       (ref string))
-    (result started-review controller-error)))
-
-(defn start-review-session (repo runner item mode role detail session prompt)
-  (let (start (review-start-command item session (review-mode->kind mode)))
-    (let (outcome (execute repo start))
-      (if (successful? outcome)
-        (start-reviewer repo runner item mode role
-                        (clone detail)
-                        session prompt)
-        (err (command-failure mode item start outcome
-                              command-effect/ledger-change))))))
 
 (type start-reviewer
   (fn ((ref str)
@@ -274,30 +277,6 @@
                                                               end-outcome)
                                  :rmap-error none)
       :session (clone session))))
-
-(defn command-failure (mode item command outcome effect)
-  (controller-error/command-failed (->action-failure
-                                     :effect effect
-                                     :action (review-mode->text mode)
-                                     :item (some (clone item))
-                                     :command (clone (:label command))
-                                     :code (:code outcome)
-                                     :detail (command-detail outcome)
-                                     :rmap-error (rmap-error-of outcome))))
-
-(defn review-start-command (item session kind)
-  (let (kind-text (review-kind->text kind))
-    (->command :program (str "rmap")
-               :args (vec (str "review")
-                          (str "start")
-                          (clone item)
-                          (str "--session")
-                          (clone session)
-                          (str "--kind")
-                          (clone kind-text))
-               :label (str "rmap review start " item
-                           " --session " session " --kind "
-                           kind-text))))
 
 (defn reviewer-start-command (repo runner role session branch prompt)
   (let (agent (:agent role))
