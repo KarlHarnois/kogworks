@@ -1,0 +1,145 @@
+(module
+  "Reads the lifecycle change that an rmap event records, by the type of the event.")
+
+(use controller/event/event-fields change-new field-error
+                                   item-field object-field
+                                   text-field)
+
+(use controller/event/judgment judgment-of)
+
+(use controller/event/lifecycle-change ->head-carry
+                                       lifecycle-change
+                                       text->advanced-status
+                                       text->closed-status
+                                       text->reported-status)
+
+(use controller/review/recorded-review review-mark-of
+                                       review-verdict-of)
+
+(use controller/review/review-kind text->review-kind)
+(use controller/rmap/json json)
+
+(export event-change)
+
+(type event-change
+  (fn ((ref str) (ref json) (ref json))
+    (result (option lifecycle-change) field-error)))
+
+(defn event-change (type record changes)
+  (cond
+    ((= type "item-claimed") (claimed-change record changes))
+    ((= type "item-reported") (reported-change record changes))
+    ((= type "review-started")
+     (review-started-change record changes))
+    ((= type "item-reviewed") (reviewed-change record changes))
+    ((= type "item-advanced") (advanced-change record changes))
+    ((= type "head-recorded")
+     (head-recorded-change record changes))
+    ((= type "verdicts-carried")
+     (carried-change record changes))
+    ((= type "session-ended")
+     (session-ended-change record changes))
+    ((= type "item-closed") (closed-change record changes))
+    (else (map-ok (judgment-of (str type) record changes)
+            (fn (found)
+              (map-some found
+                (fn (judgment) (lifecycle-change/judged judgment))))))))
+
+(defn claimed-change (record changes)
+  (let-try (item (item-field record)
+            status (change-new changes "status"))
+    (ok (map-some status
+          (fn (_)
+            (lifecycle-change/claimed (clone item)))))))
+
+(defn reported-change (record changes)
+  (let-try (item (item-field record)
+            status (change-new changes "status"))
+    (ok (map-some (then-some status text->reported-status)
+          (fn (known)
+            (lifecycle-change/reported (clone item) known))))))
+
+(defn review-started-change (record changes)
+  (let-try (item (item-field record)
+            session (change-new changes "session")
+            kind (change-new changes "review_kind"))
+    (ok (map-some session
+          (fn (name)
+            (lifecycle-change/review-started (clone item)
+                                             name
+                                             (then-some (clone kind)
+                                                        review-kind-of)))))))
+
+(defn review-kind-of (text)
+  (text->review-kind (as-str text)))
+
+(defn reviewed-change (record changes)
+  (let-try (item (item-field record)
+            verdict (change-new changes "verdict")
+            mark (review-mark-of changes))
+    (ok (then-some mark
+          (fn (found)
+            (map-some (then-some (clone verdict) review-verdict-of)
+              (fn (known)
+                (lifecycle-change/reviewed (clone item)
+                                           known
+                                           (clone found)))))))))
+
+(defn advanced-change (record changes)
+  (let-try (item (item-field record)
+            status (change-new changes "status"))
+    (ok (map-some (then-some status text->advanced-status)
+          (fn (known)
+            (lifecycle-change/advanced (clone item) known))))))
+
+(defn head-recorded-change (record changes)
+  (let-try (item (item-field record)
+            head (change-new changes "head_sha"))
+    (ok (map-some head
+          (fn (_)
+            (lifecycle-change/head-recorded (clone item)))))))
+
+(defn carried-change (record changes)
+  (let-try (item (item-field record)
+            from (change-new changes "from_head")
+            to (change-new changes "to_head"))
+    (ok (map-some (head-carry-of from to)
+          (fn (carry)
+            (lifecycle-change/approval-carried (clone item) carry))))))
+
+(defn head-carry-of (from to)
+  (then-some from
+    (fn (old)
+      (map-some to
+        (fn (new)
+          (->head-carry :from (clone old) :to new))))))
+
+(defn session-ended-change (record changes)
+  (let-try (item (item-field record)
+            reason (change-new changes "end_reason"))
+    (match reason
+      ((some text) (ended-session record item text))
+      (none (ok none)))))
+
+(defn ended-session (record item reason)
+  (let-try (payload (object-field record "payload")
+            kind (text-field payload "session_kind"))
+    (if (abandoned-review? kind reason)
+      (abandoned-review payload item)
+      (ok none))))
+
+(defn abandoned-review? (kind reason)
+  (and (= (as-str kind) "review")
+       (= (as-str reason) "abandoned")))
+
+(defn abandoned-review (payload item)
+  (let-try (session (text-field payload "session"))
+    (ok (some (lifecycle-change/abandoned item session)))))
+
+(defn closed-change (record changes)
+  (let-try (item (item-field record)
+            status (change-new changes "status"))
+    (ok (map-some status
+          (fn (text)
+            (lifecycle-change/closed (clone item)
+                                     (text->closed-status text)))))))
