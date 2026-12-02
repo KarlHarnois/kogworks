@@ -1,5 +1,11 @@
+(use factory/json factory->json)
 (use fixtures/factory-fixture prepare-factory)
-(use synth error->message synth-factory)
+(use fixtures/fake-factory fake-factory)
+
+(use synth error->message imports-deffactory? synth-error
+           synth-factory)
+
+(use kogworks deffactory)
 
 (def run-synth
   (rust "std::process::Command::new(\"./target/knave/kogworks/kogworks\").args([\"synth\", {0}]).output().map_err(|error| error.to_string())"
@@ -20,10 +26,37 @@
 
 (deftype process-output (rust "std::process::Output"))
 
+(defn roles-failure (name roles-line)
+  (let (dir (str "target/knave/test-factories/" name))
+    (unwrap-ok (prepare-factory dir
+                                (str "(deffactory empty-sample\n"
+                                     "  :roadmap \"sample-roadmap\"\n"
+                                     "  :max-active 1\n"
+                                     "  :merge gh-direct\n"
+                                     "  :runner ringleader\n"
+                                     roles-line)))
+    (failure-reason (synth-factory (as-str dir)))))
+
 (defn failure-reason (outcome)
   (match outcome
     ((ok _) (str "unexpected success"))
     ((err failure) (error->message failure))))
+
+(deftest empty-roles-name-the-missing-manager-role
+  (let (reason (roles-failure "empty-roles" "  (roles))\n"))
+    (assert (contains? reason "deffactory needs a `manager` role"))
+    (assert (contains? reason "factory.knv:8:"))))
+
+(deftest roles-without-a-manager-clause-name-the-missing-manager-role
+  (let (reason (roles-failure
+                 "managerless-roles"
+                 "  (roles (worker :agent \"a\") (reviewer :agent \"a\")))\n"))
+    (assert (contains? reason "deffactory needs a `manager` role"))
+    (assert (contains? reason "factory.knv:8:"))))
+
+(deftest empty-roles-json-has-no-blank-line
+  (assert (contains? (factory->json (assoc (clone fake-factory) :roles (vec)))
+                     "  \"roles\": {}\n}\n")))
 
 (deftest factory-without-factory-json-reports-the-eval-failure
   (let (dir (str "target/knave/test-factories/no-factory-json"))
@@ -523,3 +556,35 @@
       (assert (= (exit-code output) 1))
       (assert (contains? (stderr-text output)
                          "role `worker` does not take `:session`")))))
+
+(deftest missing-factory-becomes-a-message
+  (assert (= (error->message (synth-error/missing-factory (str "gone/factory.knv")))
+             "no factory at gone/factory.knv")))
+
+(deftest unreadable-factory-becomes-a-message
+  (assert (= (error->message (synth-error/unreadable-factory (str "factory.knv")
+                                                             (str
+                                                               "no such file")))
+             "cannot read factory.knv: no such file")))
+
+(deftest factory-eval-failure-becomes-a-message
+  (assert (= (error->message (synth-error/factory-eval-failed (str
+                                                                "factory.knv")
+                                                              (str "cannot find `factory-json`")))
+             "cannot evaluate factory.knv: cannot find `factory-json`")))
+
+(deftest unwritable-factory-json-becomes-a-message
+  (assert (= (error->message (synth-error/unwritable-factory-json (str "factory.json")
+                                                                  (str
+                                                                    "denied")))
+             "cannot write factory.json: denied")))
+
+(deftest missing-import-becomes-a-message
+  (assert (= (error->message (synth-error/missing-import (str "factory.knv")))
+             "factory.knv does not import `deffactory`; add `` above the factory")))
+
+(deftest factory-text-with-the-import-imports-deffactory
+  (assert (imports-deffactory? "\n\n(deffactory sample)")))
+
+(deftest factory-text-without-the-import-does-not-import-deffactory
+  (assert (not (imports-deffactory? "(deffactory sample)"))))
