@@ -14,7 +14,8 @@
                                         item-log-file
                                         merge-settings
                                         occurrences position
-                                        replace-text run
+                                        replace-text
+                                        rmap-fixture run
                                         sequence-text setup
                                         view-file view-line)
 
@@ -29,6 +30,8 @@
 (def merging-item (str "rm-7cab"))
 
 (def merging-worker (str "build-rm-7cab"))
+
+(def second-merging-item (str "rm-7cac"))
 
 (def no-worker-item (str "rm-09bc"))
 
@@ -50,6 +53,50 @@
   (assoc settings
          :update-branch-exit 1
          :update-branch-error (clone update-refusal)))
+
+(defn before-merge-then-review (name settings)
+  (setup name settings
+         (vec (item-file before-merge-item
+                         "conflict/conflict-approved-item")
+              (item-file review-item "conflict/conflict-review-item")
+              (view-file (str "91") (gh-fixture "pr-view-91-conflicting"))
+              (item-log-file))))
+
+(defn failing-review-settings ()
+  (assoc (refused-update (merge-settings "conflict/conflict-next"
+                                         "conflict/conflict-items"))
+         :review-exit 1
+         :review-error (str "database is locked")))
+
+(defn stopped-merge-files ()
+  (let (files (merging-files)
+        _second (push! files
+                       (assoc (a-value-file)
+                              :name (str "item-" second-merging-item ".json")
+                              :text (second-merging (rmap-fixture "conflict/conflict-merging-item"))))
+        _view (push! files
+                     (assoc (a-value-file)
+                            :name (str "view-93.json")
+                            :text (unknown-mergeable-view))))
+    files))
+
+(defn two-merging-items ()
+  (let (items (rmap-fixture "conflict/conflict-merging-items")
+        tail (str "],\"schema_version\"")
+        item (-> (second-merging (clone items))
+                 (replace-text (str "{\"items\":[") (str))
+                 (replace-text (clone tail) (str))
+                 (replace-text (str ":4}") (str))))
+    (replace-text items (clone tail) (str "," item tail))))
+
+(defn unknown-mergeable-view ()
+  (-> (gh-fixture "pr-view-92-conflicting")
+      (replace-text (str "\"CONFLICTING\"") (str "\"SOMETIMES\""))))
+
+(defn second-merging (text)
+  (-> text
+      (replace-text merging-item second-merging-item)
+      (replace-text (str "92,") (str "93,"))))
 
 (defn merging-files ()
   (vec (item-file merging-item "conflict/conflict-merging-item")
@@ -377,23 +424,23 @@
     (assert (not (contains? (at parts 3) "conflicts with main")))))
 
 (deftest prints-the-hand-back-before-a-later-failed-action
-  (let (settings (assoc (refused-update (merge-settings
-                                          "conflict/conflict-next"
-                                          "conflict/conflict-items"))
-                        :review-exit 1
-                        :review-error (str "database is locked"))
-        root (unwrap-ok
-               (setup "conflict-then-failed-action" settings
-                      (vec (item-file before-merge-item
-                                      "conflict/conflict-approved-item")
-                           (item-file review-item
-                                      "conflict/conflict-review-item")
-                           (view-file (str "91")
-                                      (gh-fixture "pr-view-91-conflicting"))
-                           (item-log-file))))
+  (let (root (unwrap-ok (before-merge-then-review "conflict-then-failed-action"
+                                                  (failing-review-settings)))
         output (unwrap-ok (run root))
         log (stderr-text output))
     (assert (= (exit-code output) 1))
     (assert (hand-back-printed? (clone log) before-merge-worker))
     (assert (< (position log (str "message sent to " before-merge-worker))
                (position log (str "database is locked"))))))
+
+(deftest prints-the-hand-back-before-a-later-merge-check-stops-the-pass
+  (let (settings (assoc (merging-settings) :items-json (two-merging-items))
+        root (unwrap-ok (setup "conflict-then-stopped-merge"
+                               settings
+                               (stopped-merge-files)))
+        output (unwrap-ok (run root))
+        log (stderr-text output))
+    (assert (= (exit-code output) 1))
+    (assert (hand-back-printed? (clone log) merging-worker))
+    (assert (< (position log (str "message sent to " merging-worker))
+               (position log (str "unknown mergeable state `SOMETIMES`"))))))
