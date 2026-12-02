@@ -1,0 +1,57 @@
+(module
+  "Nudges a session that has waited on its turn past the stall time, until it reaches the nudge limit.")
+
+(use controller/runner/runner session-state)
+
+(use controller/session/step/session-step ->stuck-turn
+                                          give-up-cause
+                                          session-step)
+
+(use controller/session/step/watched-session nudge-standing
+                                             watched-session)
+
+(export ->idle-clock idle-clock max-nudges waiting-step)
+
+(def max-nudges 1)
+
+(defstruct idle-clock
+  :now int
+  :stall int)
+
+(type waiting-step
+  (fn (watched-session (ref idle-clock)) session-step))
+
+(defn waiting-step (record clock)
+  (match (:idle-since record)
+    (none (session-step/keep (assoc record :idle-since (some (:now clock)))))
+    ((some since)
+     (idle-step record clock (- (:now clock) since)))))
+
+(type idle-step
+  (fn (watched-session (ref idle-clock) int) session-step))
+
+(defn idle-step (record clock idle)
+  (if (>= idle (:stall clock))
+    (overdue-step record clock idle)
+    (session-step/keep record)))
+
+(type overdue-step
+  (fn (watched-session (ref idle-clock) int) session-step))
+
+(defn overdue-step (record clock idle)
+  (match (:nudges record)
+    ((nudged count) (nudge-or-give-up record clock idle count))
+    (given-up (session-step/keep record))))
+
+(defn nudge-or-give-up (record clock idle count)
+  (if (< count max-nudges)
+    (session-step/nudge (->stuck-turn :record (assoc record
+                                                     :nudges (nudge-standing/nudged
+                                                               (inc count))
+                                                     :idle-since (some (:now clock)))
+                                      :state session-state/waiting)
+                        idle)
+    (session-step/give-up
+      (->stuck-turn :record (assoc record :nudges nudge-standing/given-up)
+                    :state session-state/waiting)
+      give-up-cause/nudge-limit)))
