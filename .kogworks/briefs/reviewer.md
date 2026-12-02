@@ -31,7 +31,8 @@ The worktree is already at the pull request head.
 4. Review the behavior against the acceptance criteria.
 5. Review the design with the `reviewing-prs` skill.
 6. Check that command-line work uses `knave-commandant`.
-7. Record one criterion verdict for each acceptance criterion.
+7. Read the prior dismissals on the head with `rmap pr show {{item}}`.
+8. Record one criterion verdict for each acceptance criterion.
 
 ## Criterion verdicts
 
@@ -126,7 +127,7 @@ rmap ruling list --item {{item}}
 
 - What a flag or a setting means.
 - A file format.
-- A message or an exit code that someone may depend on.
+- A message or an exit code that someone might depend on.
 - A departure from the item's text.
 
 **A ruling covers no choice of a name, of the structure of the code or of style.**
@@ -142,6 +143,27 @@ rmap ruling list --item {{item}}
 **Give the verdict `changes` when the pull request makes a choice that a ruling covers with no ruling.**
 
 **A finding from the two rules above is a real problem.**
+
+## Prior dismissals
+
+**A prior dismissal is a row of the `Dismissed reviews` table of `rmap pr show {{item}}` whose `HEAD` is `{{head}}`.** Its `REVIEW` column holds the id of the review the manager dismissed.
+
+**On a head with prior dismissals, a `changes` verdict addresses each prior dismissal exactly once.** rmap refuses a `changes` verdict that leaves a prior dismissal unaddressed.
+
+- If the finding of the dismissed review still makes the head fail, rebut the prior dismissal.
+- Otherwise, accept the prior dismissal.
+
+**To rebut a prior dismissal, write a `blocking` finding that carries `rebuts` and `rebuttal` in the findings document:**
+
+```json
+{"kind": "blocking", "text": "<what is wrong and what to change>", "rebuts": <review id>, "rebuttal": "<why the dismissal is wrong>"}
+```
+
+**To accept a prior dismissal, add `--accepts-dismissal <review id>` to `rmap pr review`.** Add the flag once for each prior dismissal you accept.
+
+**An `approve` verdict needs neither `rebuts` nor `--accepts-dismissal`.**
+
+**If the findings mode is notes and messages, rmap takes no rebuttal.** If a prior dismissal then needs a rebuttal, send the rebuttal to the manager as a block and stop.
 
 ## Review verdict
 
