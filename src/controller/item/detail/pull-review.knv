@@ -1,0 +1,117 @@
+(module
+  "Reads the reviews that rmap records on a pull request, and the head the latest one approves.")
+
+(use controller/item/detail/item-error item-error)
+(use controller/rmap/fields required-field required-text)
+(use controller/rmap/json json json-array json-field)
+(use controller/rmap/timestamp timestamp-seconds)
+
+(use controller/review/recorded-review review-verdict
+                                       review-verdict-of)
+
+(use controller/review/review-kind review-kind
+                                   text->review-kind)
+
+(export latest-approved-head pull-review required-reviews)
+
+(defstruct pull-review
+  :kind review-kind
+  :verdict review-verdict
+  :reviewer string
+  :head string
+  :session-id (option int)
+  :recorded-at record-time)
+
+(defstruct record-time
+  :seconds int)
+
+(type required-reviews
+  (fn ((ref json))
+    (result (vec pull-review) item-error)))
+
+(defn required-reviews (pull)
+  (let-try (found (required-field pull "reviews" "pull_request.reviews"))
+    (match (json-array found)
+      ((some items) (review-records items 0 (vec)))
+      (none (err (item-error/non-array-reviews (str
+                                                 "pull_request.reviews")))))))
+
+(type latest-approved-head
+  (fn ((ref (vec pull-review)))
+    (option string)))
+
+(defn latest-approved-head (reviews)
+  (match (last reviews)
+    ((some review) (approving-head review))
+    (none none)))
+
+(defn approving-head (review)
+  (match (:verdict review)
+    (approve (some (clone (:head review))))
+    (changes none)))
+
+(defn review-records (items index reviews)
+  (if (>= index (len items))
+    (ok reviews)
+    (let-try (review (review-record (at items index) index))
+      (review-records items
+                      (inc index)
+                      (with-review! reviews review)))))
+
+(type review-record
+  (fn ((ref json) int)
+    (result pull-review item-error)))
+
+(defn review-record (value index)
+  (let-try (kind-text (review-text value "kind" index)
+            verdict-text (review-text value "verdict" index)
+            kind (indexed-review-kind kind-text index)
+            verdict (indexed-review-verdict verdict-text index)
+            reviewer (review-text value "reviewer" index)
+            head (review-text value "head" index)
+            created-text (review-text value "created_at" index)
+            recorded-at (text->record-time created-text index)
+            session-id (review-session-id value index))
+    (ok (->pull-review :kind kind
+                       :verdict verdict
+                       :reviewer reviewer
+                       :head head
+                       :session-id session-id
+                       :recorded-at recorded-at))))
+
+(defn review-text (value key index)
+  (map-err (required-text value key
+                          (as-str (str "pull_request.reviews[" index "]." key)))
+           (fn (cause) (item-error/invalid-review index cause))))
+
+(defn indexed-review-kind (text index)
+  (ok-or (text->review-kind (as-str text))
+         (item-error/unknown-review-kind index (clone text))))
+
+(defn indexed-review-verdict (text index)
+  (ok-or (review-verdict-of text)
+         (item-error/unknown-review-verdict index (clone text))))
+
+(defn text->record-time (text index)
+  (match (timestamp-seconds (as-str text))
+    ((some seconds) (ok (->record-time :seconds seconds)))
+    (none (err (item-error/invalid-review-time index (clone text))))))
+
+(defn review-session-id (value index)
+  (match (json-field value "session_id")
+    (none (ok none))
+    ((some found) (present-session-id found index))))
+
+(defn present-session-id (found index)
+  (match found
+    ((json/number text) (session-id-of-text text index))
+    (_ (err (item-error/invalid-review-session index)))))
+
+(defn session-id-of-text (text index)
+  (match (the (result int parse-int-error)
+              (parse (as-str text)))
+    ((ok id) (ok (some id)))
+    ((err _) (err (item-error/invalid-review-session index)))))
+
+(defn with-review! (reviews review)
+  (do (push! reviews review) reviews))
