@@ -9,7 +9,12 @@
                                            send-refused-back)
 
 (use controller/merge/check/merge-moved record-merged-head)
-(use controller/merge/merge-retry execute-github)
+
+(use controller/outage/github-command execute-github
+                                      github-failure
+                                      transient-outcome?)
+
+(use controller/outage/outage-failure after-change-failure)
 (use controller/merge/check/merge-state read-merge-state)
 (use controller/merge/check/merge-state-record conflicting?)
 
@@ -22,9 +27,11 @@
 
 (use controller/process command-detail successful?)
 (use controller/rmap/rules item-kind)
-(use controller/merge/refresh/refresh-outcome refresh-outcome)
 (use controller/merge/refresh/update-refusal ->update-refusal)
 (use controller/merge/refresh/update-refusal-notice tell-refused-update)
+
+(use controller/merge/refresh/refresh-outcome refresh-outcome
+                                              skip-outage)
 
 (export refresh-builds refresh-candidate-ids refresh-outcome
         update-branch)
@@ -55,12 +62,15 @@
 
 (defn update-branch (repo config settings item target)
   (let (command (update-branch-command (:pull-request target))
-        outcome (execute-github repo command
-                                (:retry-delay-seconds settings)))
-    (if (successful? outcome)
-      (record-moved-head repo settings item target)
-      (send-back-if-conflicting repo config settings item
-                                target outcome))))
+        outcome (execute-github repo command))
+    (cond
+      ((successful? outcome)
+       (record-moved-head repo settings item target))
+      ((transient-outcome? outcome)
+       (refresh-outcome/failed (after-change-failure
+                                 "merge"
+                                 (github-failure item command outcome))))
+      (else (send-back-if-conflicting repo config item target outcome)))))
 
 (defn refreshable-listing? (item)
   (and (= (:kind item) item-kind/build)
@@ -87,7 +97,7 @@
 
 (defn refresh-target (repo config settings item target)
   (if (approved-build? target)
-    (update-branch repo config settings item target)
+    (skip-outage (update-branch repo config settings item target))
     refresh-outcome/skipped))
 
 (defn approved-build? (target)
@@ -107,8 +117,8 @@
     ((ok _) refresh-outcome/refreshed)
     ((err failure) (refresh-outcome/failed failure))))
 
-(defn send-back-if-conflicting (repo config settings item target outcome)
-  (match (read-merge-state repo settings item target)
+(defn send-back-if-conflicting (repo config item target outcome)
+  (match (read-merge-state repo item target)
     ((ok state)
      (send-back-conflicting repo config item target state
                             outcome))
