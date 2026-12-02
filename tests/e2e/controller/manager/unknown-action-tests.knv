@@ -1,0 +1,80 @@
+(use support/brief-reminder with-reminder)
+(use support/factories/rmap-items ready-list->json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes)
+
+(def unnotified-path
+  "tests/fixtures/rmap/unknown-action/unknown-action-next.json")
+
+(def unknown-action-notice
+  (str "deliver-fixes: rm-f22a: rmap lists this controller action, "
+       "but the controller does not know it and skips it. "
+       "Read `rmap item show rm-f22a`."))
+
+(defn setup (name stop-after)
+  (let (root (str "target/knave/controller-tests/unknown-action-" name)
+        settings (assoc (default-settings (unwrap-ok (slurp unnotified-path))
+                                          (ready-list->json (vec)))
+                        :stop-after stop-after))
+    (let-try (_ (prepare-repo (as-str root))
+              _ (write-fakes (as-str root) settings))
+      (ok root))))
+
+(defn run-polling (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll") (str "0"))))
+
+(defn sequence-text (root)
+  (match (read-text (as-str (str root "/sequence")))
+    ((ok text) text)
+    ((err _) (str))))
+
+(defn notified-pass ()
+  (str (next-line)
+       "ringleader send fake-manager "
+       (with-reminder "fake-manager" unknown-action-notice)
+       "\n"
+       "rmap item notify rm-f22a --session fake-manager --notice deliver-fixes --json\n"
+       (ready-line)))
+
+(defn quiet-pass ()
+  (str (next-line) (ready-line)))
+
+(defn next-line ()
+  (str "rmap next --roadmap fake-roadmap --json\n"))
+
+(defn ready-line ()
+  (str "rmap ready --roadmap fake-roadmap --json\n"))
+
+(defn poll-limit-line ()
+  (str (next-line)
+       "ringleader send fake-manager "
+       (with-reminder "fake-manager"
+                      "next: -: `rmap next --roadmap fake-roadmap --json` exited 7: poll limit")
+       "\n"))
+
+(deftest tells-the-manager-once-and-keeps-running
+  (let (root (unwrap-ok (setup "once" 4))
+        output (unwrap-ok (run-polling root)))
+    (assert (= (exit-code output) 1))
+    (assert (= (sequence-text root)
+               (str (notified-pass)
+                    (quiet-pass)
+                    (quiet-pass)
+                    (poll-limit-line))))))
+
+(deftest logs-the-skipped-action-with-its-item-and-kind
+  (let (root (unwrap-ok (setup "log" 2))
+        output (unwrap-ok (run-polling root))
+        log (stderr-text output))
+    (assert (contains? log "rm-f22a"))
+    (assert (contains? log
+                       "deliver-fixes · unknown controller action, skipped"))
+    (assert (contains? log "message sent to fake-manager"))))

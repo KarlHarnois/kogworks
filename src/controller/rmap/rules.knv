@@ -4,8 +4,13 @@
 (use controller/rmap/fields field-error field-error->message
                             required-field)
 
-(use controller/review/review-kind review-kind
-                                   text->review-kind)
+(use controller/review/review-kind text->review-kind)
+
+(use controller/rmap/action-kind action-kind
+                                 text->action-kind)
+
+(use controller/controller-step controller-step
+                                controller-step-of)
 
 (use controller/item/item-status item-status
                                  text->item-status)
@@ -16,14 +21,15 @@
 (use controller/rmap/timestamp timestamp-seconds)
 
 (export ->item-action ->line-detail ->ready-item
-        ->roadmap-load action-kind action-kind->text actor
+        ->roadmap-load ->unstepped-action actor
         controller-actions controller-actions-skipping
-        first-dispatch first-dispatch-skipping item-action
-        item-kind item-kind-of line-detail line-notice
-        lists-action? next-action next-line
-        parse-next-response parse-ready-response ready-item
-        roadmap-load roadmap-max-active subject
-        with-unique-id)
+        controller-actor? controller-listing first-dispatch
+        first-dispatch-skipping item-action item-kind
+        item-kind-of line-detail line-notice lists-action?
+        next-action next-line parse-next-response
+        parse-ready-response ready-item roadmap-load
+        roadmap-max-active stepped-action subject
+        unstepped-action with-unique-id)
 
 (defstruct roadmap-load
   :active int
@@ -63,22 +69,22 @@
   user
   (other string))
 
+(defstruct controller-listing
+  :stepped (vec stepped-action)
+  :unstepped (vec unstepped-action))
+
+(defstruct stepped-action
+  :action item-action
+  :step controller-step)
+
 (defstruct item-action
   :item string
   :kind action-kind)
 
-(defenum action-kind
-  work
-  fix
-  dispatch
-  (review (option review-kind))
-  verify
-  merge
-  send-fixes
-  wait
-  deliver-decision
-  deliver-ruling
-  (other string))
+(defstruct unstepped-action
+  :item string
+  :title string
+  :kind action-kind)
 
 (defstruct ready-item
   :id string
@@ -107,50 +113,33 @@
   (failure string)
   done)
 
-(defenum line-step
-  (found item-action)
-  absent
-  done)
-
-(defenum controller-action-step
-  (found next-action)
-  absent
-  done)
-
 (defenum ready-item-step
   (item ready-item)
   (failure string)
   done)
-
-(defn action-kind->text (kind)
-  (match kind
-    (work (str "work"))
-    (fix (str "fix"))
-    (dispatch (str "dispatch"))
-    ((review _) (str "review"))
-    (verify (str "verify"))
-    (merge (str "merge"))
-    (send-fixes (str "send-fixes"))
-    (wait (str "wait"))
-    (deliver-decision (str "deliver-decision"))
-    (deliver-ruling (str "deliver-ruling"))
-    ((other text) (clone text))))
 
 (defn parse-next-response (document)
   (let-try (items (required-array document "next"))
     (parse-next-lines items)))
 
 (defn controller-actions-skipping (lines skipped)
-  (controller-actions (without-lines lines skipped)))
+  (clone (:stepped (controller-actions (ref (without-lines lines skipped))))))
+
+(type controller-actions
+  (fn ((ref (vec next-line)))
+    controller-listing))
 
 (defn controller-actions (lines)
-  (loop (index 0
-         actions (vec))
-    (match (line-step-at lines index)
-      ((found action)
-       (recur (inc index) (with-item-action! actions action)))
-      (absent (recur (inc index) actions))
-      (done actions))))
+  (reduce lines (->controller-listing :stepped (vec) :unstepped (vec))
+    (fn (listing line) (with-line-actions listing line))))
+
+(type controller-actor?
+  (fn ((ref (option actor))) bool))
+
+(defn controller-actor? (actor-value)
+  (match actor-value
+    ((some controller) true)
+    (_ false)))
 
 (type lists-action?
   (fn ((ref (vec next-line))
@@ -192,9 +181,7 @@
     (do (push! ids (clone id)) ids)))
 
 (defn first-dispatch (items)
-  (match (first items)
-    (none none)
-    ((some item) (some (clone item)))))
+  (map-some (first items) clone))
 
 (defn item-kind-of (text)
   (cond
@@ -203,9 +190,6 @@
     ((= text (str "design")) item-kind/design)
     ((= text (str "epic")) item-kind/epic)
     (else (item-kind/other text))))
-
-(defn with-item-action! (actions action)
-  (do (push! actions action) actions))
 
 (defn without-lines (lines skipped)
   (collect (map (filter (iter lines)
@@ -280,7 +264,7 @@
   (let-try (kind (required-text value "kind")
             count (required-count value)
             notified-at (required-notice-time value))
-    (ok (->line-notice :kind (action-kind-of kind none)
+    (ok (->line-notice :kind (text->action-kind kind none)
                        :count count
                        :notified-at notified-at))))
 
@@ -377,7 +361,7 @@
             session (optional-text value "session")
             review-kind (optional-review-kind value)
             notified-at (optional-notice-time value))
-    (ok (->next-action :kind (action-kind-of text review-kind)
+    (ok (->next-action :kind (text->action-kind text review-kind)
                        :actor actor-value
                        :session session
                        :notified-at notified-at))))
@@ -406,21 +390,6 @@
     (ok-or (map-some (timestamp-seconds (as-str text)) some)
            (str "`notified_at` is not a timestamp"))))
 
-(defn action-kind-of (text review-kind)
-  (cond
-    ((= text (str "work")) action-kind/work)
-    ((= text (str "fix")) action-kind/fix)
-    ((= text (str "dispatch")) action-kind/dispatch)
-    ((= text (str "review")) (action-kind/review review-kind))
-    ((= text (str "verify")) action-kind/verify)
-    ((= text (str "merge")) action-kind/merge)
-    ((= text (str "send-fixes")) action-kind/send-fixes)
-    ((= text (str "wait")) action-kind/wait)
-    ((= text (str "deliver-decision"))
-     action-kind/deliver-decision)
-    ((= text (str "deliver-ruling")) action-kind/deliver-ruling)
-    (else (action-kind/other text))))
-
 (defn optional-actor (value)
   (match (unwrap-or (json-field value "actor") json/null)
     (null (ok none))
@@ -435,49 +404,50 @@
     ((= text (str "user")) actor/user)
     (else (actor/other text))))
 
-(defn line-step-at (lines index)
-  (if (>= index (len lines))
-    line-step/done
-    (line-step-of (at lines index))))
+(type with-line-actions
+  (fn (controller-listing (ref next-line)) controller-listing))
 
-(type line-step-of
-  (fn ((ref next-line)) line-step))
-
-(defn line-step-of (line)
+(defn with-line-actions (listing line)
   (match (:subject line)
-    ((item id _) (item-step id (controller-action-in line)))
-    (_ line-step/absent)))
+    ((subject/item id detail)
+     (reduce (:actions line) listing
+       (fn (found action)
+         (with-listed-action found id detail action))))
+    (_ listing)))
 
-(defn item-step (id found)
-  (match found
-    ((some action)
-     (line-step/found (->item-action :item (clone id)
-                                     :kind (clone (:kind action)))))
-    (none line-step/absent)))
+(defn with-listed-action (listing id detail action)
+  (if (controller-actor? (:actor action))
+    (with-controller-action listing id detail action)
+    listing))
 
-(defn controller-action-in (line)
-  (loop (index 0)
-    (match (action-step-at line index)
-      ((found action) (some action))
-      (absent (recur (inc index)))
-      (done none))))
+(defn with-controller-action (listing id detail action)
+  (match (controller-step-of (ref (:kind action)))
+    ((some step)
+     (with-stepped listing
+                   (->stepped-action :action (->item-action :item (clone id)
+                                                            :kind (clone (:kind action)))
+                                     :step step)))
+    (none (with-unstepped listing
+                          (->unstepped-action :item (clone id)
+                                              :title (clone (:title detail))
+                                              :kind (clone (:kind action)))))))
 
-(defn action-step-at (line index)
-  (if (>= index (len (:actions line)))
-    controller-action-step/done
-    (action-step-of (at (:actions line) index))))
+(type with-stepped
+  (fn (controller-listing stepped-action) controller-listing))
 
-(defn action-step-of (action)
-  (if (controller-action? action)
-    (controller-action-step/found (clone action))
-    controller-action-step/absent))
+(defn with-stepped (listing action)
+  (if (stepped-item? (ref (:stepped listing))
+                     (ref (:item (:action action))))
+    listing
+    (do (push! (:stepped listing) action) listing)))
 
-(type controller-action?
-  (fn ((ref next-action)) bool))
+(defn stepped-item? (stepped item)
+  (any? (iter stepped)
+    (fn (listed)
+      (= (:item (:action listed)) item))))
 
-(defn controller-action? (action)
-  (and (controller-scope? (:kind action))
-       (controller-actor? (:actor action))))
+(defn with-unstepped (listing action)
+  (do (push! (:unstepped listing) action) listing))
 
 (type line-lists-action?
   (fn ((ref next-line) (ref item-action))
@@ -497,18 +467,6 @@
 (defn controller-action-of? (listed kind)
   (and (= (:kind listed) kind)
        (controller-actor? (:actor listed))))
-
-(defn controller-scope? (kind)
-  (match kind
-    ((review _) true)
-    (verify true)
-    (merge true)
-    (_ false)))
-
-(defn controller-actor? (actor-value)
-  (match actor-value
-    ((some controller) true)
-    (_ false)))
 
 (defn parse-ready-items (values)
   (loop (index 0
