@@ -1,0 +1,54 @@
+(use controller/item/item-status item-status)
+(use controller/rmap/json parse-json)
+(use controller/merge/check/merge-target-record document->merge-target)
+
+(use controller/merge/refresh/update-refusal ->update-refusal
+                                             refusal-notice-due?
+                                             update-refusal->message)
+
+(defn target (name)
+  (let (path (str "tests/fixtures/rmap/update/" name ".json"))
+    (unwrap-ok (document->merge-target (unwrap-ok (parse-json (as-str (unwrap-ok
+                                                                        (slurp path)))))))))
+
+(defn permission-refusal ()
+  (->update-refusal :base (str "main")
+                    :code 1
+                    :detail (str "GraphQL: Could not resolve head ref 'build-rm-a67d'. (repository.pullRequest.baseRef.compare)")))
+
+(deftest a-refusal-notice-is-due-on-a-merging-build-with-no-notice
+  (let (found (target "update-merging-item"))
+    (assert (= (:item-status found) item-status/merging))
+    (assert (= (:notice-kinds found) (vec)))
+    (assert (refusal-notice-due? found))))
+
+(deftest a-refusal-notice-is-not-due-twice-on-one-head
+  (assert (not (refusal-notice-due? (target "update-notified-item")))))
+
+(deftest a-refusal-notice-is-not-due-on-a-build-in-review
+  (let (found (target "update-in-review-item"))
+    (assert (= (:item-status found) item-status/in-review))
+    (assert (= (:notice-kinds found) (vec)))
+    (assert (not (refusal-notice-due? found)))))
+
+(deftest names-the-pull-request-base-and-gh-error-in-the-message
+  (let (found (target "update-merging-item"))
+    (assert (= (:id found) (str "rm-56ea")))
+    (assert (= (:pull-request found) (str "7")))
+    (assert (= (update-refusal->message found (permission-refusal))
+               (str "merge: rm-56ea: PR 7 is behind main, and `gh pr update-branch 7` exited 1:"
+                    " GraphQL: Could not resolve head ref 'build-rm-a67d'."
+                    " (repository.pullRequest.baseRef.compare)."
+                    " The controller tries the update again on each pass, and the merge timeout"
+                    " keeps running. Read `rmap item show rm-56ea`.")))))
+
+(deftest leaves-out-the-colon-when-gh-prints-no-error
+  (let (found (target "update-merging-item"))
+    (assert (= (:id found) (str "rm-56ea")))
+    (assert (= (:pull-request found) (str "7")))
+    (assert (= (update-refusal->message
+                 found
+                 (assoc (permission-refusal) :code 4 :detail (str)))
+               (str "merge: rm-56ea: PR 7 is behind main, and `gh pr update-branch 7` exited 4."
+                    " The controller tries the update again on each pass, and the merge timeout"
+                    " keeps running. Read `rmap item show rm-56ea`.")))))
