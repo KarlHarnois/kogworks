@@ -19,11 +19,14 @@
 (use controller/merge/check/merge-state-record conflicting?
                                                failed-checks)
 
-(use controller/merge/merge-retry execute-github)
+(use controller/outage/outage-failure before-change
+                                      lasting-failure)
+
+(use controller/outage/github-command execute-github
+                                      github-failure)
 
 (use controller/merge/check/merge-target ->merge-settings
                                          ledger-change-failure
-                                         merge-command-failure
                                          merge-outcome
                                          merge-settings
                                          merge-target
@@ -52,8 +55,8 @@
     (_ (first-merge repo runner settings item target))))
 
 (defn first-merge (repo runner settings item target)
-  (let-try (_ (preflight repo settings item)
-            state (read-merge-state repo settings item target))
+  (let-try (_ (before-change "merge" (preflight repo item))
+            state (before-change "merge" (read-merge-state repo item target)))
     (if (conflicting? state)
       (map-ok (resolve-conflict repo runner settings item target state)
         (fn (back) (merge-outcome/conflicted back)))
@@ -69,17 +72,17 @@
   (map-ok (advance-item repo item)
     (fn (_) merge-outcome/started)))
 
-(defn preflight (repo settings item)
-  (let-try (slug (repo-slug repo settings item))
-    (required-status-checked repo settings item slug)))
+(defn preflight (repo item)
+  (let-try (slug (repo-slug repo item))
+    (required-status-checked repo item slug)))
 
-(defn repo-slug (repo settings item)
+(defn repo-slug (repo item)
   (let (command (repo-view-command))
-    (let (outcome (execute-github repo command
-                                  (:retry-delay-seconds settings)))
+    (let (outcome (execute-github repo command))
       (if (successful? outcome)
-        (slug-from-text item (trim (:stdout outcome)))
-        (err (merge-command-failure item command outcome))))))
+        (map-err (slug-from-text item (trim (:stdout outcome)))
+                 lasting-failure)
+        (err (github-failure item command outcome))))))
 
 (defn slug-from-text (item text)
   (if (empty? text)
@@ -87,14 +90,14 @@
                                  (str "the repository slug is empty")))
     (ok (str text))))
 
-(defn required-status-checked (repo settings item slug)
+(defn required-status-checked (repo item slug)
   (let (command (required-checks-command slug))
-    (let (outcome (execute-github repo command
-                                  (:retry-delay-seconds settings)))
+    (let (outcome (execute-github repo command))
       (if (successful? outcome)
-        (checked-required-count item command
-                                (trim (:stdout outcome)))
-        (err (merge-command-failure item command outcome))))))
+        (map-err (checked-required-count item command
+                                         (trim (:stdout outcome)))
+                 lasting-failure)
+        (err (github-failure item command outcome))))))
 
 (defn checked-required-count (item command text)
   (match (the (result int parse-int-error) (parse text))

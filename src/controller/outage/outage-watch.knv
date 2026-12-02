@@ -1,0 +1,131 @@
+(module
+  "Remembers when each build first failed with a GitHub outage, and stops the controller once an outage outlasts the network patience.")
+
+(use controller/failure/failure ->action-failure
+                                command-effect
+                                controller-error)
+
+(use controller/outage/github-outage action-outage)
+
+(export ->outage-clock fresh-outage-memory outage-clock
+        outage-memory outage-memory-after-pass
+        outage-verdict watch-outages)
+
+(defstruct outage-verdict
+  :remembered outage-memory
+  :stop (option controller-error))
+
+(defstruct outage-memory
+  :earlier (vec outage-start)
+  :current (vec outage-start))
+
+(defstruct outage-start
+  :item string
+  :since int)
+
+(defstruct outage-clock
+  :now int
+  :patience int)
+
+(defn fresh-outage-memory ()
+  (->outage-memory :earlier (vec) :current (vec)))
+
+(defn outage-memory-after-pass (memory)
+  (->outage-memory :earlier (clone (:current memory))
+                   :current (vec)))
+
+(type watch-outages
+  (fn ((ref outage-memory)
+       (ref outage-clock)
+       (ref (vec action-outage)))
+    outage-verdict))
+
+(defn watch-outages (memory clock outages)
+  (let (remembered (reduce outages (clone memory)
+                     (fn (seen outage)
+                       (with-outage seen (:now clock) outage))))
+    (->outage-verdict :stop (first-lasting (ref remembered) clock outages)
+                      :remembered remembered)))
+
+(type with-outage
+  (fn (outage-memory int (ref action-outage)) outage-memory))
+
+(defn with-outage (memory now outage)
+  (match (since-of (:current memory)
+                   (:item (:outage outage)))
+    ((some _) memory)
+    (none (let (since (unwrap-or (since-of (:earlier memory)
+                                           (:item (:outage outage)))
+                                 now))
+            (with-start memory
+                        (->outage-start :item (clone (:item (:outage outage)))
+                                        :since since))))))
+
+(type with-start
+  (fn (outage-memory outage-start) outage-memory))
+
+(defn with-start (memory start)
+  (let (current (clone (:current memory)))
+    (push! current start)
+    (assoc memory :current current)))
+
+(type since-of
+  (fn ((ref (vec outage-start)) (ref string))
+    (option int)))
+
+(defn since-of (starts item)
+  (map-some (find starts
+              (fn (start) (= (:item start) item)))
+            (fn (start) (:since start))))
+
+(type first-lasting
+  (fn ((ref outage-memory)
+       (ref outage-clock)
+       (ref (vec action-outage)))
+    (option controller-error)))
+
+(defn first-lasting (memory clock outages)
+  (reduce outages none
+    (fn (found outage)
+      (or-lasting found (:current memory) clock outage))))
+
+(type or-lasting
+  (fn ((option controller-error)
+       (ref (vec outage-start))
+       (ref outage-clock)
+       (ref action-outage))
+    (option controller-error)))
+
+(defn or-lasting (found starts clock outage)
+  (match found
+    ((some _) found)
+    (none (lasting-error starts clock outage))))
+
+(type lasting-error
+  (fn ((ref (vec outage-start))
+       (ref outage-clock)
+       (ref action-outage))
+    (option controller-error)))
+
+(defn lasting-error (starts clock outage)
+  (let (retried (- (:now clock)
+                   (unwrap-or (since-of starts (:item (:outage outage)))
+                              (:now clock))))
+    (if (> retried (:patience clock))
+      (some (outage->error outage retried))
+      none)))
+
+(type outage->error
+  (fn ((ref action-outage) int) controller-error))
+
+(defn outage->error (found retried)
+  (let (outage (:outage found))
+    (controller-error/command-failed
+      (->action-failure
+        :effect command-effect/no-ledger-change
+        :action (clone (:action found))
+        :item (some (clone (:item outage)))
+        :command (clone (:command outage))
+        :code (:code outage)
+        :detail (str (:detail outage) " (retried for " retried " seconds)")
+        :rmap-error none))))

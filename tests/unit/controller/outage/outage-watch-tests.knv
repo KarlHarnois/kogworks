@@ -1,0 +1,80 @@
+(use controller/failure/failure ->action-failure
+                                command-effect
+                                controller-error)
+
+(use controller/outage/outage-watch ->outage-clock
+                                    fresh-outage-memory
+                                    outage-memory-after-pass
+                                    watch-outages)
+
+(use support/factories/failures a-github-outage
+                                an-action-outage)
+
+(def patience 600)
+
+(defn next-pass-failing-at (memory now)
+  (outage-memory-after-pass (memory-failing-at memory now)))
+
+(defn memory-failing-at (memory now)
+  (clone (:remembered (watch-outages (ref memory)
+                                     (ref (clock-at now))
+                                     (ref (vec (merge-outage)))))))
+
+(defn stop-at (memory now)
+  (clone (:stop (watch-outages (ref memory)
+                               (ref (clock-at now))
+                               (ref (vec (merge-outage)))))))
+
+(defn clock-at (now)
+  (->outage-clock :now now :patience patience))
+
+(defn merge-outage ()
+  (assoc (an-action-outage)
+         :action (str "merge")
+         :outage (assoc (a-github-outage)
+                        :item (str "rm-0009")
+                        :command (str "gh pr merge 12 --merge")
+                        :code 1
+                        :detail (str "net/http: TLS handshake timeout"))))
+
+(defn retried-error (seconds)
+  (controller-error/command-failed (->action-failure
+                                     :effect command-effect/no-ledger-change
+                                     :action (str "merge")
+                                     :item (some (str "rm-0009"))
+                                     :command (str "gh pr merge 12 --merge")
+                                     :code 1
+                                     :detail (str "net/http: TLS handshake timeout (retried for "
+                                                  seconds
+                                                  " seconds)")
+                                     :rmap-error none)))
+
+(deftest keeps-running-at-the-first-outage
+  (assert (= (stop-at (fresh-outage-memory) 0) none)))
+
+(deftest keeps-running-while-the-outage-lasts-the-patience
+  (let (memory (next-pass-failing-at (fresh-outage-memory) 0))
+    (assert (= (stop-at memory patience) none))))
+
+(deftest stops-once-the-outage-outlasts-the-patience
+  (let (memory (next-pass-failing-at (fresh-outage-memory) 10))
+    (assert (= (stop-at memory 611)
+               (some (retried-error 601))))))
+
+(deftest counts-from-the-first-failure-across-passes
+  (let (memory (-> (fresh-outage-memory)
+                   (next-pass-failing-at 0)
+                   (next-pass-failing-at 300)))
+    (assert (= (stop-at memory 601)
+               (some (retried-error 601))))))
+
+(deftest keeps-the-first-failure-time-within-one-pass
+  (let (memory (memory-failing-at (fresh-outage-memory) 0))
+    (assert (= (stop-at memory 601)
+               (some (retried-error 601))))))
+
+(deftest forgets-an-outage-after-a-pass-without-it
+  (let (memory (-> (fresh-outage-memory)
+                   (next-pass-failing-at 0)
+                   (outage-memory-after-pass)))
+    (assert (= (stop-at memory 700) none))))
