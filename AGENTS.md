@@ -79,7 +79,7 @@ knave test
 
 ## Tests
 
-**Put the unit tests of `src/<path>/<name>.knv` in `tests/unit/<path>/<name>-tests.knv`.** A unit test checks the behavior of its file's module and MAY import other modules to build its input. Put a test that runs the built program in `tests/e2e/`, a check of the repository in `tests/repo/`, and test data in `tests/fixtures/`.
+**Put the unit tests of `src/<path>/<name>.knv` in `tests/unit/<path>/<name>-tests.knv`.** A unit test checks the behavior of its file's module and MAY import other modules to build its input. Put a test that runs the built program in `tests/e2e/`. Put a check of the repository in `tests/repo/`. Put test data in `tests/fixtures/`.
 
 **A test factory is a function in `tests/support/factories/` that returns one record or one rmap JSON document with default values.**
 
