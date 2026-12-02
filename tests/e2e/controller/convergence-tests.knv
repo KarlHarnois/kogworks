@@ -1,8 +1,11 @@
 (use support/parallel parallel-map)
 
-(use support/fixtures/convergence-fixture ->world cap-state
+(use support/fixtures/convergence-fixture ->listed-session
+                                          ->world cap-state
                                           final-state
                                           fixture-error
+                                          keep-clock
+                                          listed-state
                                           merge-clock
                                           pass-end
                                           prepare-world
@@ -16,53 +19,75 @@
                                           stage world)
 
 (def actions
-  (vec (->convergence-case :action (str "the start steps")
-                           :world (->world
-                                    :stage stage/empty
-                                    :cap cap-state/uncapped
-                                    :runner (vec)
-                                    :pull-request pull-request-state/clean
-                                    :roles review-roles/behavior-only
-                                    :merge-clock merge-clock/within-timeout))
-       (->convergence-case :action (str "dispatching a build")
-                           :world (started-world stage/open-build
-                                                 (vec (clone manager))))
-       (->convergence-case :action (str "dispatching a research item")
-                           :world (started-world stage/open-research
-                                                 (vec (clone manager))))
-       (->convergence-case :action (str "dispatching a design item")
-                           :world (started-world stage/open-design
-                                                 (vec (clone manager))))
-       (->convergence-case :action (str "starting a reviewer")
-                           :world (started-world stage/in-review
-                                                 (vec (clone manager)
-                                                      (clone build-session))))
-       (->convergence-case :action (str "starting a design reviewer")
-                           :world (design-world stage/behavior-approved
-                                                pull-request-state/clean))
-       (->convergence-case :action (str "merging")
-                           :world (design-world stage/approved
-                                                pull-request-state/clean))
-       (->convergence-case :action (str "sending a build back for fixes")
-                           :world (design-world stage/merging
-                                                pull-request-state/conflicting))
-       (->convergence-case :action (str "updating a branch behind its base")
-                           :world (design-world stage/merging
-                                                pull-request-state/behind))
-       (->convergence-case :action (str "telling the manager about a refused branch update")
-                           :world (design-world stage/merging
-                                                pull-request-state/refused))
-       (->convergence-case
-         :action (str "sending a timed-out build back to fixing")
-         :world (assoc (design-world stage/merging pull-request-state/clean)
-                       :merge-clock merge-clock/past-timeout))
-       (->convergence-case :action (str "closing a merged build")
-                           :world (design-world stage/merging
-                                                pull-request-state/merged))))
+  (vec
+    (->convergence-case :action (str "the start steps")
+                        :world (->world :stage stage/empty
+                                        :cap cap-state/uncapped
+                                        :runner (vec)
+                                        :pull-request pull-request-state/clean
+                                        :roles review-roles/behavior-only
+                                        :merge-clock merge-clock/within-timeout
+                                        :keep-clock keep-clock/within-keep))
+    (->convergence-case :action (str "dispatching a build")
+                        :world (started-world stage/open-build
+                                              (vec (working manager))))
+    (->convergence-case :action (str "dispatching a research item")
+                        :world (started-world stage/open-research
+                                              (vec (working manager))))
+    (->convergence-case :action (str "dispatching a design item")
+                        :world (started-world stage/open-design
+                                              (vec (working manager))))
+    (->convergence-case :action (str "starting a reviewer")
+                        :world (started-world stage/in-review
+                                              (vec (working manager)
+                                                   (working build-session))))
+    (->convergence-case :action (str "starting a design reviewer")
+                        :world (design-world stage/behavior-approved
+                                             pull-request-state/clean))
+    (->convergence-case :action (str "merging")
+                        :world (design-world stage/approved
+                                             pull-request-state/clean))
+    (->convergence-case :action (str "sending a build back for fixes")
+                        :world (design-world stage/merging
+                                             pull-request-state/conflicting))
+    (->convergence-case :action (str "updating a branch behind its base")
+                        :world (design-world stage/merging
+                                             pull-request-state/behind))
+    (->convergence-case :action (str "telling the manager about a refused branch update")
+                        :world (design-world stage/merging
+                                             pull-request-state/refused))
+    (->convergence-case :action (str "sending a timed-out build back to fixing")
+                        :world (assoc (design-world stage/merging
+                                                    pull-request-state/clean)
+                                      :merge-clock merge-clock/past-timeout))
+    (->convergence-case :action (str "closing a merged build")
+                        :world (design-world stage/merging
+                                             pull-request-state/merged))
+    (->convergence-case :action (str "deleting the ended sessions of a merged build")
+                        :world (assoc (design-world stage/merged
+                                                    pull-request-state/merged)
+                                      :runner (vec (working manager)
+                                                   (working build-session)
+                                                   (working review-session)
+                                                   (working design-session))
+                                      :keep-clock keep-clock/past-keep))
+    (->convergence-case :action (str "restarting an exited worker")
+                        :world (started-world stage/dispatched-build
+                                              (vec (working manager)
+                                                   (exited build-session))))
+    (->convergence-case :action (str "restarting an exited reviewer")
+                        :world (started-world stage/review-live
+                                              (vec (working manager)
+                                                   (working build-session)
+                                                   (exited review-session))))))
 
 (def manager (str "fake-manager"))
 
 (def build-session (str "build-rm-0001"))
+
+(def review-session (str "review-rm-0001-abcdef0"))
+
+(def design-session (str "design-rm-0001-abcdef0"))
 
 (def max-passes 8)
 
@@ -321,15 +346,25 @@
            :runner runner
            :pull-request pull-request-state/clean
            :roles review-roles/behavior-only
-           :merge-clock merge-clock/within-timeout))
+           :merge-clock merge-clock/within-timeout
+           :keep-clock keep-clock/within-keep))
 
 (defn design-world (stage pull-request)
   (->world :stage stage
            :cap cap-state/capped
-           :runner (vec (clone manager) (clone build-session))
+           :runner (vec (working manager) (working build-session))
            :pull-request pull-request
            :roles review-roles/with-design
-           :merge-clock merge-clock/within-timeout))
+           :merge-clock merge-clock/within-timeout
+           :keep-clock keep-clock/within-keep))
+
+(defn working (name)
+  (->listed-session :name (clone name)
+                    :state listed-state/working))
+
+(defn exited (name)
+  (->listed-session :name (clone name)
+                    :state listed-state/exited))
 
 (deftest every-stop-point-of-every-action-converges
   (assert (= (all-failures) (vec))))
