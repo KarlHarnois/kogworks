@@ -4,38 +4,39 @@
 (use controller/process ->command command-detail execute
                         successful?)
 
-(use controller/cleanup/worktree-check ->merge-trees
+(use controller/session/worktree/check ->merge-trees
                                        ->worktree-work
-                                       check-of merge-trees
+                                       merge-trees
+                                       parents-merge
                                        unpushed-commit
-                                       worktree-check
-                                       worktree-error)
+                                       worktree-error
+                                       worktree-work)
 
-(export check-worktree)
+(export read-worktree)
 
 (def merge-parent-count 2)
 
 (def conflict-exit-code 1)
 
-(type check-worktree
+(defstruct listed-commit
+  :id string
+  :parents (vec string))
+
+(type read-worktree
   (fn ((ref str) (option string))
-    worktree-check))
+    (result worktree-work worktree-error)))
 
-(defn check-worktree (repo worktree)
+(defn read-worktree (repo worktree)
   (match worktree
-    ((some path) (checked-worktree repo path))
-    (none (worktree-check/unchecked worktree-error/unlisted))))
-
-(defn checked-worktree (repo path)
-  (match (worktree-work-of repo path)
-    ((ok work) (check-of path work))
-    ((err reason) (worktree-check/unchecked reason))))
+    ((some path) (worktree-work-of repo path))
+    (none (err worktree-error/unlisted))))
 
 (defn worktree-work-of (repo path)
   (let-try (status (git-output repo (status-command path))
             missing (git-output repo (unpushed-command path))
             unpushed (unpushed-commits repo path (as-str missing)))
-    (ok (->worktree-work :uncommitted (len (collect (lines (as-str status))))
+    (ok (->worktree-work :path (clone path)
+                         :uncommitted (len (collect (lines (as-str status))))
                          :unpushed unpushed))))
 
 (type unpushed-commits
@@ -56,43 +57,48 @@
     (result (vec unpushed-commit) worktree-error)))
 
 (defn with-commit (repo path commits line)
-  (let-try (commit (unpushed-commit-of repo path (commit-ids line)))
+  (let-try (commit (unpushed-commit-of repo path (line->listed-commit line)))
     (let (all commits)
       (push! all commit)
       (ok all))))
 
-(defn commit-ids (line)
-  (collect (map (split (trim line) " ")
-             (fn (id) (str id)))))
+(defn line->listed-commit (line)
+  (let (ids (collect (map (split (trim line) " ")
+                       (fn (id) (str id)))))
+    (->listed-commit :id (clone (at ids 0))
+                     :parents (collect (map (range 1 (len ids))
+                                         (fn (index)
+                                           (clone (at ids index))))))))
 
 (type unpushed-commit-of
-  (fn ((ref str) (ref string) (vec string))
+  (fn ((ref str) (ref string) listed-commit)
     (result unpushed-commit worktree-error)))
 
-(defn unpushed-commit-of (repo path ids)
-  (if (= (len ids) (inc merge-parent-count))
-    (map-ok (merge-trees-of repo path ids)
+(defn unpushed-commit-of (repo path listed)
+  (if (= (len (:parents listed)) merge-parent-count)
+    (map-ok (merge-trees-of repo path listed)
       (fn (trees) (unpushed-commit/two-parent-merge trees)))
-    (ok unpushed-commit/non-merge)))
+    (ok unpushed-commit/other-commit)))
 
 (type merge-trees-of
-  (fn ((ref str) (ref string) (vec string))
+  (fn ((ref str) (ref string) listed-commit)
     (result merge-trees worktree-error)))
 
-(defn merge-trees-of (repo path ids)
-  (let-try (tree (git-output repo (tree-command path (at ids 0)))
-            clean-merge-tree (merged-parents-tree
-                               repo
-                               (merge-tree-command path (at ids 1) (at ids 2))))
+(defn merge-trees-of (repo path listed)
+  (let-try (tree (git-output repo (tree-command path (:id listed)))
+            parents-merge (merged-parents
+                            repo
+                            (merge-tree-command path (:parents listed))))
     (ok (->merge-trees :tree (first-line (as-str tree))
-                       :clean-merge-tree clean-merge-tree))))
+                       :parents-merge parents-merge))))
 
-(defn merged-parents-tree (repo command)
+(defn merged-parents (repo command)
   (let (outcome (execute repo (clone command)))
     (cond
       ((successful? outcome)
-       (ok (some (first-line (as-str (:stdout outcome))))))
-      ((= (:code outcome) conflict-exit-code) (ok none))
+       (ok (parents-merge/clean (first-line (as-str (:stdout outcome))))))
+      ((= (:code outcome) conflict-exit-code)
+       (ok parents-merge/conflicted))
       (else (err (git-failure command outcome))))))
 
 (defn first-line (text)
@@ -126,12 +132,12 @@
   (git-command path
                (vec (str "rev-parse") (str commit "^{tree}"))))
 
-(defn merge-tree-command (path ours theirs)
-  (git-command path
-               (vec (str "merge-tree")
-                    (str "--write-tree")
-                    (clone ours)
-                    (clone theirs))))
+(defn merge-tree-command (path parents)
+  (let (args (vec (str "merge-tree") (str "--write-tree")))
+    (for-each (iter parents)
+      (fn (parent)
+        (push! args (clone parent))))
+    (git-command path args)))
 
 (defn git-command (path args)
   (let (all (vec (str "-C") (clone path)))
