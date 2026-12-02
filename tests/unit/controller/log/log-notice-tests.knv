@@ -1,0 +1,155 @@
+(use controller/item/item-status item-status)
+
+(use controller/log/log notice-wait send-outcome stage-state
+                        sub-line track)
+
+(use controller/log/log-notice ->waiting-notice notice-line
+                               notice-source)
+
+(use controller/manager/notice owner)
+(use controller/rmap/rules action-kind item-kind)
+
+(defn build-track-of (status kind)
+  (clone (:track (notice-line (str "04:12:03") (build-notice status kind)))))
+
+(defn build-notice (status kind)
+  (->waiting-notice :id (str "rm-1")
+                    :title (str "Build it")
+                    :show-command (str "rmap item show rm-1")
+                    :source (notice-source/item item-kind/build status kind)
+                    :owner owner/manager
+                    :manager (str "kw-manager")
+                    :send send-outcome/sent
+                    :wait notice-wait/first
+                    :record-failure none))
+
+(defn decision-line (owner)
+  (notice-line (str "04:12:03") (decision-notice owner)))
+
+(defn decision-notice (owner)
+  (->waiting-notice :id (str "rm-d1")
+                    :title (str "Pick one")
+                    :show-command (str "rmap decision show rm-d1")
+                    :source notice-source/decision
+                    :owner owner
+                    :manager (str "kw-manager")
+                    :send send-outcome/sent
+                    :wait notice-wait/first
+                    :record-failure none))
+
+(defn user-notice ()
+  (assoc (build-notice item-status/dispatched action-kind/work)
+         :owner owner/user))
+
+(defn repeat-of (notice)
+  (assoc notice :wait (notice-wait/repeated 2)))
+
+(defn undelivered (notice)
+  (assoc notice
+         :send (send-outcome/failed (str "not at its prompt"))))
+
+(defn sub-lines-of (notice)
+  (clone (:sub-lines (notice-line (str "04:27:03") notice))))
+
+(deftest a-dispatched-build-shows-the-build-active
+  (assert (= (build-track-of item-status/dispatched action-kind/work)
+             (track/build-track stage-state/active
+                                stage-state/waiting
+                                stage-state/waiting))))
+
+(deftest a-build-in-review-shows-the-review-active
+  (assert (= (build-track-of item-status/in-review action-kind/verify)
+             (track/build-track stage-state/done
+                                stage-state/active
+                                stage-state/waiting))))
+
+(deftest a-build-in-review-with-send-fixes-shows-the-review-sent-back
+  (assert (= (build-track-of item-status/in-review
+                             action-kind/send-fixes)
+             (track/build-track stage-state/done
+                                stage-state/sent-back
+                                stage-state/waiting))))
+
+(deftest a-fixing-build-shows-the-build-active-and-the-review-sent-back
+  (assert (= (build-track-of item-status/fixing action-kind/work)
+             (track/build-track stage-state/active
+                                stage-state/sent-back
+                                stage-state/waiting))))
+
+(deftest a-merging-build-shows-the-merge-active
+  (assert (= (build-track-of item-status/merging action-kind/merge)
+             (track/build-track stage-state/done
+                                stage-state/done
+                                stage-state/active))))
+
+(deftest an-open-build-shows-no-stage-reached
+  (assert (= (build-track-of item-status/open action-kind/work)
+             (track/build-track stage-state/waiting
+                                stage-state/waiting
+                                stage-state/waiting))))
+
+(deftest a-manager-notice-names-the-action-and-the-manager
+  (assert (= (:sub-lines (notice-line (str "04:12:03")
+                                      (build-notice item-status/in-review
+                                                    action-kind/send-fixes)))
+             (vec (sub-line/asked-manager (str "send fixes")
+                                          (str "kw-manager")
+                                          send-outcome/sent
+                                          notice-wait/first)))))
+
+(deftest a-user-notice-gives-the-item-show-command
+  (assert (= (:sub-lines (notice-line (str "04:12:03") (user-notice)))
+             (vec (sub-line/asked-user (str "rmap item show rm-1")
+                                       notice-wait/first)))))
+
+(deftest a-decision-notice-shows-the-decision-id-and-title
+  (let (line (decision-line owner/manager))
+    (assert (= (:id line) (str "rm-d1")))
+    (assert (= (:title line) (str "Pick one")))))
+
+(deftest a-decision-the-manager-must-raise-shows-raise-active
+  (assert (= (:track (decision-line owner/manager))
+             (track/raise-decide-track stage-state/active
+                                       stage-state/waiting))))
+
+(deftest a-decision-the-user-must-settle-shows-decide-active
+  (assert (= (:track (decision-line owner/user))
+             (track/raise-decide-track stage-state/done
+                                       stage-state/active))))
+
+(deftest a-manager-notice-for-a-decision-says-raise
+  (assert (= (:sub-lines (decision-line owner/manager))
+             (vec (sub-line/asked-manager (str "raise")
+                                          (str "kw-manager")
+                                          send-outcome/sent
+                                          notice-wait/first)))))
+
+(deftest a-user-notice-for-a-decision-gives-the-decision-show-command
+  (assert (= (:sub-lines (decision-line owner/user))
+             (vec (sub-line/asked-user (str "rmap decision show rm-d1")
+                                       notice-wait/first)))))
+
+(deftest a-repeated-manager-notice-gives-the-wait-and-the-send
+  (assert (= (sub-lines-of (repeat-of (build-notice item-status/in-review
+                                                    action-kind/send-fixes)))
+             (vec (sub-line/asked-manager (str "send fixes")
+                                          (str "kw-manager")
+                                          send-outcome/sent
+                                          (notice-wait/repeated 2))))))
+
+(deftest a-repeated-user-notice-gives-the-command-and-the-wait
+  (assert (= (sub-lines-of (repeat-of (user-notice)))
+             (vec (sub-line/asked-user (str "rmap item show rm-1")
+                                       (notice-wait/repeated 2))))))
+
+(deftest an-undelivered-user-notice-adds-a-manager-sub-line
+  (assert (= (sub-lines-of (undelivered (user-notice)))
+             (vec (sub-line/asked-user (str "rmap item show rm-1")
+                                       notice-wait/first)
+                  (sub-line/undelivered (str "kw-manager"))))))
+
+(deftest a-skipped-user-notice-adds-a-manager-sub-line
+  (assert (= (sub-lines-of (assoc (user-notice) :send send-outcome/skipped))
+             (vec (sub-line/asked-user (str "rmap item show rm-1")
+                                       notice-wait/first)
+                  (sub-line/undelivered (str "kw-manager"))))))

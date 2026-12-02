@@ -1,0 +1,105 @@
+(module
+  "Starts the manager session when no session has the name the manager role gives it.")
+
+(use controller/worker/brief ->manager-values fill-brief
+                             manager-brief)
+
+(use controller/worker/brief-save save-rendered-brief)
+
+(use controller/failure/failure ->action-failure
+                                ->session-start-failure
+                                command-effect
+                                controller-error
+                                runner-failure)
+
+(use controller/process command-detail execute join-path
+                        successful?)
+
+(use controller/runner/runner ->main-checkout-request
+                              runner-request)
+
+(use controller/runner/runner-adapter command-for
+                                      message-command
+                                      runner-error->message
+                                      sessions-from-output)
+
+(export ensure-manager manager-start-request
+        session-listed?)
+
+(def start-action (str "start manager"))
+
+(defn ensure-manager (repo config)
+  (start-when-missing repo config (:manager-role config)))
+
+(defn session-listed? (sessions name)
+  (any? sessions
+    (fn (session)
+      (= (str session) (str name)))))
+
+(defn manager-start-request (repo config role prompt)
+  (->main-checkout-request :session (clone (:manager config))
+                           :agent (clone (:agent role))
+                           :repo (str repo)
+                           :prompt (str prompt)))
+
+(defn start-when-missing (repo config role)
+  (let-try (sessions (read-sessions repo config))
+    (if (session-listed? sessions (:manager config))
+      (ok (do))
+      (start-manager repo config role))))
+
+(defn read-sessions (repo config)
+  (let-try (command (runner-command config runner-request/list-sessions))
+    (let (outcome (execute repo command))
+      (if (successful? outcome)
+        (sessions-from command (:stdout outcome))
+        (err (controller-error/command-failed (manager-failure command
+                                                               (:code outcome)
+                                                               (command-detail
+                                                                 outcome))))))))
+
+(defn sessions-from (command text)
+  (map-err (sessions-from-output (as-str text))
+    (fn (failure)
+      (controller-error/command-failed
+        (manager-failure command 0 (runner-error->message failure))))))
+
+(defn start-manager (repo config role)
+  (let-try (prompt (fill-manager-brief repo config role)
+            command (runner-command config
+                                    (runner-request/start-in-main-checkout
+                                      (manager-start-request
+                                        repo config role
+                                        (as-str prompt)))))
+    (let (outcome (execute repo command))
+      (if (successful? outcome)
+        (ok (do))
+        (err (controller-error/start-failed
+               (->session-start-failure
+                 :failure (manager-failure command
+                                           (:code outcome)
+                                           (command-detail outcome))
+                 :session (clone (:manager config)))))))))
+
+(defn runner-command (config request)
+  (map-err (command-for (:runner config) request)
+           runner-failure))
+
+(defn fill-manager-brief (repo config role)
+  (let (path (join-path repo (as-str (:brief role)))
+        values (->manager-values :roadmap (clone (:roadmap config))
+                                 :session (clone (:manager config))
+                                 :message-session (message-command (:runner
+                                                                     config)
+                                                                   (str "<build session>"))))
+    (let-try (brief (fill-brief (as-str path) (manager-brief values)))
+      (save-rendered-brief repo (as-str (:manager config)) brief))))
+
+(defn manager-failure (command code detail)
+  (->action-failure :effect command-effect/no-ledger-change
+                    :action (clone start-action)
+                    :item none
+                    :command (clone (:label command))
+                    :code code
+                    :detail detail
+                    :rmap-error none))

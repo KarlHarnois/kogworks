@@ -1,0 +1,147 @@
+(use support/fixtures/carry-fixture head-fixture
+                                    replace-text)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         write-fakes
+                                         write-text)
+
+(use support/fixtures/git-fixture build-merge-repo
+                                  merge-scenario
+                                  set-default-branch)
+
+(def moved-item (str "rm-c84f"))
+
+(def moved-pr (str "7"))
+
+(def fixture-view-head
+  (str "c22a04573809a42cc7b28808791fd02a03738654"))
+
+(defstruct moved-repo
+  :root string
+  :approved string
+  :merged string)
+
+(defn setup-moved (name scenario)
+  (let (root (str "target/knave/controller-tests/moved-merge-" name))
+    (let-try (_ (prepare-repo (as-str root))
+              heads (build-merge-repo (clone root) scenario))
+      (write-moved-fakes (->moved-repo :root root
+                                       :approved (clone (:approved heads))
+                                       :merged (clone (:merged heads)))))))
+
+(defn write-moved-fakes (repo)
+  (let-try (_ (write-fakes (as-str (:root repo))
+                           (merging-settings (ref repo)))
+            _ (write-fixture (ref repo)
+                             (str "item-" moved-item ".json")
+                             "rmap/moved/moved-merging-item")
+            _ (write-view (ref repo)))
+    (ok repo)))
+
+(defn merging-settings (repo)
+  (assoc (default-settings (fixture repo "rmap/moved/moved-merging-next")
+                           (str "{\"ready\":[]}"))
+         :items-json (fixture repo "rmap/moved/moved-merging-items")
+         :slug (str "fake-owner/fake-repo")
+         :required-checks (str "1")))
+
+(defn write-view (repo)
+  (write-text (as-str (str (:root repo) "/view-" moved-pr ".json"))
+              (as-str (replace-text (fixture repo "gh/pr-view-113-mergeable")
+                                    fixture-view-head
+                                    (:merged repo)))))
+
+(defn carry-to-merge (repo)
+  (let-try (_ (write-fixture repo
+                             (str "item-" moved-item ".json")
+                             "rmap/moved/moved-carried-item")
+            _ (write-fixture repo
+                             (str "item-" moved-item "-after-advance.json")
+                             "rmap/moved/moved-carried-merging-item")
+            _ (write-fixture repo "next.json"
+                             "rmap/moved/moved-carried-next")
+            _ (write-fixture repo "items.json"
+                             "rmap/moved/moved-carried-items"))
+    (write-fixture repo "items-after-advance.json"
+                   "rmap/moved/moved-carried-merging-items")))
+
+(defn write-fixture (repo name fixture-name)
+  (write-text (as-str (str (:root repo) "/" name))
+              (as-str (fixture repo fixture-name))))
+
+(defn fixture (repo name)
+  (head-fixture name (:approved repo) (:merged repo)))
+
+(defn run-once (repo)
+  (run-controller (as-str (str (:root repo) "/bin"))
+                  (as-str (str (:root repo) "/repo"))
+                  (vec (str "--once")
+                       (str "--merge-retry-delay")
+                       (str "0"))))
+
+(defn has-line? (repo line)
+  (contains? (as-str (sequence-text repo))
+             (as-str line)))
+
+(defn sequence-text (repo)
+  (unwrap-ok (read-text (as-str (str (:root repo) "/sequence")))))
+
+(defn head-line (repo)
+  (str "rmap pr head " moved-item " " (:merged repo) "\n"))
+
+(defn carry-line (repo)
+  (str "rmap pr carry " moved-item " --from "
+       (:approved repo)
+       " --to "
+       (:merged repo)
+       " --reason the head only merges main cleanly into the approved head\n"))
+
+(defn advance-line ()
+  (str "rmap item advance " moved-item " merging\n"))
+
+(deftest carries-a-moved-merging-head-that-only-merges-the-base
+  (let (repo (unwrap-ok (setup-moved "clean" merge-scenario/clean-merge))
+        output (unwrap-ok (run-once repo)))
+    (assert (= (exit-code output) 0))
+    (assert (has-line? repo (head-line repo)))
+    (assert (has-line? repo (carry-line repo)))
+    (assert (not (has-line? repo (str "rmap review start"))))))
+
+(deftest carries-against-the-pull-request-base-not-the-default-branch
+  (let (repo (unwrap-ok (setup-moved "other-default"
+                                     merge-scenario/clean-merge))
+        _ (unwrap-ok (set-default-branch (clone (:root repo))
+                                         (str "trunk")))
+        output (unwrap-ok (run-once repo)))
+    (assert (= (exit-code output) 0))
+    (assert (has-line? repo (head-line repo)))
+    (assert (has-line? repo (carry-line repo)))))
+
+(deftest merges-a-carried-head-with-no-new-review
+  (let (repo (unwrap-ok (setup-moved "merge" merge-scenario/clean-merge))
+        _ (unwrap-ok (run-once repo))
+        _ (unwrap-ok (carry-to-merge repo))
+        output (unwrap-ok (run-once repo)))
+    (assert (= (exit-code output) 0))
+    (assert (has-line? repo (advance-line)))
+    (assert (not (has-line? repo (str "rmap review start"))))))
+
+(deftest records-a-moved-merging-head-with-more-than-a-merge
+  (let (repo (unwrap-ok (setup-moved "extra"
+                                     merge-scenario/merge-with-extra-commit))
+        output (unwrap-ok (run-once repo)))
+    (assert (= (exit-code output) 0))
+    (assert (has-line? repo (head-line repo)))
+    (assert (not (has-line? repo (str "rmap pr carry"))))))
+
+(deftest records-a-moved-merging-head-with-a-resolved-conflict
+  (let (repo (unwrap-ok (setup-moved "conflict"
+                                     merge-scenario/resolved-conflict))
+        output (unwrap-ok (run-once repo)))
+    (assert (= (exit-code output) 0))
+    (assert (has-line? repo (head-line repo)))
+    (assert (not (has-line? repo (str "rmap pr carry"))))))

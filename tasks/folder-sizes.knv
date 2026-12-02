@@ -1,0 +1,87 @@
+(module
+  "Fails when a folder of the repository holds more than 15 .knv files directly, so each folder keeps to one concept.")
+
+(use folder-size ->folder-settings folder-count
+                 folder-count->message folder-counts
+                 folder-settings oversized text->exceptions)
+
+(def repository-root ".")
+
+(deftask check-folder-sizes ()
+  "Fails when a folder holds more than 15 .knv files directly, outside the folders that tasks/folder-size-exceptions.txt lists."
+  (let (settings (->folder-settings :file-limit 15
+                                    :exceptions-path (str "tasks/folder-size-exceptions.txt")))
+    (match (judge-folders (ref settings))
+      ((ok found) (report (ref found) (ref settings)))
+      ((err failure) (eprintln failure) (exit 1)))))
+
+(type judge-folders
+  (fn ((ref folder-settings))
+    (result (vec folder-count) string)))
+
+(defn judge-folders (settings)
+  (let-try (parents (knave-file-parents repository-root)
+            exceptions-text (map-err (slurp (as-str (:exceptions-path
+                                                      settings)))
+                                     (fn (cause)
+                                       (str "cannot read "
+                                            (:exceptions-path settings)
+                                            ": " cause))))
+    (ok (oversized (folder-counts parents)
+                   (text->exceptions (as-str exceptions-text))
+                   settings))))
+
+(defn report (found settings)
+  (if (empty? found)
+    (println "Each folder holds at most "
+             (:file-limit settings)
+             " .knv files, outside the folders in "
+             (:exceptions-path settings)
+             ".")
+    (fail-with found settings)))
+
+(type fail-with
+  (fn ((ref (vec folder-count))
+       (ref folder-settings))
+    unit))
+
+(defn fail-with (found settings)
+  (eprintln "These folders hold more than "
+            (:file-limit settings)
+            " .knv files. Split each one into subfolders by concept:")
+  (for-each (iter found)
+    (fn (count)
+      (eprintln "  " (folder-count->message count settings))))
+  (exit 1))
+
+(type knave-file-parents
+  (fn ((ref str))
+    (result (vec string) string)))
+
+(def knave-file-parents
+  (rust "{{
+  fn walk(path: &std::path::Path, found: &mut Vec<String>) -> std::io::Result<()> {{
+    for entry in std::fs::read_dir(path)? {{
+      let path = entry?.path();
+      let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+      if path.is_dir() {{
+        if name != \"target\" && name != \".git\" {{
+          walk(&path, found)?;
+        }}
+      }} else if path.extension().is_some_and(|extension| extension == \"knv\") {{
+        let parent = path.parent().unwrap_or(std::path::Path::new(\".\"));
+        let shown = parent.strip_prefix(\"./\").unwrap_or(parent).display().to_string();
+        found.push(shown);
+      }}
+    }}
+    Ok(())
+  }}
+
+  let mut found = Vec::new();
+  match walk(std::path::Path::new({0}), &mut found) {{
+    Ok(()) => Ok(found),
+    Err(failure) => Err(failure.to_string()),
+  }}
+}}"
+    (fn ((ref str))
+      (result (vec string) string))))

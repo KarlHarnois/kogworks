@@ -1,0 +1,160 @@
+(module
+  "Names and reads the pull request, approved head, item state and settings that a merge acts on.")
+
+(use controller/failure/failure ->action-failure
+                                command-effect
+                                controller-error)
+
+(use controller/rmap/fields field-error->message
+                            required-bool required-number
+                            required-object required-text)
+
+(use controller/rmap/json json-error->message json-field
+                          json-text parse-json)
+
+(use controller/item/item-list required-status)
+(use controller/merge/merge-commands show-command)
+(use controller/failure/rmap-error rmap-error-of)
+
+(use controller/process command command-detail execute
+                        outcome successful?)
+
+(use controller/merge/check/merge-approval merge-approval)
+
+(use controller/worker/hand-back-record ->hand-back
+                                        hand-back
+                                        hand-back-reason)
+
+(use controller/merge/check/merge-target-record ->merge-target
+                                                merge-target)
+
+(use controller/merge/merge-outcome conflict-resolution
+                                    merge-outcome)
+
+(use controller/merge/merge-settings ->merge-settings
+                                     merge-settings)
+
+(use controller/worker/sent-back ->sent-back sent-back)
+
+(export ->hand-back ->merge-settings ->merge-target
+        ->sent-back conflict-resolution hand-back
+        hand-back-reason invalid-item-output invalid-output
+        ledger-change-failure merge-approval
+        merge-command-failure merge-outcome merge-settings
+        merge-target read-merge-target rmap-merge-failure
+        run-merge-step sent-back)
+
+(defn read-merge-target (repo item)
+  (read-item-document repo item target-fields))
+
+(defn invalid-item-output (item command reason)
+  (invalid-output item command
+                  (str "invalid item JSON")
+                  reason))
+
+(defn invalid-output (item command description reason)
+  (controller-error/command-failed (->action-failure
+                                     :effect command-effect/no-ledger-change
+                                     :action (str "merge")
+                                     :item (some (clone item))
+                                     :command (clone (:label command))
+                                     :code 0
+                                     :detail (str description ": " reason)
+                                     :rmap-error none)))
+
+(defn merge-command-failure (item command outcome)
+  (merge-failure item command outcome
+                 command-effect/no-ledger-change none))
+
+(defn rmap-merge-failure (item command outcome)
+  (merge-failure item command outcome
+                 command-effect/no-ledger-change
+                 (rmap-error-of outcome)))
+
+(defn ledger-change-failure (item command outcome)
+  (merge-failure item command outcome
+                 command-effect/ledger-change
+                 (rmap-error-of outcome)))
+
+(type run-merge-step
+  (fn ((ref str)
+       (ref string)
+       command
+       (fn ((ref string)
+            (ref command)
+            (ref outcome))
+         controller-error))
+    (result unit controller-error)))
+
+(defn run-merge-step (repo item command failure)
+  (let (outcome (execute repo command))
+    (if (successful? outcome)
+      (ok (do))
+      (err (failure item command outcome)))))
+
+(defn read-item-document (repo item parse)
+  (let (command (show-command item)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (parse-item-document item command (:stdout outcome) parse)
+      (err (rmap-merge-failure item command outcome)))))
+
+(defn parse-item-document (item command text parse)
+  (match (parse-json (as-str text))
+    ((ok document)
+     (map-err (parse document)
+       (fn (failure)
+         (invalid-item-output item command
+                              (field-error->message failure)))))
+    ((err failure)
+     (err (invalid-item-output item command
+                               (json-error->message failure))))))
+
+(defn target-fields (document)
+  (let-try (status (item-status-field document)
+            record (required-object document "item" "item")
+            id (required-text record "id" "item.id")
+            title (required-text record "title" "item.title")
+            kind (required-text record "kind" "item.kind")
+            pull (required-object document "pull_request" "pull_request")
+            pr (required-number pull "number" "pull_request.number")
+            approved (required-bool pull "approved" "pull_request.approved")
+            approval (required-object pull "approval" "pull_request.approval")
+            head (required-text approval "head" "pull_request.approval.head"))
+    (ok (->merge-target :id id
+                        :pull-request pr
+                        :head head
+                        :item-status status
+                        :approval (bool->approval approved)
+                        :title title
+                        :kind kind
+                        :branch (session-field record "branch")
+                        :session (session-field record "name")))))
+
+(defn session-field (item key)
+  (match (json-field item "session")
+    (none none)
+    ((some session) (optional-field-text session key))))
+
+(defn optional-field-text (value key)
+  (match (json-field value key)
+    (none none)
+    ((some found) (json-text found))))
+
+(defn item-status-field (document)
+  (let-try (record (required-object document "item" "item"))
+    (required-status (ref record) "item.status")))
+
+(defn bool->approval (approved)
+  (if approved
+    merge-approval/approved merge-approval/not-approved))
+
+(defn merge-failure (item command outcome effect rmap-error)
+  (controller-error/command-failed (->action-failure
+                                     :effect effect
+                                     :action (str "merge")
+                                     :item (some (clone item))
+                                     :command (clone (:label command))
+                                     :code (:code outcome)
+                                     :detail (command-detail outcome)
+                                     :rmap-error rmap-error)))
