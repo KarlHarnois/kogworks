@@ -1,3 +1,5 @@
+(use support/parallel parallel-map)
+
 (use support/fixtures/convergence-fixture ->world cap-state
                                           final-state
                                           fixture-error
@@ -64,6 +66,16 @@
 
 (def max-passes 8)
 
+(defstruct case-job
+  :index int
+  :case convergence-case)
+
+(defstruct stop-job
+  :index int
+  :case convergence-case
+  :baseline baseline
+  :stop-point int)
+
 (defstruct convergence-case
   :action string
   :world world)
@@ -100,17 +112,46 @@
   :final final-state)
 
 (defn all-failures ()
-  (joined (collect (map (range 0 (len actions))
-                     (fn (index)
-                       (case-failures index (at actions index)))))))
+  (let (plans (parallel-map (case-jobs) plan-stop-jobs))
+    (joined (vec (joined (collect (map (iter plans) plan-failures)))
+                 (joined (parallel-map (planned-stop-jobs (ref plans))
+                                       stop-job-failures))))))
 
-(defn case-failures (index case)
-  (match (run-baseline (case-root index 0) case)
+(defn case-jobs ()
+  (collect (map (range 0 (len actions))
+             (fn (index)
+               (->case-job :index index :case (clone (at actions index)))))))
+
+(defn plan-stop-jobs (job)
+  (match (run-baseline (case-root (:index job) 0)
+                       (:case job))
     ((err error)
-     (vec (convergence-failure/baseline-failed (->baseline-failure
-                                                 :action (clone (:action case))
+     (err (convergence-failure/baseline-failed (->baseline-failure
+                                                 :action (clone (:action (:case job)))
                                                  :error error))))
-    ((ok baseline) (stop-point-failures index case baseline))))
+    ((ok baseline) (ok (stop-jobs job baseline)))))
+
+(defn stop-jobs (job baseline)
+  (collect (map (range 1
+                       (inc (len (:commands baseline))))
+                (fn (stop-point)
+                  (->stop-job :index (:index job)
+                              :case (clone (:case job))
+                              :baseline (clone baseline)
+                              :stop-point stop-point)))))
+
+(defn plan-failures (plan)
+  (match plan
+    ((err failure) (vec (clone failure)))
+    ((ok _) (vec))))
+
+(defn planned-stop-jobs (plans)
+  (joined (collect (map (iter plans) plan-jobs))))
+
+(defn plan-jobs (plan)
+  (match plan
+    ((ok jobs) (clone jobs))
+    ((err _) (vec))))
 
 (type run-baseline
   (fn (string (ref convergence-case))
@@ -131,22 +172,18 @@
      (err (harness-error/violation (clone violation))))
     (none (ok (do)))))
 
-(defn stop-point-failures (index case baseline)
-  (joined (collect
-            (map (range 1
-                        (inc (len (:commands baseline))))
-                 (fn (stop-point)
-                   (stopped-run-failures index case baseline stop-point))))))
-
-(defn stopped-run-failures (index case baseline stop-point)
-  (let (command (at (:commands baseline) (dec stop-point))
-        errors (stopped-run-errors (case-root index stop-point)
-                                   case baseline
+(defn stop-job-failures (job)
+  (let (stop-point (:stop-point job)
+        command (at (:commands (:baseline job))
+                    (dec stop-point))
+        errors (stopped-run-errors (case-root (:index job) stop-point)
+                                   (ref (:case job))
+                                   (ref (:baseline job))
                                    stop-point))
     (collect (map errors
                (fn (error)
                  (convergence-failure/stop-point-failed
-                   (->stop-failure :action (clone (:action case))
+                   (->stop-failure :action (clone (:action (:case job)))
                                    :stop-point stop-point
                                    :command (clone command)
                                    :error (clone error))))))))
