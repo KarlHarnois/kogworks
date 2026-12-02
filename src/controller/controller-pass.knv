@@ -1,9 +1,7 @@
 (module
   "Runs one controller pass in order: merges, rmap next, sessions, notices, then actions, settling the failures of each part against the merge failure limit.")
 
-(use controller/pass/action-progress items-output
-                                     with-earlier-items)
-
+(use controller/pass/action-progress after-held)
 (use controller/pass/action-route pass-route)
 (use controller/session/checked-sessions checked-sessions)
 (use controller/controller-settings controller-settings)
@@ -12,10 +10,13 @@
 (use controller/failure/failure-settling halted-on
                                          settle-failures)
 
-(use controller/log/item/log-item-target sent-back-log-item)
 (use controller/manager/manager-lookup factory-failure-report)
 (use controller/manager/manager-report report-to-manager)
 (use controller/merge/check/merge-check merge-pass)
+
+(use controller/merge/check/sent-back-output sent-back-carry
+                                             sent-back-output)
+
 (use controller/merge/merge-refusal lines-unless-refused)
 (use controller/pass/pass-actions take-pass-actions)
 (use controller/pass/pass-failures waiting->failures)
@@ -57,10 +58,11 @@
   (let-try (merged (halted-on
                      repo config settings state
                      (merge-step repo config settings (state-carry state)))
-            merge-state (settle-failures repo config
-                                         settings state
-                                         (clone (:failures merged))
-                                         (state-carry state)))
+            merge-state (settle-failures
+                          repo config settings state
+                          (clone (:failures merged))
+                          (sent-back-carry (clone (:watch state))
+                                           (ref (:sent-back merged)))))
     (run-pass-after-merges repo config settings merge-state
                            merged)))
 
@@ -82,7 +84,8 @@
             next (settle-failures repo config settings
                                   (ref state)
                                   (waiting->failures (:held-failures progress))
-                                  (->pass-carry :watch (clone (:watch
+                                  (->pass-carry :watch (clone (:watch progress))
+                                                :items (clone (:items
                                                                 progress)))))
     (ok (->passed :progress progress :state next))))
 
@@ -95,7 +98,8 @@
     (result pass-progress pass-break)))
 
 (defn steps-after-merges (repo config settings state merged)
-  (let (carry (state-carry state))
+  (let (carry (sent-back-carry (clone (:watch state))
+                               (ref (:sent-back merged))))
     (let-try (polled (checked-step (reported config (poll-next repo config))
                                    carry)
               lines (lines-unless-refused polled (:refused merged) (ref carry))
@@ -119,22 +123,22 @@
     (result pass-progress pass-break)))
 
 (defn steps-after-sessions (repo config settings lines merged checked)
-  (let (carry (->pass-carry :watch (clone (:watch checked))))
+  (let (carry (sent-back-carry (clone (:watch checked))
+                               (ref (:sent-back merged))))
     (let-try (notice-line (map-err
                             (send-pass-notices repo config settings lines)
                             (fn (report)
                               (pass-break/stopped (report->stop report)
                                                   (clone carry))))
-              actions (map-err
-                        (with-earlier-items
-                          (sent-back-output merged)
-                          (take-pass-actions
-                            (pass-route repo config settings (ref checked))
-                            lines
-                            (clone (:skip-ids merged))))
-                        (fn (stop)
-                          (pass-break/stopped stop (clone carry)))))
-      (ok (pass-progress-of actions
+              actions (map-err (take-pass-actions
+                                 (pass-route repo config settings (ref checked))
+                                 lines
+                                 (clone (:skip-ids merged)))
+                               (fn (stop)
+                                 (pass-break/stopped stop (clone carry)))))
+      (ok (pass-progress-of (after-held (ref (sent-back-output (ref (:sent-back
+                                                                      merged))))
+                                        actions)
                             (clone (:watch checked))
                             (clone (:last-line checked))
                             notice-line)))))
@@ -142,6 +146,3 @@
 (defn reported (config step)
   (map-err step
     (fn (failure) (report-to-manager config failure))))
-
-(defn sent-back-output (merged)
-  (items-output (collect (map (:sent-back merged) sent-back-log-item))))
