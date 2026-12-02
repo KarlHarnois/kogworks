@@ -1,0 +1,143 @@
+(module
+  "Renders the brief and the start command of a reviewer session that rmap already holds, with the role its review kind or its name gives it.")
+
+(use controller/review/review behavior-seat design-seat
+                              item-detail-of reviewer-prompt
+                              reviewer-start-command
+                              scope-of)
+
+(use controller/design-review/design-findings design-review-findings)
+(use controller/design-review/design-review-records parse-pull-request-reviews)
+(use controller/design-review/finding-record review-records-error->message)
+(use controller/review/review-kind review-kind)
+
+(use controller/review/review-mode review-mode
+                                   review-mode->text)
+
+(use controller/session/session-name ->reviewer-name
+                                     name-review-kind
+                                     reviewer-name)
+
+(use controller/factory factory-config role)
+(use controller/failure/failure controller-error)
+(use controller/item/item item-detail session-review-kind)
+(use controller/item/item-show read-item)
+(use controller/process command)
+(use controller/repo default-branch)
+
+(export ->live-reviewer live-reviewer live-reviewer-prompt
+        reviewer-start)
+
+(defstruct live-reviewer
+  :action string
+  :session string
+  :name reviewer-name)
+
+(defstruct reviewer-restart
+  :detail item-detail
+  :review-mode review-mode
+  :role role
+  :reviews (vec design-review-findings))
+
+(defstruct reviewer-launch
+  :role role
+  :branch string
+  :prompt string)
+
+(type reviewer-start
+  (fn ((ref str)
+       (ref factory-config)
+       (ref string)
+       (ref string))
+    (result command controller-error)))
+
+(defn reviewer-start (repo config item session)
+  (let-try (launch (reviewer-launch repo config
+                                    (ref (restarted-reviewer item session))))
+    (reviewer-start-command repo
+                            (:runner config)
+                            (:role launch)
+                            session
+                            (clone (:branch launch))
+                            (:prompt launch))))
+
+(type live-reviewer-prompt
+  (fn ((ref str)
+       (ref factory-config)
+       (ref live-reviewer))
+    (result string controller-error)))
+
+(defn live-reviewer-prompt (repo config reviewer)
+  (let-try (launch (reviewer-launch repo config reviewer))
+    (ok (clone (:prompt launch)))))
+
+(defn restarted-reviewer (item session)
+  (->live-reviewer :action (review-mode->text review-mode/review)
+                   :session (clone session)
+                   :name (->reviewer-name :kind (unwrap-or (name-review-kind (as-str
+                                                                               session))
+                                                           review-kind/behavior)
+                                          :item (clone item))))
+
+(type reviewer-launch
+  (fn ((ref str)
+       (ref factory-config)
+       (ref live-reviewer))
+    (result reviewer-launch controller-error)))
+
+(defn reviewer-launch (repo config reviewer)
+  (let (item (:item (:name reviewer)))
+    (let-try (restart (read-item repo (:action reviewer) item
+                        (fn (document) (restart-of config reviewer document)))
+              base (default-branch repo)
+              prompt (restart-prompt repo config reviewer
+                                     (ref restart)
+                                     (ref base)))
+      (ok (->reviewer-launch :role (clone (:role restart))
+                             :branch (clone (:branch (:detail restart)))
+                             :prompt prompt)))))
+
+(type restart-prompt
+  (fn ((ref str)
+       (ref factory-config)
+       (ref live-reviewer)
+       (ref reviewer-restart)
+       (ref string))
+    (result string controller-error)))
+
+(defn restart-prompt (repo config reviewer restart base)
+  (let (item (:item (:name reviewer))
+        mode (clone (:review-mode restart))
+        detail (:detail restart))
+    (let-try (scope (scope-of repo item
+                              (clone mode)
+                              (clone detail)
+                              (ref (:reviews restart))))
+      (reviewer-prompt repo config item mode
+                       (:role restart)
+                       (clone detail)
+                       (:session reviewer)
+                       base scope))))
+
+(defn restart-of (config reviewer document)
+  (let-try (detail (item-detail-of document))
+    (let (seat (review-seat-of config
+                               (session-review-kind (ref detail)
+                                                    (:session reviewer))
+                               (:kind (:name reviewer))))
+      (let-try (reviews (seat-reviews (:review-mode seat) document))
+        (ok (->reviewer-restart :detail detail
+                                :review-mode (clone (:review-mode seat))
+                                :role (clone (:role seat))
+                                :reviews reviews))))))
+
+(defn seat-reviews (mode document)
+  (match mode
+    (review-mode/design (map-err (parse-pull-request-reviews document)
+                                 review-records-error->message))
+    (_ (ok (vec)))))
+
+(defn review-seat-of (config kind name-kind)
+  (match (unwrap-or kind (clone name-kind))
+    (review-kind/design (design-seat config))
+    (review-kind/behavior (behavior-seat config))))

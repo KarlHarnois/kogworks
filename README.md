@@ -49,7 +49,7 @@ Commands:
   check       Check factory.knv and factory.json
   apply       Set the roadmap's max active from the factory
   status      Print the roadmap's progress on one screen
-  brief       Print the brief the controller saved for a session
+  brief       Print the brief of a session
   help        Print the help of a command
 
 Options:
