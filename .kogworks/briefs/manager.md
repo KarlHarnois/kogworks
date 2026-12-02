@@ -52,6 +52,7 @@
 - A rule of the repository: `AGENTS.md`, a brief, a check or a limit, or an exception to one of them.
 - A release or a publication.
 - Money, an account, a model or the resources of the machine.
+- Where the factory keeps data: any file, cache or state outside rmap.
 - An action that is hard to undo.
 - A reversal of a choice the owner made.
 

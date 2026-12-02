@@ -107,4 +107,6 @@ knave test
 
 NEVER keep roadmap state in a repository file, a controller file or the memory of a session.
 
+**NEVER write a file that keeps a copy of derivable data, such as a rendered brief or a cache.** Derive the data from the repository and rmap each time a command needs it.
+
 **If a change needs roadmap state that rmap cannot hold, stop before you build it.** Name the missing rmap feature. If your brief tells you to contact the manager, contact the manager. Otherwise, stop and ask the user. The user decides whether rmap gains the feature.
