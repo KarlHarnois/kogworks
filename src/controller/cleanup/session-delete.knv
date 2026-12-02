@@ -1,0 +1,63 @@
+(module
+  "Deletes one runner session, forcing the delete when the runner holds it for work and its worktree holds none.")
+
+(use controller/cleanup/cleanup-notice cleanup-refusal)
+(use controller/cleanup/cleanup-route cleanup-route)
+
+(use controller/cleanup/planned-delete forced
+                                       planned-delete)
+
+(use controller/process command execute)
+(use controller/runner/runner delete-result runner-request)
+(use controller/runner/adapter/runner-command command-for)
+(use controller/runner/adapter/runner-error-message runner-error->message)
+(use controller/runner/adapter/session-deletion delete-result-of)
+(use controller/run/signal stop-pending?)
+(use controller/session/worktree/worktree read-worktree)
+(use controller/session/worktree/check check-of keep-reason)
+
+(export delete-outcome delete-session)
+
+(defenum delete-outcome
+  deleted
+  (refused cleanup-refusal)
+  stopped)
+
+(type delete-session
+  (fn ((ref cleanup-route) (ref planned-delete))
+    delete-outcome))
+
+(defn delete-session (route plan)
+  (if (stop-pending?)
+    delete-outcome/stopped
+    (delete-listed-session route plan)))
+
+(defn delete-listed-session (route plan)
+  (match (command-for (:runner route)
+                      (runner-request/delete-session (clone (:request plan))))
+    ((ok command) (run-delete route plan command))
+    ((err failure)
+     (refuse (cleanup-refusal/other (runner-error->message failure))))))
+
+(type run-delete
+  (fn ((ref cleanup-route) (ref planned-delete) command)
+    delete-outcome))
+
+(defn run-delete (route plan command)
+  (match (delete-result-of (:request plan)
+                           (execute (as-str (:repo route)) command))
+    (deleted delete-outcome/deleted)
+    (held-for-work (delete-unless-work route plan))
+    ((failed reply)
+     (refuse (cleanup-refusal/runner-refused reply)))))
+
+(defn delete-unless-work (route plan)
+  (match (keep-reason (check-of (read-worktree (as-str (:repo route))
+                                               (clone (:worktree plan)))))
+    (none (delete-session route (forced plan)))
+    ((some reason) (refuse (cleanup-refusal/other reason)))))
+
+(defn refuse (detail)
+  (if (stop-pending?)
+    delete-outcome/stopped
+    (delete-outcome/refused detail)))
