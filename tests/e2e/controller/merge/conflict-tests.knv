@@ -1,11 +1,21 @@
 (use support/brief-reminder with-reminder)
+(use support/fixtures/kill-fixture arm-kill kill-number)
 
 (use support/factories/rmap-events an-event-document
                                    event-lines text-change)
 
 (use support/factories/value-files a-value-file)
 
-(use support/fixtures/controller-fixture exit-code
+(use support/factories/rmap-items a-session-document
+                                  an-item-document
+                                  an-item-show-document
+                                  item-list->json
+                                  item-show->json)
+
+(use support/factories/rmap-pull-requests a-pull-request-document)
+
+(use support/fixtures/controller-fixture exit-code read-text
+                                         run-controller
                                          stderr-text
                                          write-fakes)
 
@@ -30,6 +40,10 @@
 
 (def merging-worker (str "build-rm-7cab"))
 
+(def second-merging-item (str "rm-7cac"))
+
+(def busy-error "tests/fixtures/rmap/error/busy-error.json")
+
 (def no-worker-item (str "rm-09bc"))
 
 (def unknown-item (str "rm-27ab"))
@@ -42,6 +56,33 @@
 (def updated-head
   (str "1234567890abcdef1234567890abcdef12345678"))
 
+(defn signalled-after (name command)
+  (let (baseline (unwrap-ok (before-merge-then-review (str name "-baseline")
+                                                      (failing-review-settings)))
+        _armed (unwrap-ok (arm-kill baseline 9999 (str "INT")))
+        _ (unwrap-ok (run baseline))
+        number (kill-number baseline command)
+        root (unwrap-ok (before-merge-then-review (str name)
+                                                  (failing-review-settings))))
+    (run-signalled-at root number)))
+
+(defn signalled-merging-after (name later)
+  (let (baseline (unwrap-ok (setup (str name "-baseline")
+                                   (merging-settings)
+                                   (merging-files)))
+        _armed (unwrap-ok (arm-kill baseline 9999 (str "INT")))
+        _ (unwrap-ok (run baseline))
+        advance (kill-number baseline
+                             (str "rmap item advance " merging-item))
+        root (unwrap-ok (setup (str name)
+                               (merging-settings)
+                               (merging-files))))
+    (run-signalled-at root (+ later advance))))
+
+(defn run-signalled-at (root number)
+  (let (_armed (unwrap-ok (arm-kill root number (str "INT"))))
+    (unwrap-ok (run root))))
+
 (defn merging-settings ()
   (refused-update (merge-settings "conflict/conflict-merging-next"
                                   "conflict/conflict-merging-items")))
@@ -50,6 +91,68 @@
   (assoc settings
          :update-branch-exit 1
          :update-branch-error (clone update-refusal)))
+
+(defn before-merge-then-review (name settings)
+  (setup name settings
+         (vec (item-file before-merge-item
+                         "conflict/conflict-approved-item")
+              (item-file review-item "conflict/conflict-review-item")
+              (view-file (str "91") (gh-fixture "pr-view-91-conflicting"))
+              (item-log-file))))
+
+(defn failing-review-settings ()
+  (assoc (refused-update (merge-settings "conflict/conflict-next"
+                                         "conflict/conflict-items"))
+         :review-exit 1
+         :review-error (str "database is locked")))
+
+(defn stopped-merge-files ()
+  (let (files (merging-files)
+        _second (push! files (second-merging-file))
+        _view (push! files
+                     (assoc (a-value-file)
+                            :name (str "view-93.json")
+                            :text (unknown-mergeable-view))))
+    files))
+
+(defn two-merging-items ()
+  (item-list->json (vec (merging-document merging-item)
+                        (merging-document second-merging-item))))
+
+(defn second-merging-file ()
+  (assoc (a-value-file)
+         :name (str "item-" second-merging-item ".json")
+         :text (item-show->json (assoc
+                                  (an-item-show-document)
+                                  :item (merging-document second-merging-item)
+                                  :pull-request (some (assoc (a-pull-request-document)
+                                                             :item (clone second-merging-item)
+                                                             :number 93
+                                                             :head (clone merging-head)
+                                                             :approved true
+                                                             :approval-head (clone
+                                                                              merging-head)))))))
+
+(defn merging-document (id)
+  (assoc (an-item-document)
+         :id (clone id)
+         :title (str "Send back a conflicting merging build")
+         :status (str "merging")
+         :claimed-by (some (str "build-" id))
+         :session (some (assoc (a-session-document)
+                               :name (str "build-" id)
+                               :branch (str "build-" id)))))
+
+(defn unknown-mergeable-view ()
+  (-> (gh-fixture "pr-view-92-conflicting")
+      (replace-text (str "\"CONFLICTING\"") (str "\"SOMETIMES\""))))
+
+(defn run-without-pause (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--once")
+                       (str "--poll")
+                       (str "0"))))
 
 (defn merging-files ()
   (vec (item-file merging-item "conflict/conflict-merging-item")
@@ -375,3 +478,63 @@
     (assert (not (contains? (at parts 1) "conflicts with main")))
     (assert (contains? (at parts 2) "conflicts with main"))
     (assert (not (contains? (at parts 3) "conflicts with main")))))
+
+(deftest prints-the-hand-back-before-a-later-failed-action
+  (let (root (unwrap-ok (before-merge-then-review "conflict-then-failed-action"
+                                                  (failing-review-settings)))
+        output (unwrap-ok (run root))
+        log (stderr-text output))
+    (assert (= (exit-code output) 1))
+    (assert (hand-back-printed? (clone log) before-merge-worker))
+    (assert (< (position log (str "message sent to " before-merge-worker))
+               (position log (str "database is locked"))))))
+
+(deftest prints-the-hand-back-before-a-later-merge-check-stops-the-pass
+  (let (settings (assoc (merging-settings) :items-json (two-merging-items))
+        root (unwrap-ok (setup "conflict-then-stopped-merge"
+                               settings
+                               (stopped-merge-files)))
+        output (unwrap-ok (run root))
+        log (stderr-text output))
+    (assert (= (exit-code output) 1))
+    (assert (hand-back-printed? (clone log) merging-worker))
+    (assert (< (position log (str "message sent to " merging-worker))
+               (position log (str "unknown mergeable state `SOMETIMES`"))))))
+
+(deftest prints-the-hand-back-when-a-signal-stops-the-failed-pass
+  (let (output (signalled-after "conflict-then-signal"
+                                (str "rmap review start")))
+    (assert (= (exit-code output) 130))
+    (assert (hand-back-printed? (stderr-text output)
+                                before-merge-worker))))
+
+(deftest prints-the-hand-back-when-a-signal-follows-the-merge-step
+  (let (output (signalled-merging-after "conflict-merging-then-signal" 0))
+    (assert (= (exit-code output) 130))
+    (assert (hand-back-printed? (stderr-text output) merging-worker))))
+
+(deftest prints-the-hand-back-when-a-signal-comes-between-pass-steps
+  (let (output (signalled-merging-after "conflict-merging-then-signal-next"
+                                        1))
+    (assert (= (exit-code output) 130))
+    (assert (hand-back-printed? (stderr-text output) merging-worker))))
+
+(deftest prints-the-hand-back-before-a-busy-action-retries-the-pass
+  (let (busy (unwrap-ok (read-text busy-error))
+        settings (assoc (failing-review-settings)
+                        :review-exit 3
+                        :review-error (str (trim (as-str busy))))
+        root (unwrap-ok (before-merge-then-review "conflict-then-busy-action"
+                                                  settings))
+        output (unwrap-ok (run-without-pause root))
+        log (stderr-text output))
+    (assert (= (exit-code output) 1))
+    (assert (= (occurrences (clone log) (str "busy pass 1 of 3"))
+               1))
+    (assert (= (occurrences (clone log) (str "fixing ("))
+               3))
+    (assert (= (occurrences (clone log)
+                            (str "message sent to " before-merge-worker))
+               3))
+    (assert (< (position log (str "message sent to " before-merge-worker))
+               (position log (str "busy pass 1 of 3"))))))
