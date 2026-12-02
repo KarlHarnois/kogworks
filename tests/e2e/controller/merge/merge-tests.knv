@@ -40,6 +40,11 @@
 (def moved-view
   (view-json moved-head "CLEAN" "MERGEABLE" "OPEN"))
 
+(def behind-view
+  (view-json approved-head "BEHIND" "MERGEABLE" "OPEN"))
+
+(def busy-error "tests/fixtures/rmap/error/busy-error.json")
+
 (def not-mergeable-error
   (str "X Pull request " merge-slug "#" merge-pr
        " is not mergeable: the base branch policy prohibits the merge."))
@@ -69,6 +74,11 @@
   (str "Post \"https://api.github.com/graphql\":"
        " net/http: TLS handshake timeout"))
 
+(def merge-in-progress-error
+  (str "GraphQL: Merge already in progress (mergePullRequest)"))
+
+(def endless-failures 1000)
+
 (def review-item (str "rm-0002"))
 
 (def review-session (str "review-rm-0002-abcdef0"))
@@ -94,6 +104,63 @@
 
 (defn second-unapproved-json ()
   (item-json-for second-item (str "merging") false second-pr))
+
+(defn setup-transient-merge (name failures error)
+  (let-try (root (setup-merging name
+                                (assoc (merging-settings (clone clean-view))
+                                       :later-view-json (clone clean-view)
+                                       :merge-network-failures failures
+                                       :network-error (clone error))
+                                (merging-item-json))
+            _ (write-file root (str "merged-view.json") merged-view))
+    (ok root)))
+
+(defn setup-behind-outage (name)
+  (let-try (root (setup-merging name
+                                (assoc (merging-settings (clone behind-view))
+                                       :later-view-json (clone behind-view))
+                                (merging-item-json))
+            _ (write-file root
+                          (str "update-" merge-pr "-error")
+                          network-error))
+    (ok root)))
+
+(defn setup-closing-read-outage (name)
+  (let-try (root (setup-two name
+                            (assoc (merge-settings)
+                                   :items-json (merging-items (vec (clone
+                                                                     merge-item)
+                                                                   (clone second-item)))
+                                   :network-error (clone network-error)))
+            _ (write-file root
+                          (str "merged-view-" merge-pr ".json")
+                          merged-view)
+            _ (write-file root (str "view-" merge-pr "-fail-2") (str)))
+    (ok root)))
+
+(defn setup-outage-then-busy-claim (name)
+  (let-try (root (setup name
+                        (assoc (merge-settings)
+                               :repo-view-network-failures endless-failures
+                               :network-error (clone network-error)
+                               :ready-json (build-ready)))
+            busy (read-text busy-error)
+            _ (write-file root (str "claim-fail-once") busy))
+    (ok root)))
+
+(defn setup-busy-between-outages (name)
+  (let-try (root (setup-merging name
+                                (assoc (merging-settings (clone blocked-view))
+                                       :later-view-json (clone blocked-view)
+                                       :network-error (clone network-error)
+                                       :stop-after 4)
+                                (merging-item-json))
+            busy (read-text busy-error)
+            _ (write-file root (str "next-fail-2.json") busy)
+            _ (write-file root (str "next-fail-2.exit") (str "3"))
+            _ (write-file root (str "view-fail-1") (str))
+            _ (write-file root (str "view-fail-3") (str)))
+    (ok root)))
 
 (defn review-and-merge-items ()
   (item-list->json (vec (listed-item merge-item "merging")
@@ -140,8 +207,6 @@
 (defn run-timeout (root)
   (run-with root
             (vec (str "--once")
-                 (str "--merge-retry-delay")
-                 (str "0")
                  (str "--merge-timeout")
                  (str "1"))))
 
@@ -158,8 +223,6 @@
 (defn poll-timeout (root limit)
   (run-with root
             (vec (str "--poll")
-                 (str "0")
-                 (str "--merge-retry-delay")
                  (str "0")
                  (str "--merge-timeout")
                  (str "1")
@@ -396,17 +459,11 @@
          ((ok _) (ok root)))))))
 
 (defn run (root)
-  (run-with root
-            (vec (str "--once")
-                 (str "--merge-retry-delay")
-                 (str "0"))))
+  (run-with root (vec (str "--once"))))
 
 (defn poll (root)
   (run-with root
-            (vec (str "--poll")
-                 (str "0")
-                 (str "--merge-retry-delay")
-                 (str "0"))))
+            (vec (str "--poll") (str "0"))))
 
 (defn run-with (root args)
   (run-controller (as-str (str root "/bin"))
@@ -535,8 +592,6 @@
 (defn poll-with-limit (root limit)
   (run-with root
             (vec (str "--poll")
-                 (str "0")
-                 (str "--merge-retry-delay")
                  (str "0")
                  (str "--max-merge-failures")
                  limit)))
@@ -1062,19 +1117,140 @@
                        (as-str (advance-line))))
     (assert (= (merge-count root) 0))))
 
-(deftest retries-the-merge-after-a-transient-network-error
-  (let (root (unwrap-ok (setup-merging "merge-network-retry"
+(deftest retries-the-merge-on-the-next-pass-after-a-transient-network-error
+  (let (root (unwrap-ok (setup-transient-merge "merge-network-retry"
+                                               1
+                                               network-error))
+        first-output (unwrap-ok (run root))
+        first-merges (merge-count root)
+        second-output (unwrap-ok (run root)))
+    (assert (= (exit-code first-output) 0))
+    (assert (= first-merges 1))
+    (assert (not (stderr-has? first-output (str "TLS handshake timeout"))))
+    (assert (= (exit-code second-output) 0))
+    (assert (= (merge-count root) 2))
+    (assert (closed? root))))
+
+(deftest merges-on-the-third-pass-after-two-merges-already-in-progress
+  (let (root (unwrap-ok (setup-transient-merge "merge-in-progress-retry"
+                                               2
+                                               merge-in-progress-error))
+        codes (run-times root 3))
+    (assert (= codes (vec 0 0 0)))
+    (assert (= (merge-count root) 3))
+    (assert (closed? root))))
+
+(deftest stops-when-a-transient-failure-outlasts-the-network-patience
+  (let (root (unwrap-ok (setup-transient-merge "merge-network-patience"
+                                               endless-failures
+                                               network-error))
+        output (unwrap-ok (run-with root
+                                    (vec (str "--poll")
+                                         (str "0")
+                                         (str "--network-patience")
+                                         (str "1")))))
+    (assert (= (exit-code output) 1))
+    (assert (stderr-has? output
+                         (str "TLS handshake timeout (retried for ")))
+    (assert (> (merge-count root) 1))
+    (assert (not (closed? root)))))
+
+(deftest takes-the-next-action-while-a-merge-check-waits-on-github
+  (let (root (unwrap-ok (setup-merging "merge-check-outage-dispatch"
                                        (assoc
                                          (merging-settings (clone clean-view))
-                                         :later-view-json (clone merged-view)
-                                         :merge-network-failures 1
-                                         :network-error (clone network-error))
+                                         :view-network-failures endless-failures
+                                         :network-error (clone network-error)
+                                         :next-json (empty-next)
+                                         :ready-json (build-ready))
                                        (merging-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 0))
-    (assert (= (merge-count root) 2))
+    (assert (dispatched-another-item? root))
+    (assert (= (merge-count root) 0))))
+
+(deftest takes-the-next-action-while-a-merge-start-waits-on-github
+  (let (root (unwrap-ok (setup "merge-start-outage-dispatch"
+                               (assoc
+                                 (merge-settings)
+                                 :repo-view-network-failures endless-failures
+                                 :network-error (clone network-error)
+                                 :ready-json (build-ready))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (dispatched-another-item? root))
+    (assert (not (contains? (sequence-text root)
+                            (as-str (advance-line)))))))
+
+(deftest stops-when-a-behind-update-outlasts-the-network-patience
+  (let (root (unwrap-ok (setup-behind-outage "merge-behind-patience"))
+        output (unwrap-ok (run-with root
+                                    (vec (str "--poll")
+                                         (str "0")
+                                         (str "--network-patience")
+                                         (str "1")))))
+    (assert (= (exit-code output) 1))
+    (assert (stderr-has? output
+                         (str "TLS handshake timeout (retried for ")))
+    (assert (> (occurrences (sequence-text root)
+                            (str "gh pr update-branch 12"))
+               1))
+    (assert (= (merge-count root) 0))))
+
+(deftest merges-another-build-while-a-read-waits-on-github
+  (let (root (unwrap-ok (setup-two "merge-read-outage-budget"
+                                   (assoc (merge-settings)
+                                          :items-json (merging-items (vec
+                                                                       (clone merge-item)
+                                                                       (clone second-item))))))
+        _ (unwrap-ok (write-file root
+                                 (str "view-" merge-pr "-error")
+                                 network-error))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
     (assert (contains? (sequence-text root)
-                       (as-str (close-line merge-item))))))
+                       (as-str (merge-line second-pr))))
+    (assert (not (contains? (sequence-text root)
+                            (as-str (merge-line merge-pr)))))))
+
+(deftest merges-no-other-build-after-a-merge-whose-closing-read-fails
+  (let (root (unwrap-ok (setup-closing-read-outage "merge-closing-read-outage"))
+        first-output (unwrap-ok (run root))
+        first-sequence (sequence-text root)
+        second-output (unwrap-ok (run root)))
+    (assert (= (exit-code first-output) 0))
+    (assert (contains? first-sequence (as-str (merge-line merge-pr))))
+    (assert (not (contains? first-sequence (as-str (merge-line second-pr)))))
+    (assert (not (contains? first-sequence (as-str (close-line merge-item)))))
+    (assert (= (exit-code second-output) 0))
+    (assert (closed? root))
+    (assert (contains? (sequence-text root)
+                       (as-str (merge-line second-pr))))))
+
+(deftest keeps-an-action-outage-through-a-busy-halt-of-its-pass
+  (let (root (unwrap-ok (setup-outage-then-busy-claim "merge-outage-busy-halt"))
+        output (unwrap-ok (run-with root
+                                    (vec (str "--poll")
+                                         (str "2")
+                                         (str "--network-patience")
+                                         (str "1")))))
+    (assert (= (exit-code output) 1))
+    (assert (stderr-has? output
+                         (str "TLS handshake timeout (retried for ")))
+    (assert (= (occurrences (sequence-text root) (repo-view-line))
+               2))))
+
+(deftest restarts-the-patience-after-a-pass-that-a-busy-ledger-ends
+  (let (root (unwrap-ok (setup-busy-between-outages "merge-busy-outage"))
+        output (unwrap-ok (run-with root
+                                    (vec (str "--poll")
+                                         (str "1")
+                                         (str "--network-patience")
+                                         (str "1")))))
+    (assert (stderr-has? output (str "poll limit")))
+    (assert (not (stderr-has? output (str "retried for"))))
+    (assert (= (occurrences (sequence-text root) (str "gh pr view"))
+               4))))
 
 (deftest prints-the-stop-line-alone-on-sigint
   (let (root (unwrap-ok (setup-two "merge-signal"
@@ -1182,9 +1358,7 @@
         output (unwrap-ok (run-controller-in-terminal (as-str (str root "/bin"))
                                                       (as-str (str root
                                                                    "/repo"))
-                                                      (vec (str "--once")
-                                                           (str "--merge-retry-delay")
-                                                           (str "0"))))
+                                                      (vec (str "--once"))))
         lines (collect (split (as-str (stdout-text output)) "\n"))
         stop (unwrap-or (position lines "controller stopped") 0))
     (assert (> stop 0))
