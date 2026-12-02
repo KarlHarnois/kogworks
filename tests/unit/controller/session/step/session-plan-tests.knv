@@ -1,0 +1,179 @@
+(use controller/runner/runner session-state)
+(use controller/session/step/session-plan plan-session-steps)
+
+(use controller/session/step/session-step session-step
+                                          start-kind)
+
+(use controller/session/step/watched-session fresh-record
+                                             nudge-standing
+                                             restart-standing
+                                             start-standing)
+
+(use controller/session/turn/session-turn turn-kind)
+(use support/factories/runner-sessions a-runner-session)
+(use support/factories/session-turns a-session-turn)
+(use support/factories/session-views a-session-view)
+(use support/factories/idle-clocks an-idle-clock)
+(use support/factories/stuck-turns a-stuck-turn)
+(use support/factories/missing-turns a-missing-turn)
+
+(defn steps-for-a (previous state)
+  (steps-for-a-at previous state 0))
+
+(defn steps-for-a-at (previous state now)
+  (plan-session-steps (ref previous)
+                      (ref (vec (build-a-work)))
+                      (ref (view-of (vec (listed "build-a" "kogworks" state))))
+                      (ref (clock-at now))))
+
+(defn clock-at (now)
+  (assoc (an-idle-clock) :now now :stall 900))
+
+(defn steps-with-nothing-listed (previous turn)
+  (steps-without-turn-state previous (vec turn) (vec)))
+
+(defn steps-without-turn-state (previous turns sessions)
+  (plan-session-steps (ref previous)
+                      (ref turns)
+                      (ref (view-of sessions))
+                      (ref (clock-at 0))))
+
+(defn view-of (sessions)
+  (assoc (a-session-view)
+         :repo (str "kogworks")
+         :listed sessions))
+
+(defn exited-a (standing)
+  (assoc (a-stuck-turn)
+         :record (record-a standing)
+         :state session-state/exited))
+
+(defn record-a (standing)
+  (assoc (fresh-record (build-a-work)) :standing standing))
+
+(defn waiting-a (nudges idle-since)
+  (assoc (fresh-record (build-a-work))
+         :nudges nudges
+         :idle-since idle-since))
+
+(defn missing-of (record kind)
+  (assoc (a-missing-turn) :record record :start-kind kind))
+
+(defn started-record (turn count)
+  (assoc (fresh-record turn)
+         :starts (start-standing/started count)))
+
+(defn build-a-work ()
+  (turn-of "rm-dae9" turn-kind/work "build-a"))
+
+(defn build-b-fix ()
+  (turn-of "rm-5a92" turn-kind/fix "build-b"))
+
+(defn review-b-review ()
+  (turn-of "rm-5a92" turn-kind/review "review-b"))
+
+(defn turn-of (item kind session)
+  (assoc (a-session-turn)
+         :item (str item)
+         :kind kind
+         :session (str session)
+         :started none))
+
+(defn listed (name repo state)
+  (assoc (a-runner-session)
+         :name (str name)
+         :repo (str repo)
+         :state state
+         :worktree none))
+
+(deftest plans-a-first-restart-for-an-exited-session-on-its-turn
+  (assert (= (steps-for-a (vec) session-state/exited)
+             (vec (session-step/restart (exited-a (restart-standing/restarted
+                                                    1)))))))
+
+(deftest plans-a-first-restart-for-a-stopped-session-on-its-turn
+  (assert (= (steps-for-a (vec) session-state/stopped)
+             (vec (session-step/restart
+                    (assoc (exited-a (restart-standing/restarted 1))
+                           :state session-state/stopped))))))
+
+(deftest plans-nothing-for-a-working-session-without-a-record
+  (assert (empty? (steps-for-a (vec) session-state/working))))
+
+(deftest keeps-the-count-of-a-working-session-on-the-same-turn
+  (assert (= (steps-for-a (vec (record-a (restart-standing/restarted 1)))
+                          session-state/working)
+             (vec (session-step/keep (record-a (restart-standing/restarted
+                                                 1)))))))
+
+(deftest drops-the-count-once-rmap-no-longer-names-the-turn
+  (assert (empty? (steps-without-turn-state
+                    (vec (record-a (restart-standing/restarted 1)))
+                    (vec)
+                    (vec (listed "build-a" "kogworks" session-state/exited))))))
+
+(deftest starts-a-fresh-count-on-a-new-turn-of-the-same-session
+  (let (later (assoc (build-a-work) :started (some 13)))
+    (assert (= (steps-without-turn-state
+                 (vec (record-a restart-standing/given-up))
+                 (vec (clone later))
+                 (vec (listed "build-a" "kogworks" session-state/exited)))
+               (vec (session-step/restart (assoc
+                                            (a-stuck-turn)
+                                            :record (assoc (fresh-record later)
+                                                           :standing (restart-standing/restarted
+                                                                       1))
+                                            :state session-state/exited)))))))
+
+(deftest plans-nothing-for-a-session-off-its-turn
+  (assert (empty? (steps-without-turn-state
+                    (vec)
+                    (vec (build-a-work))
+                    (vec (listed "build-a" "kogworks" session-state/working)
+                         (listed "build-z" "kogworks" session-state/exited))))))
+
+(deftest starts-rather-than-restarts-a-same-named-session-in-another-repo
+  (assert (= (steps-without-turn-state
+               (vec)
+               (vec (build-a-work))
+               (vec (listed "build-a" "other-repo" session-state/exited)))
+             (vec (session-step/start (missing-of (started-record (build-a-work)
+                                                                  1)
+                                                  start-kind/work))))))
+
+(deftest plans-a-first-start-for-a-missing-work-session
+  (assert (= (steps-with-nothing-listed (vec) (build-a-work))
+             (vec (session-step/start (missing-of (started-record (build-a-work)
+                                                                  1)
+                                                  start-kind/work))))))
+
+(deftest plans-a-first-start-for-a-missing-live-reviewer
+  (assert (= (steps-with-nothing-listed (vec) (review-b-review))
+             (vec (session-step/start (missing-of (started-record (review-b-review)
+                                                                  1)
+                                                  start-kind/review))))))
+
+(deftest plans-nothing-for-a-missing-fix-session
+  (assert (empty? (steps-with-nothing-listed (vec) (build-b-fix)))))
+
+(deftest keeps-the-restart-count-when-a-restarted-session-goes-missing
+  (assert (= (steps-with-nothing-listed (vec (record-a (restart-standing/restarted
+                                                         1)))
+                                        (build-a-work))
+             (vec (session-step/start
+                    (missing-of (assoc (record-a (restart-standing/restarted 1))
+                                       :starts (start-standing/started 1))
+                                start-kind/work))))))
+
+(deftest keeps-the-restart-count-of-a-waiting-session
+  (assert (= (steps-for-a-at (vec (record-a (restart-standing/restarted 1)))
+                             session-state/waiting 60)
+             (vec (session-step/keep (assoc (record-a (restart-standing/restarted
+                                                        1))
+                                            :idle-since (some 60)))))))
+
+(deftest clears-the-idle-time-of-a-session-that-works-again
+  (assert
+    (= (steps-for-a-at (vec (waiting-a (nudge-standing/nudged 1) (some 960)))
+                       session-state/working 1200)
+       (vec (session-step/keep (waiting-a (nudge-standing/nudged 1) none))))))
