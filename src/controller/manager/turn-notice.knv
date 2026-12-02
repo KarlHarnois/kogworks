@@ -1,0 +1,102 @@
+(module
+  "Decides what the controller tells the manager, and the log line it prints, when a worker or reviewer session on its turn fails or is left alone.")
+
+(use controller/failure/failure controller-error
+                                error->message)
+
+(use controller/log/log log-status)
+(use controller/runner/runner session-state state->text)
+
+(use controller/session/session-watch give-up-cause
+                                      max-nudges
+                                      max-restarts
+                                      max-starts
+                                      session-turn
+                                      turn-kind->text)
+
+(export ->turn-notice failure-text give-up-notice
+        missing-notice start-failure-notice
+        turn-failure-message turn-notice)
+
+(defstruct turn-notice
+  :message string
+  :status log-status
+  :lead string)
+
+(type give-up-notice
+  (fn ((ref session-turn)
+       (ref session-state)
+       (ref give-up-cause))
+    turn-notice))
+
+(defn give-up-notice (turn state cause)
+  (->turn-notice :message (turn-failure-message turn
+                                                (str "session "
+                                                     (:session turn)
+                                                     " is still "
+                                                     (state->text state)
+                                                     (give-up-reason cause)
+                                                     ", so the controller leaves it"))
+                 :status (give-up-status cause)
+                 :lead (str (:session turn) " still stuck · ")))
+
+(type missing-notice
+  (fn ((ref session-turn)) turn-notice))
+
+(defn missing-notice (turn)
+  (->turn-notice :message (turn-failure-message turn
+                                                (str "session "
+                                                     (:session turn)
+                                                     " is still missing after "
+                                                     max-starts
+                                                     " starts, so the controller leaves it"))
+                 :status log-status/stuck
+                 :lead (str (:session turn) " still missing · ")))
+
+(type start-failure-notice
+  (fn ((ref session-turn) (ref controller-error))
+    turn-notice))
+
+(defn start-failure-notice (turn failure)
+  (->turn-notice :message (turn-failure-message turn
+                                                (str "the start of missing session "
+                                                     (:session turn)
+                                                     " failed: "
+                                                     (failure-text failure)))
+                 :status log-status/stuck
+                 :lead (str (:session turn) " start failed · ")))
+
+(type turn-failure-message
+  (fn ((ref session-turn) string) string))
+
+(defn turn-failure-message (turn reason)
+  (str (turn-kind->text (:kind turn))
+       ": "
+       (:item turn)
+       ": " reason ". Read `rmap item show "
+       (:item turn)
+       "`."))
+
+(type failure-text
+  (fn ((ref controller-error)) string))
+
+(defn failure-text (failure)
+  (match failure
+    ((command-failed report)
+     (str "`"
+          (:command report)
+          "` exited "
+          (:code report)
+          ": "
+          (:detail report)))
+    (_ (error->message failure))))
+
+(defn give-up-reason (cause)
+  (match cause
+    (restart-limit (str " after " max-restarts " restarts"))
+    (nudge-limit (str " after " max-nudges " nudge"))))
+
+(defn give-up-status (cause)
+  (match cause
+    (restart-limit log-status/stuck)
+    (nudge-limit log-status/waiting)))

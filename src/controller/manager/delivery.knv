@@ -1,0 +1,152 @@
+(module
+  "Picks the settled decisions and superseding rulings that rmap lists for delivery and that are due a notice to the manager.")
+
+(use controller/process ->command command)
+
+(use controller/rmap/rules action-kind actor next-action
+                           next-line subject)
+
+(export ->delivery ->delivery-clock delivery delivery-clock
+        delivery-id delivery-message delivery-subject
+        due-deliveries notify-command read-command)
+
+(defstruct delivery
+  :subject delivery-subject
+  :title (option string)
+  :manager string)
+
+(defenum delivery-subject
+  (decision string)
+  (ruling string))
+
+(defstruct delivery-clock
+  :now int
+  :stall int)
+
+(type due-deliveries
+  (fn ((ref (vec next-line))
+       (ref delivery-clock))
+    (vec delivery)))
+
+(defn due-deliveries (lines clock)
+  (reduce lines (vec)
+    (fn (due line) (with-line-deliveries due line clock))))
+
+(type delivery-message
+  (fn ((ref delivery)) string))
+
+(defn delivery-message (delivery)
+  (str (subject-noun (:subject delivery))
+       " "
+       (subject-id (:subject delivery))
+       " was settled. Run `"
+       (read-command delivery)
+       "` and apply it to work in flight."))
+
+(type read-command
+  (fn ((ref delivery)) string))
+
+(defn read-command (delivery)
+  (str "rmap "
+       (subject-command (:subject delivery))
+       " read "
+       (subject-id (:subject delivery))
+       " --session "
+       (:manager delivery)))
+
+(type notify-command
+  (fn ((ref delivery)) command))
+
+(defn notify-command (delivery)
+  (let (noun (subject-command (:subject delivery))
+        id (subject-id (:subject delivery)))
+    (->command :program (str "rmap")
+               :args (vec (clone noun)
+                          (str "notify")
+                          (clone id)
+                          (str "--session")
+                          (clone (:manager delivery))
+                          (str "--json"))
+               :label (str "rmap " noun " notify " id
+                           " --session "
+                           (:manager delivery)
+                           " --json"))))
+
+(type delivery-id
+  (fn ((ref delivery)) string))
+
+(defn delivery-id (delivery)
+  (subject-id (:subject delivery)))
+
+(defn with-line-deliveries (due line clock)
+  (reduce (:actions line) due
+    (fn (found action)
+      (with-due-action found line action clock))))
+
+(defn with-due-action (due line action clock)
+  (match (listed-delivery line action)
+    ((some delivery) (with-if-due due delivery action clock))
+    (none due)))
+
+(defn with-if-due (due delivery action clock)
+  (if (notice-due? (:notified-at action) clock)
+    (do (push! due delivery) due)
+    due))
+
+(defn notice-due? (notified-at clock)
+  (match notified-at
+    ((some at) (>= (- (:now clock) at) (:stall clock)))
+    (none true)))
+
+(type listed-delivery
+  (fn ((ref next-line) (ref next-action))
+    (option delivery)))
+
+(defn listed-delivery (line action)
+  (if (controller-actor? (:actor action))
+    (then-some (delivered-subject (:subject line) (:kind action))
+      (fn (found)
+        (map-some (clone (:session action))
+          (fn (manager)
+            (->delivery :subject found
+                        :title (clone (:title line))
+                        :manager manager)))))
+    none))
+
+(defn controller-actor? (actor-value)
+  (match actor-value
+    ((some controller) true)
+    (_ false)))
+
+(defn delivered-subject (listed kind)
+  (match kind
+    (deliver-decision (decision-delivery listed))
+    (deliver-ruling (ruling-delivery listed))
+    (_ none)))
+
+(defn decision-delivery (listed)
+  (match listed
+    ((subject/decision id _)
+     (some (delivery-subject/decision (clone id))))
+    (_ none)))
+
+(defn ruling-delivery (listed)
+  (match listed
+    ((subject/ruling id)
+     (some (delivery-subject/ruling (clone id))))
+    (_ none)))
+
+(defn subject-noun (subject)
+  (match subject
+    ((delivery-subject/decision _) (str "Decision"))
+    ((ruling _) (str "Ruling"))))
+
+(defn subject-command (subject)
+  (match subject
+    ((delivery-subject/decision _) (str "decision"))
+    ((ruling _) (str "ruling"))))
+
+(defn subject-id (subject)
+  (match subject
+    ((delivery-subject/decision id) (clone id))
+    ((ruling id) (clone id))))

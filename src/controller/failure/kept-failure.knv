@@ -1,0 +1,68 @@
+(module
+  "Prints and sends the failures that a pass's failure plan reports before the stop line.")
+
+(use controller/failure/failure error->message
+                                manager-contact)
+
+(use controller/failure/logged-failure logged-failure
+                                       logged-failure->error)
+
+(use controller/log/item/item-printer print-failure)
+(use controller/pass/pass-failures failure-plan)
+(use controller/process execute)
+(use controller/runner/runner ->send-request)
+(use controller/runner/runner-adapter send-command-for)
+
+(export ->failure-route failure-route manager-session
+        report-plan send-to-manager)
+
+(defstruct failure-route
+  :repo string
+  :remote (option string)
+  :manager (option manager-contact))
+
+(type report-plan
+  (fn ((ref failure-route) (ref failure-plan))
+    unit))
+
+(defn report-plan (route plan)
+  (do
+    (for-each (:kept plan)
+      (fn (cause)
+        (report-failure route (logged-failure/kept (clone cause)))))
+    (for-each (:later plan)
+      (fn (failure)
+        (report-failure route
+                        (logged-failure/stopped (clone failure)))))))
+
+(defn manager-session (manager)
+  (map-some (clone manager)
+    (fn (contact)
+      (clone (:session contact)))))
+
+(defn send-to-manager (repo manager message)
+  (match manager
+    ((some contact) (send-to-session repo contact message))
+    (none (do))))
+
+(type report-failure
+  (fn ((ref failure-route) logged-failure) unit))
+
+(defn report-failure (route logged)
+  (do
+    (send-to-manager (:repo route)
+                     (:manager route)
+                     (error->message (logged-failure->error logged)))
+    (print-failure (as-str (:repo route))
+                   (:remote route)
+                   (manager-session (:manager route))
+                   logged)
+    (do)))
+
+(defn send-to-session (repo contact message)
+  (let (command (send-command-for (:runner contact)
+                                  (->send-request :session (clone (:session
+                                                                    contact))
+                                                  :message (clone message)))
+        _outcome (execute repo command))
+    (do)))
