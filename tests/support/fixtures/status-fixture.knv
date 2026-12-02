@@ -1,5 +1,5 @@
 (module
-  "Builds a governed repository with a fake rmap that replays captured output, with the event times moved to now, and a fake gh that only logs its calls, and runs the status command against it.")
+  "Builds a governed repository with a fake rmap that replays captured output, with the close times moved to the time the scenario asks for, and a fake gh that only logs its calls, and runs the status command against it.")
 
 (export exit-code logged-calls prepare-status-repo
         run-status status-scenario stderr-text stdout-text)
@@ -79,11 +79,9 @@
        "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
        "printf 'rmap %s\\n' \"$*\" >> \"$root/calls\"\n"
        "case \"$1 $2\" in\n"
-       "  \"item list\") cat \"[FIXTURES]/item-list.json\" ;;\n"
+       "  \"item list\") [ITEM-LIST] \"[FIXTURES]/item-list.json\" ;;\n"
        "  \"decision list\") cat \"[FIXTURES]/decision-list.json\" ;;\n"
        "  \"item show\") cat \"[FIXTURES]/item-show-$3.json\" ;;\n"
-       "  \"log --json\") now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\n"
-       "    sed \"s/\\\"at\\\":\\\"[^\\\"]*\\\"/\\\"at\\\":\\\"$now\\\"/g\" \"[LOG]\" ;;\n"
        "  *) echo \"unexpected rmap call\" >&2; exit 2 ;;\n"
        "esac\n"))
 
@@ -93,7 +91,12 @@
        "printf 'gh %s\\n' \"$*\" >> \"$root/calls\"\n"
        "exit 1\n"))
 
-(def merges-log "tests/fixtures/rmap/merges/log.json")
+(def closed-long-ago "2000-01-01T00:00:00.000Z")
+
+(def closed-now "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)")
+
+(def replay-with-closed-at
+  (str "sed \"s/\\\"closed_at\\\":\\\"[^\\\"]*\\\"/\\\"closed_at\\\":\\\"[CLOSED-AT]\\\"/g\""))
 
 (deftype process-output (rust "std::process::Output"))
 
@@ -103,14 +106,13 @@
 
 (defn prepare-status-repo (root scenario)
   (let-try (fixtures (absolute (scenario-fixtures scenario))
-            log (absolute merges-log)
             _ (reset-dir root)
             _ (make-dir (as-str (str root "/repo/.kogworks")))
             _ (write-text (as-str (str root "/repo/.kogworks/factory.json"))
                           (as-str factory-json))
             _ (make-dir (as-str (str root "/bin")))
             _ (write-script root "rmap"
-                            (rmap-script (as-str fixtures) (as-str log))))
+                            (rmap-script (as-str fixtures) scenario)))
     (write-script root "gh" (str fake-gh-script))))
 
 (defn run-status (root args)
@@ -137,10 +139,19 @@
     (roadmap-screen "tests/fixtures/status")
     (merges "tests/fixtures/rmap/merges")))
 
-(defn rmap-script (fixtures log)
+(defn rmap-script (fixtures scenario)
   (-> (collect (split (as-str fake-rmap-script) "[FIXTURES]"))
       (join fixtures)
       (as-str)
-      (split "[LOG]")
+      (split "[ITEM-LIST]")
       collect
-      (join log)))
+      (join (as-str (item-list-replay scenario)))))
+
+(defn item-list-replay (scenario)
+  (join (collect (split (as-str replay-with-closed-at) "[CLOSED-AT]"))
+        (scenario-closed-at scenario)))
+
+(defn scenario-closed-at (scenario)
+  (match scenario
+    (roadmap-screen closed-long-ago)
+    (merges closed-now)))
