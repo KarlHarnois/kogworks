@@ -1,0 +1,145 @@
+(module
+  "Parses JSON text into a JSON value.")
+
+(use controller/rmap/json/value ->field json)
+
+(use controller/rmap/json/cursor character-at
+                                 expect-character
+                                 skip-space)
+
+(use controller/rmap/json/error json-error)
+(use controller/rmap/json/number parse-number)
+(use controller/rmap/json/string-literal parse-string)
+
+(export parse-json)
+
+(defstruct parsed
+  :value json
+  :position int)
+
+(type parse-json
+  (fn ((ref str))
+    (result json json-error)))
+
+(defn parse-json (text)
+  (let (characters (collect (chars text))
+        found (try (parse-value (ref characters) 0))
+        end (skip-space (ref characters) (:position found)))
+    (if (= end (len characters))
+      (ok (clone (:value found)))
+      (err (json-error/trailing-input end)))))
+
+(type parse-value
+  (fn ((ref (vec char)) int)
+    (result parsed json-error)))
+
+(defn parse-value (characters position)
+  (let (start (skip-space characters position))
+    (let-try (character (character-at characters start))
+      (cond
+        ((= character (char "{")) (parse-object characters start))
+        ((= character (char "[")) (parse-array characters start))
+        ((= character (char "\"")) (parse-text characters start))
+        ((= character (char "t"))
+         (parse-word characters start
+                     (str "true")
+                     (json/boolean true)))
+        ((= character (char "f"))
+         (parse-word characters start
+                     (str "false")
+                     (json/boolean false)))
+        ((= character (char "n"))
+         (parse-word characters start (str "null") json/null))
+        (else (parse-number-value characters start))))))
+
+(defn parse-text (characters position)
+  (let-try (token (parse-string characters (inc position)))
+    (ok (->parsed :value (json/text (clone (:text token)))
+                  :position (:end token)))))
+
+(defn parse-number-value (characters position)
+  (let-try (token (parse-number characters position))
+    (ok (->parsed :value (json/number (clone (:text token)))
+                  :position (:end token)))))
+
+(defn parse-word (characters position word value)
+  (if (word-at? characters position word)
+    (ok (->parsed :value value
+                  :position (+ position
+                               (count (chars (as-str word))))))
+    (err (json-error/invalid-token position word))))
+
+(defn word-at? (characters position word)
+  (let (expected (collect (chars (as-str word))))
+    (and (<= (+ position (len expected))
+             (len characters))
+         (every? (range 0 (len expected))
+           (fn (offset)
+             (= (deref (at characters (+ position offset)))
+                (deref (at expected offset))))))))
+
+(defn parse-object (characters position)
+  (let (start (skip-space characters (inc position)))
+    (let-try (character (character-at characters start))
+      (if (= character (char "}"))
+        (ok (->parsed :value (json/object (vec))
+                      :position (inc start)))
+        (parse-fields characters start (vec))))))
+
+(defn parse-fields (characters position fields)
+  (let-try (key-start (expect-character characters position (char "\""))
+            key (parse-string characters key-start)
+            colon-end (expect-character characters
+                                        (skip-space characters (:end key))
+                                        (char ":"))
+            value (parse-value characters (skip-space characters colon-end)))
+    (append-field characters
+                  (skip-space characters (:position value))
+                  (->field :key (clone (:text key))
+                           :value (clone (:value value)))
+                  fields)))
+
+(defn append-field (characters position field fields)
+  (let-try (character (character-at characters position))
+    (cond
+      ((= character (char ","))
+       (parse-fields characters
+                     (skip-space characters (inc position))
+                     (with-field! fields field)))
+      ((= character (char "}"))
+       (ok (->parsed :value (json/object (with-field! fields field))
+                     :position (inc position))))
+      (else (err (json-error/unexpected-character position character))))))
+
+(defn with-field! (fields field)
+  (do (push! fields field) fields))
+
+(defn parse-array (characters position)
+  (let (start (skip-space characters (inc position)))
+    (let-try (character (character-at characters start))
+      (if (= character (char "]"))
+        (ok (->parsed :value (json/array (vec))
+                      :position (inc start)))
+        (parse-items characters start (vec))))))
+
+(defn parse-items (characters position items)
+  (let-try (value (parse-value characters position))
+    (append-item characters
+                 (skip-space characters (:position value))
+                 (clone (:value value))
+                 items)))
+
+(defn append-item (characters position value items)
+  (let-try (character (character-at characters position))
+    (cond
+      ((= character (char ","))
+       (parse-items characters
+                    (skip-space characters (inc position))
+                    (with-item! items value)))
+      ((= character (char "]"))
+       (ok (->parsed :value (json/array (with-item! items value))
+                     :position (inc position))))
+      (else (err (json-error/unexpected-character position character))))))
+
+(defn with-item! (items item)
+  (do (push! items item) items))
