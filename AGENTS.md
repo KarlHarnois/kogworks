@@ -22,6 +22,7 @@ knave build
 knave task sync-readme-help
 knave task ledelint
 knave task check-file-lengths
+knave task check-folder-sizes
 knave task check-imports
 ./target/knave/kogworks/kogworks check .kogworks
 knave test
@@ -30,6 +31,8 @@ knave test
 `knave check`, `knave fmt` and `knave lint` do not reach `.kogworks` on their own. `kogworks check .kogworks` runs `knave check`, `knave lint` and `knave fmt --check` on `.kogworks/factory.knv`. `kogworks check .kogworks` then evaluates the factory and fails when the committed `.kogworks/factory.json` is stale. It changes no file in `.kogworks`.
 
 `knave task check-file-lengths` fails when a `.knv` file under `src/` passes 150 lines, unless `tasks/file-lengths-baseline.txt` lists the file with a count it does not pass. NEVER add a file to the baseline or raise its count. When you split a listed file to 150 lines or fewer, delete its line from the baseline. When you delete or rename a listed file, delete its line from the baseline. When you shorten a listed file that still passes 150 lines, lower its count to the new line count.
+
+**`knave task check-folder-sizes` fails when a folder holds more than 15 `.knv` files directly.** When a folder would pass 15 files, split it into subfolders by concept. NEVER add a folder to `tasks/folder-size-exceptions.txt` without the owner's decision.
 
 **A file that reaches 150 lines has more than one responsibility or leaks its internal details to its callers, so treat it as a design problem, not a space problem.** Step back, then extract each responsibility that does not belong into its own module, or hide the leaked details behind its interface.
 
@@ -78,6 +81,8 @@ knave test
 **When you add a controller action, add one entry for the action to the `actions` table in `tests/controller-convergence-test.knv`.** The test stops the controller after each command of the action. It then checks that the next start converges.
 
 ## Tests
+
+**Put the unit tests of `src/<path>/<name>.knv` in `tests/unit/<path>/<name>-tests.knv`.** A unit test checks the behavior of its file's module and MAY import other modules to build its input. Put a test that runs the built program in `tests/e2e/`. Put a check of the repository in `tests/repo/`. Put captured test data in `tests/fixtures/`, and code that several tests share in `tests/support/`.
 
 **A test factory is a function in `tests/support/factories/` that returns one record or one rmap JSON document with default values.**
 

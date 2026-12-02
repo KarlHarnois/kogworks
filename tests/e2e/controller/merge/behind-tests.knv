@@ -1,0 +1,228 @@
+(use support/brief-reminder with-reminder)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         write-fakes
+                                         write-text)
+
+(def conflict-refusal
+  (str
+    "GraphQL: merge conflict between base and head (updatePullRequestBranch)"))
+
+(def behind-item (str "rm-c0cd"))
+
+(def behind-sample-head
+  (str "95be162e1b255b5f821b8d2703f24f39e447a420"))
+
+(def running-sample-head
+  (str "a06fa79bfab2323ef67d9e6899bd07e3bda1499f"))
+
+(def unknown-sample-head
+  (str "51354d4c05c1a124df77ea34e92380ee4365fb4c"))
+
+(def conflicting-sample-head
+  (str "b392968e04431afc2847df09a9fd6836840975ac"))
+
+(def merged-sample-head
+  (str "c87bc1056470f34fa62befa0839ac60b907f2913"))
+
+(def moved-head
+  (str "1234567890abcdef1234567890abcdef12345678"))
+
+(defstruct value-file
+  :name string
+  :text string)
+
+(defn setup (name first-view files)
+  (let (root (str "target/knave/controller-tests/" name))
+    (let-try (_ (prepare-repo (as-str root))
+              _ (write-fakes (as-str root) (behind-settings first-view))
+              _ (write-files root (common-files))
+              _ (write-files root files))
+      (ok root))))
+
+(defn behind-settings (first-view)
+  (assoc (default-settings (str "{\"next\":[]}")
+                           (str "{\"ready\":[]}"))
+         :items-json (rmap-fixture "refresh/refresh-items")
+         :view-json first-view
+         :later-view-json (merged-view)
+         :slug (str "fake-owner/fake-repo")
+         :required-checks (str "1")))
+
+(defn run (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--once")
+                       (str "--merge-retry-delay")
+                       (str "0")
+                       (str "--merge-timeout")
+                       (str "1000000000"))))
+
+(defn sequence-text (root)
+  (unwrap-ok (read-text (as-str (str root "/sequence")))))
+
+(defn write-files (root files)
+  (loop (index 0)
+    (if (>= index (len files))
+      (ok (do))
+      (match (write-text (as-str (str root "/" (:name (at files index))))
+                         (as-str (:text (at files index))))
+        ((err reason) (err reason))
+        ((ok _) (recur (inc index)))))))
+
+(defn common-files ()
+  (vec (item-file "rm-b156")
+       (item-file "rm-8889")
+       (item-file behind-item)
+       (item-file "rm-5e8c")
+       (item-file "rm-7c9c")
+       (->value-file :name (str "view-102.json")
+                     :text (unknown-view "b"))
+       (->value-file :name (str "view-104.json")
+                     :text (unknown-view "d"))
+       (->value-file :name (str "view-105.json")
+                     :text (unknown-view "e"))
+       (->value-file :name (str "events.log")
+                     :text (unwrap-ok (read-text "tests/fixtures/rmap/refresh/refresh-merging-events.jsonl")))
+       (->value-file :name (str "event-id") :text (str "21"))
+       (->value-file :name (str "item-log-from-events")
+                     :text (str))))
+
+(defn behind-files (after-update)
+  (vec (->value-file :name (str "view-103.json")
+                     :text (behind-view))
+       (->value-file :name (str "view-103-after-update.json")
+                     :text after-update)))
+
+(defn item-file (id)
+  (->value-file :name (str "item-" id ".json")
+                :text (rmap-fixture (str "refresh/refresh-item-" id))))
+
+(defn behind-view ()
+  (replace-text (gh-fixture "pr-view-133-behind")
+                behind-sample-head
+                (approved-head "c")))
+
+(defn updated-view ()
+  (replace-text (gh-fixture "pr-view-97-running-checks")
+                running-sample-head moved-head))
+
+(defn unknown-view (letter)
+  (replace-text (gh-fixture "pr-view-97-unknown")
+                unknown-sample-head
+                (approved-head letter)))
+
+(defn clean-view ()
+  (replace-text (unknown-view "a")
+                (str "\"UNKNOWN\",\"mergeable\":\"UNKNOWN\"")
+                (str "\"CLEAN\",\"mergeable\":\"MERGEABLE\"")))
+
+(defn conflicting-view ()
+  (replace-text (gh-fixture "pr-view-96-conflicting")
+                conflicting-sample-head
+                (approved-head "c")))
+
+(defn merged-view ()
+  (replace-text (gh-fixture "pr-view-94-merged")
+                merged-sample-head
+                (approved-head "a")))
+
+(defn rmap-fixture (name)
+  (fixture (str "rmap/" name)))
+
+(defn gh-fixture (name)
+  (fixture (str "gh/" name)))
+
+(defn fixture (path)
+  (unwrap-ok (read-text (as-str (str "tests/fixtures/" path ".json")))))
+
+(defn replace-text (text old new)
+  (join (collect (split (as-str text) (as-str old)))
+        (as-str new)))
+
+(defn approved-head (letter)
+  (join (collect (map (range 0 40) (fn (_) (str letter))))
+        ""))
+
+(defn occurrences (text needle)
+  (dec (len (collect (split (as-str text) (as-str needle))))))
+
+(defn update-sequence ()
+  (str (update-line)
+       (view-line)
+       "rmap pr head " behind-item " " moved-head "\n"))
+
+(defn update-line () (str "gh pr update-branch 103\n"))
+
+(defn view-line ()
+  (str "gh pr view 103"
+       " --json state,headRefOid,mergeStateStatus,mergeable,baseRefName,statusCheckRollup\n"))
+
+(defn rebase-text ()
+  (str "rebase: " behind-item ": PR 103"
+       " has merge conflicts and `gh pr update-branch 103"
+       "` exited 1: " conflict-refusal
+       ". Rebase the pull request branch on main, push it, and record"
+       " a fixed report with the new head. A fresh review is needed"
+       " at the new head."))
+
+(deftest updates-a-behind-build-that-the-controller-did-not-merge-past
+  (let (root (unwrap-ok (setup "behind-hand-merge"
+                               (unknown-view "a")
+                               (behind-files (updated-view))))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (as-str sequence)
+                       (as-str (update-sequence))))
+    (assert (= (occurrences sequence (update-line)) 1))
+    (assert (not (contains? (as-str sequence) "gh pr merge")))))
+
+(deftest hands-back-a-behind-build-whose-update-conflicts
+  (let (files (behind-files (conflicting-view))
+        _ (push! files
+                 (->value-file :name (str "update-103-error")
+                               :text (clone conflict-refusal)))
+        root (unwrap-ok (setup "behind-conflict" (unknown-view "a") files))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (as-str sequence)
+                       (as-str
+                         (str "ringleader send build-"
+                              behind-item " "
+                              (with-reminder (str "build-" behind-item)
+                                             (rebase-text))
+                              "\n" "rmap item advance "
+                              behind-item " fixing\n"))))))
+
+(deftest updates-a-behind-head-once-in-a-pass-that-merges
+  (let (root (unwrap-ok (setup "behind-after-merge"
+                               (clean-view)
+                               (behind-files (updated-view))))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (as-str sequence) "gh pr merge 101"))
+    (assert (contains? (as-str sequence)
+                       (as-str (update-sequence))))
+    (assert (= (occurrences sequence (update-line)) 1))))
+
+(deftest waits-for-the-checks-of-an-updated-head
+  (let (root (unwrap-ok (setup "behind-updated-head"
+                               (unknown-view "a")
+                               (vec (->value-file :name (str "view-103.json")
+                                                  :text (replace-text (updated-view)
+                                                                      moved-head
+                                                                      (approved-head
+                                                                        "c"))))))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (as-str sequence)
+                       (as-str (view-line))))
+    (assert (not (contains? (as-str sequence) "update-branch")))))

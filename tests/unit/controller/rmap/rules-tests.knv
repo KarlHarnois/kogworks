@@ -1,0 +1,380 @@
+(use support/factories/rmap-items ready-item
+                                  ready-list->json)
+
+(use support/factories/rmap-next a-next-decision a-next-item
+                                 item-entry next-action-of
+                                 next-list->json
+                                 rmap-next-entry
+                                 session-action-of)
+
+(use support/factories/rmap-roadmaps a-roadmap-document
+                                     roadmap-list->json)
+
+(use support/factories/rules a-line-detail an-item-action)
+(use controller/rmap/fields field-error)
+(use controller/rmap/json parse-json)
+(use controller/item/item review-kind)
+(use controller/item/item-status item-status)
+
+(use controller/rmap/rules action-kind action-kind->text
+                           actor controller-actions
+                           first-dispatch item-kind
+                           lists-action? parse-next-response
+                           parse-ready-response
+                           roadmap-max-active subject)
+
+(def untitled-next
+  (str "{\"next\":[{\"actions\":[{\"action\":\"send-fixes\","
+       "\"actor\":\"manager\",\"session\":\"build-rm-19f3\"}],"
+       "\"item\":\"rm-19f3\",\"kind\":\"build\",\"roadmap\":\"demo\","
+       "\"status\":\"in_review\"}],\"schema_version\":4}"))
+
+(defn uncapped-roadmaps () (roadmaps-capped-at none))
+
+(defn fractional-cap-roadmaps ()
+  (replace-text (capped-roadmaps)
+                "\"max_active\":3" "\"max_active\":2.5"))
+
+(defn text-cap-roadmaps ()
+  (replace-text (capped-roadmaps)
+                "\"max_active\":3" "\"max_active\":\"3\""))
+
+(defn capped-roadmaps ()
+  (roadmaps-capped-at (some 3)))
+
+(defn roadmaps-capped-at (max-active)
+  (roadmap-list->json (vec (assoc (a-roadmap-document)
+                                  :name (str "capped")
+                                  :max-active max-active)
+                           (assoc (a-roadmap-document)
+                                  :id (str "rm-dd86")
+                                  :name (str "open")
+                                  :max-active none))))
+
+(defn replace-text (text old new)
+  (join (collect (split (as-str text) old))
+        new))
+
+(defn controller-next (action item)
+  (next-list->json (vec (rmap-next-entry/item (assoc (a-next-item)
+                                                     :item (str item)
+                                                     :kind (str "build")
+                                                     :status (str "open")
+                                                     :title (str "Fake item")
+                                                     :next-actions (vec (next-action-of
+                                                                          action
+                                                                          "controller")))))))
+
+(defn ignored-next ()
+  (next-list->json (vec (item-entry
+                          "rm-1" "build"
+                          (session-action-of "review" "worker" "review-rm-1"))
+                        (item-entry "rm-2" "build"
+                                    (next-action-of "wait" "controller"))
+                        (item-entry "rm-3" "build"
+                                    (next-action-of "send-fixes" "manager"))
+                        (item-entry "rm-4" "build"
+                                    (next-action-of "dispatch" "controller")))))
+
+(defn decision-next ()
+  (next-list->json (vec (rmap-next-entry/decision (assoc (a-next-decision)
+                                                         :decision (str "rm-d1")
+                                                         :title (str "Fake decision")
+                                                         :next-actions (vec (next-action-of
+                                                                              "ask"
+                                                                              "manager"))))
+                        (item-entry "rm-5" "build"
+                                    (next-action-of "merge" "controller")))))
+
+(defn ready-of (items) (ready-list->json items))
+
+(defn first-action-kind (name)
+  (map-some (first (fixture-actions name))
+    (fn (action) (clone (:kind action)))))
+
+(defn fixture-actions (name)
+  (controller-actions (unwrap-ok (next-lines-from (rmap-fixture name)))))
+
+(defn rmap-fixture (name)
+  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/" name ".json")))))
+
+(defn ready-items-from (text)
+  (match (parse-json (as-str text))
+    ((ok document) (parse-ready-response document))
+    ((err _) (err (str "invalid JSON")))))
+
+(defn assert-controller-action (next-text action item)
+  (match (next-lines-from next-text)
+    ((ok lines)
+     (assert-first-action (controller-actions lines) action item))
+    ((err _) (assert false))))
+
+(defn assert-first-action (actions action item)
+  (assert (not (empty? actions)))
+  (assert-action (at actions 0) action item))
+
+(defn assert-action (found action item)
+  (assert (= (as-str (action-kind->text (:kind found)))
+             (as-str action)))
+  (assert (= (as-str (:item found)) (as-str item))))
+
+(defn assert-no-controller-action (next-text)
+  (match (next-lines-from next-text)
+    ((ok lines) (assert (empty? (controller-actions lines))))
+    ((err _) (assert false))))
+
+(defn next-lines-from (text)
+  (match (parse-json (as-str text))
+    ((ok document) (parse-next-response document))
+    ((err _) (err (str "invalid JSON")))))
+
+(defn assert-controller-actor (actor-value)
+  (match actor-value
+    ((some controller) (assert true))
+    (_ (assert false))))
+
+(defn assert-first-item (found id)
+  (match found
+    ((some item) (assert (= (as-str (:id item)) (as-str id))))
+    (none (assert false))))
+
+(defn assert-no-item (found)
+  (match found
+    (none (assert true))
+    (_ (assert false))))
+
+(defn max-active-from (text roadmap)
+  (roadmap-max-active (unwrap-ok (parse-json (as-str text)))
+                      roadmap))
+
+(defn non-whole-number? (outcome)
+  (match outcome
+    ((err (non-whole-number-field path _))
+     (= path (str "roadmaps[name=capped].max_active")))
+    (_ false)))
+
+(defn fixture-lines (scenario name)
+  (unwrap-ok (parse-next-response (ref (unwrap-ok (parse-json (as-str (fixture-text
+                                                                        scenario
+                                                                        name))))))))
+
+(defn fixture-text (scenario name)
+  (str (trim (as-str (unwrap-ok (slurp (as-str
+                                         (str "tests/fixtures/rmap/refusal/"
+                                              scenario "/"
+                                              name))))))))
+
+(defn merge-action ()
+  (assoc (an-item-action)
+         :item (fixture-text "merge" "id")
+         :kind action-kind/merge))
+
+(deftest roadmap-max-active-reads-the-named-roadmap-cap
+  (assert (= (max-active-from (capped-roadmaps) "capped")
+             (ok (some 3)))))
+
+(deftest roadmap-max-active-is-none-for-a-cleared-cap
+  (assert (= (max-active-from (capped-roadmaps) "open")
+             (ok none)))
+  (assert (= (max-active-from (uncapped-roadmaps) "capped")
+             (ok none))))
+
+(deftest roadmap-max-active-rejects-a-missing-roadmap
+  (assert (= (max-active-from (capped-roadmaps) "missing")
+             (err (field-error/missing-field (str "roadmaps[name=missing]"))))))
+
+(deftest roadmap-max-active-rejects-a-fractional-cap
+  (assert (non-whole-number? (max-active-from (fractional-cap-roadmaps)
+                                              "capped"))))
+
+(deftest roadmap-max-active-rejects-a-text-cap
+  (assert (= (max-active-from (text-cap-roadmaps) "capped")
+             (err (field-error/non-number-field (str "roadmaps[name=capped].max_active"))))))
+
+(deftest parse-next-response-reads-a-line
+  (match (next-lines-from (controller-next "review" "rm-1"))
+    ((ok lines)
+     (assert (= (len lines) 1))
+     (let (line (clone (at lines 0)))
+       (assert (= (:subject line)
+                  (subject/item (str "rm-1")
+                                (assoc (a-line-detail)
+                                       :kind item-kind/build
+                                       :status item-status/open
+                                       :title (str "Fake item")))))
+       (assert (= (len (:actions line)) 1))
+       (let (action (clone (at (:actions line) 0)))
+         (assert (= (action-kind->text (:kind action))
+                    (str "review")))
+         (assert-controller-actor (:actor action)))))
+    ((err _) (assert false))))
+
+(deftest parse-next-response-reads-a-decision
+  (match (next-lines-from (decision-next))
+    ((ok lines)
+     (assert (= (len lines) 2))
+     (assert (= (:subject (clone (at lines 0)))
+                (subject/decision (str "rm-d1") (str "Fake decision")))))
+    ((err _) (assert false))))
+
+(deftest parse-next-response-rejects-a-decision-without-a-title
+  (match (next-lines-from (str "{\"next\":[{\"decision\":\"rm-d1\","
+                               "\"actions\":[]}]}"))
+    ((err reason)
+     (assert (= reason (str "`title` is missing"))))
+    ((ok _) (assert false))))
+
+(deftest parse-next-response-rejects-a-line-without-a-subject
+  (match (next-lines-from (str "{\"next\":[{\"actions\":[]}]}"))
+    ((err reason) (assert (= reason (str "`item` is missing"))))
+    ((ok _) (assert false))))
+
+(deftest parse-next-response-rejects-a-missing-next
+  (let (document (unwrap-ok (parse-json (as-str (str "{}")))))
+    (match (parse-next-response document)
+      ((err reason) (assert (= reason (str "`next` is missing"))))
+      ((ok _) (assert false)))))
+
+(deftest controller-actions-finds-a-controller-review
+  (assert-controller-action (controller-next "review" "rm-1")
+                            (str "review")
+                            (str "rm-1")))
+
+(deftest controller-actions-finds-a-controller-verify
+  (assert-controller-action (controller-next "verify" "rm-2")
+                            (str "verify")
+                            (str "rm-2")))
+
+(deftest controller-actions-finds-a-controller-merge
+  (assert-controller-action (controller-next "merge" "rm-3")
+                            (str "merge")
+                            (str "rm-3")))
+
+(deftest controller-actions-skips-a-decision
+  (assert-controller-action (decision-next)
+                            (str "merge")
+                            (str "rm-5")))
+
+(deftest controller-actions-ignores-other-actors
+  (assert-no-controller-action (ignored-next)))
+
+(deftest controller-actions-lists-every-controller-action-in-order
+  (let (lines (unwrap-ok
+                (next-lines-from
+                  (next-list->json
+                    (vec (item-entry "rm-1" "build"
+                                     (next-action-of "merge" "controller"))
+                         (item-entry "rm-2" "build"
+                                     (next-action-of "send-fixes" "manager"))
+                         (item-entry "rm-3" "build"
+                                     (next-action-of "review" "controller"))))))
+        actions (controller-actions lines))
+    (assert (= (len actions) 2))
+    (assert-action (at actions 0)
+                   (str "merge")
+                   (str "rm-1"))
+    (assert-action (at actions 1)
+                   (str "review")
+                   (str "rm-3"))))
+
+(deftest parse-ready-response-reads-items
+  (match (ready-items-from (ready-of (vec (ready-item "rm-1" "research")
+                                          (ready-item "rm-2" "build"))))
+    ((ok items)
+     (assert (= (len items) 2))
+     (let (first-item (clone (at items 0)))
+       (assert (= (:id first-item) (str "rm-1")))))
+    ((err _) (assert false))))
+
+(deftest parse-ready-response-rejects-a-missing-ready
+  (let (document (unwrap-ok (parse-json (as-str (str "{}")))))
+    (match (parse-ready-response document)
+      ((err reason)
+       (assert (= reason (str "`ready` is missing"))))
+      ((ok _) (assert false)))))
+
+(deftest first-dispatch-takes-the-first-ready-item
+  (match (ready-items-from (ready-of (vec (ready-item "rm-1" "research")
+                                          (ready-item "rm-2" "build")
+                                          (ready-item "rm-3" "design"))))
+    ((ok items)
+     (assert-first-item (first-dispatch items) (str "rm-1")))
+    ((err _) (assert false))))
+
+(deftest first-dispatch-takes-a-design
+  (match (ready-items-from (ready-of (vec (ready-item "rm-1" "design"))))
+    ((ok items)
+     (assert-first-item (first-dispatch items) (str "rm-1")))
+    ((err _) (assert false))))
+
+(deftest first-dispatch-is-none-without-items
+  (match (ready-items-from (ready-of (vec)))
+    ((ok items) (assert-no-item (first-dispatch items)))
+    ((err _) (assert false))))
+
+(deftest action-kind->text-names-each-action
+  (assert (= (action-kind->text action-kind/work) (str "work")))
+  (assert (= (action-kind->text action-kind/dispatch)
+             (str "dispatch")))
+  (assert (= (action-kind->text (action-kind/review none))
+             (str "review")))
+  (assert (= (action-kind->text action-kind/verify) (str "verify")))
+  (assert (= (action-kind->text action-kind/merge) (str "merge")))
+  (assert (= (action-kind->text action-kind/send-fixes)
+             (str "send-fixes")))
+  (assert (= (action-kind->text action-kind/wait) (str "wait")))
+  (assert (= (action-kind->text (action-kind/other (str "custom")))
+             (str "custom"))))
+
+(deftest parse-next-response-rejects-an-item-line-without-a-title
+  (assert (= (next-lines-from untitled-next)
+             (err (str "`title` is missing")))))
+
+(deftest controller-actions-reads-a-design-review-kind
+  (assert (= (first-action-kind "next/next-design-review-design")
+             (some (action-kind/review (some review-kind/design))))))
+
+(deftest controller-actions-reads-a-behavior-review-kind
+  (assert (= (first-action-kind "next/next-design-review-behavior")
+             (some (action-kind/review (some review-kind/behavior))))))
+
+(deftest controller-actions-reads-a-merge-without-a-review-kind
+  (assert (= (first-action-kind "next/next-stop-merge")
+             (some action-kind/merge))))
+
+(deftest controller-actions-takes-no-step-while-a-stop-decision-waits
+  (assert (empty? (fixture-actions "next/next-stop-asked"))))
+
+(deftest controller-actions-merges-after-the-owner-accepts-a-merge-stop
+  (assert-first-action (fixture-actions "next/next-stop-merge")
+                       (str "merge")
+                       (str "rm-0009")))
+
+(deftest parse-next-response-rejects-an-unknown-review-kind
+  (assert (= (next-lines-from (next-list->json
+                                (vec (item-entry
+                                       "rm-1" "build"
+                                       (assoc (next-action-of "review"
+                                                              "controller")
+                                              :review-kind (some (str "security")))))))
+             (err (str "`review_kind` is not behavior or design")))))
+
+(deftest lists-the-merge-before-the-build-moved
+  (assert (lists-action? (ref (fixture-lines "merge" "next-before.json"))
+                         (ref (merge-action)))))
+
+(deftest does-not-list-the-merge-after-the-build-moved
+  (assert (not (lists-action? (ref (fixture-lines "merge" "next-after.json"))
+                              (ref (merge-action))))))
+
+(deftest does-not-list-another-kind-for-the-item
+  (assert (not (lists-action? (ref (fixture-lines "merge" "next-before.json"))
+                              (ref (assoc (an-item-action)
+                                          :item (fixture-text "merge" "id")
+                                          :kind (action-kind/review none)))))))
+
+(deftest lists-a-dispatch-for-an-open-item
+  (assert (lists-action? (ref (fixture-lines "claim" "next-before.json"))
+                         (ref (assoc (an-item-action)
+                                     :item (fixture-text "claim" "id")
+                                     :kind action-kind/dispatch)))))

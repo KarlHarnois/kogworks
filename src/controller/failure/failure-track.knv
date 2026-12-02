@@ -1,0 +1,99 @@
+(module
+  "Chooses the track that a failure line shows for the item, from the failure, the item kind and whether the controller kept running.")
+
+(use controller/failure/failure brief-role controller-error)
+(use controller/log/log stage-state track)
+(use controller/failure/logged-failure failure-effect)
+(use controller/rmap/rules item-kind)
+
+(export failure-track)
+
+(defenum failed-stage
+  dispatch
+  review
+  verify
+  merge)
+
+(defn failure-track (kind failure effect)
+  (track-for-effect (stopped-failure-track kind failure)
+                    effect))
+
+(defn stopped-failure-track (kind failure)
+  (match failure
+    ((merge-failed _) (build-failed-track failed-stage/merge))
+    ((command-failed report)
+     (failure-action-track kind (:action report)))
+    ((start-failed start)
+     (failure-action-track kind (:action (:failure start))))
+    ((out-of-scope report)
+     (failure-action-track kind (:action report)))
+    ((placeholder-left _ _ role)
+     (placeholder-failed-track kind role))
+    (_ (failure-action-track kind (str "dispatch")))))
+
+(defn track-for-effect (failed effect)
+  (match effect
+    (failure-effect/stop failed)
+    (failure-effect/keep-running (sent-back-track failed))))
+
+(defn sent-back-track (failed)
+  (match failed
+    ((build-track build review merge)
+     (track/build-track (sent-back-stage build)
+                        (sent-back-stage review)
+                        (sent-back-stage merge)))
+    ((write-track write accept)
+     (track/write-track (sent-back-stage write)
+                        (sent-back-stage accept)))
+    ((raise-decide-track raise decide)
+     (track/raise-decide-track (sent-back-stage raise)
+                               (sent-back-stage decide)))
+    (unknown-track track/unknown-track)))
+
+(defn sent-back-stage (state)
+  (match state
+    (stage-state/failed stage-state/sent-back)
+    (_ state)))
+
+(defn placeholder-failed-track (kind role)
+  (failure-action-track kind (brief-role-action role)))
+
+(defn brief-role-action (role)
+  (match role
+    (brief-role/manager (str "start manager"))
+    (brief-role/worker (str "dispatch"))
+    (brief-role/reviewer (str "review"))))
+
+(defn failure-action-track (kind action)
+  (match kind
+    (build (build-failed-track (failed-stage-of-text action)))
+    (unknown track/unknown-track)
+    (_ (write-failed-track (failed-stage-of-text action)))))
+
+(defn build-failed-track (action)
+  (match action
+    (failed-stage/dispatch (track/build-track stage-state/failed
+                                              stage-state/waiting
+                                              stage-state/waiting))
+    (failed-stage/review (track/build-track stage-state/done
+                                            stage-state/failed
+                                            stage-state/waiting))
+    (failed-stage/verify (track/build-track stage-state/done
+                                            stage-state/failed
+                                            stage-state/waiting))
+    (failed-stage/merge (track/build-track stage-state/done
+                                           stage-state/done
+                                           stage-state/failed))))
+
+(defn write-failed-track (action)
+  (match action
+    (failed-stage/dispatch (track/write-track stage-state/failed
+                                              stage-state/waiting))
+    (_ (track/write-track stage-state/done stage-state/failed))))
+
+(defn failed-stage-of-text (text)
+  (cond
+    ((= (as-str text) (str "review")) failed-stage/review)
+    ((= (as-str text) (str "verify")) failed-stage/verify)
+    ((= (as-str text) (str "merge")) failed-stage/merge)
+    (else failed-stage/dispatch)))

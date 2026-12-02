@@ -1,0 +1,118 @@
+(module
+  "Opens a review session with `rmap review start`, reads the earlier design reviews it prints, and ends the session when the reviewer cannot start.")
+
+(use controller/design-review/design-review-records parse-earlier-reviews)
+(use controller/design-review/finding-record review-records-error->message)
+
+(use controller/failure/failure ->action-failure
+                                ->session-start-failure
+                                command-effect
+                                controller-error
+                                error->message)
+
+(use controller/rmap/json json-error->message parse-json)
+
+(use controller/process ->command command-detail execute
+                        successful?)
+
+(use controller/failure/rmap-error rmap-error-of)
+(use controller/session/session abandon-command)
+
+(export ->review-opening abandon-after-failure
+        open-review-session review-opening start-output)
+
+(defenum start-output
+  ignored
+  earlier-reviews)
+
+(defstruct review-opening
+  :action string
+  :item string
+  :session string)
+
+(defn open-review-session (repo opening output)
+  (let (command (review-start-command opening output))
+    (let (outcome (execute repo (clone command)))
+      (if (successful? outcome)
+        (reviews-after-start repo opening command outcome output)
+        (err (command-failure opening command outcome))))))
+
+(defn abandon-after-failure (repo opening failure)
+  (let (abandon (abandon-command (:session opening)))
+    (let (outcome (execute repo (clone abandon)))
+      (if (successful? outcome)
+        (err failure)
+        (err (abandon-failure opening abandon outcome failure))))))
+
+(defn reviews-after-start (repo opening command outcome output)
+  (match output
+    (ignored (ok (vec)))
+    (earlier-reviews (read-earlier-reviews repo opening command outcome))))
+
+(defn read-earlier-reviews (repo opening command outcome)
+  (match (earlier-reviews-of (:stdout outcome))
+    ((ok reviews) (ok reviews))
+    ((err reason)
+     (abandon-after-failure repo opening
+                            (invalid-output opening command reason)))))
+
+(defn earlier-reviews-of (text)
+  (then-ok (map-err (parse-json (as-str text)) json-error->message)
+    (fn (document)
+      (map-err (parse-earlier-reviews (ref document))
+               review-records-error->message))))
+
+(defn review-start-command (opening output)
+  (let (args (start-args opening output))
+    (->command :program (str "rmap")
+               :label (str "rmap " (join args " "))
+               :args args)))
+
+(defn start-args (opening output)
+  (let (args (vec (str "review")
+                  (str "start")
+                  (clone (:item opening))
+                  (str "--session")
+                  (clone (:session opening))))
+    (match output
+      (ignored args)
+      (earlier-reviews (with-json! args)))))
+
+(defn with-json! (args)
+  (do (push! args (str "--json")) args))
+
+(defn invalid-output (opening command reason)
+  (controller-error/command-failed
+    (->action-failure :effect command-effect/ledger-change
+                      :action (clone (:action opening))
+                      :item (some (clone (:item opening)))
+                      :command (clone (:label command))
+                      :code 0
+                      :detail (str "invalid review start JSON: " reason)
+                      :rmap-error none)))
+
+(defn command-failure (opening command outcome)
+  (controller-error/command-failed (->action-failure
+                                     :effect command-effect/ledger-change
+                                     :action (clone (:action opening))
+                                     :item (some (clone (:item opening)))
+                                     :command (clone (:label command))
+                                     :code (:code outcome)
+                                     :detail (command-detail outcome)
+                                     :rmap-error (rmap-error-of outcome))))
+
+(defn abandon-failure (opening abandon outcome failure)
+  (controller-error/start-failed
+    (->session-start-failure :failure (->action-failure
+                                        :effect command-effect/ledger-change
+                                        :action (clone (:action opening))
+                                        :item (some (clone (:item opening)))
+                                        :command (clone (:label abandon))
+                                        :code (:code outcome)
+                                        :detail (str (error->message failure)
+                                                     "; session end exited "
+                                                     (:code outcome)
+                                                     ": "
+                                                     (command-detail outcome))
+                                        :rmap-error (rmap-error-of outcome))
+                             :session (clone (:session opening)))))

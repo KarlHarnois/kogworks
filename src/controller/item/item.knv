@@ -1,0 +1,292 @@
+(module
+  "Reads the item detail that rmap prints for a review, with the review kind of each review session.")
+
+(use controller/rmap/fields field-error field-error->message
+                            required-field required-number
+                            required-object required-text)
+
+(use controller/event/events review-verdict)
+
+(use controller/rmap/json json json-array json-field
+                          json-text)
+
+(use controller/rmap/timestamp timestamp-seconds)
+
+(export ->item-detail ->record-time criteria->text
+        item-detail item-error item-error->message
+        parse-item-detail pull-review record-time
+        required-criteria required-reviews review-kind
+        session-review-kind text->review-kind)
+
+(defstruct item-detail
+  :pr string
+  :head string
+  :branch string
+  :criteria (vec string)
+  :title string
+  :kind string
+  :review-sessions (vec review-session)
+  :approved-head (option string))
+
+(defstruct review-session
+  :reviewer string
+  :kind (option review-kind))
+
+(defstruct pull-review
+  :kind review-kind
+  :verdict review-verdict
+  :reviewer string
+  :head string
+  :session-id (option int)
+  :recorded-at record-time)
+
+(defstruct record-time
+  :seconds int)
+
+(defenum review-kind
+  behavior
+  design)
+
+(defenum item-error
+  (field field-error)
+  (non-array-criteria string)
+  (empty-criteria string)
+  (non-text-criterion int)
+  (non-array-reviews string)
+  (invalid-review int field-error)
+  (unknown-review-kind int string)
+  (unknown-review-verdict int string)
+  (invalid-review-time int string)
+  (invalid-review-session int))
+
+(defn item-error->message (failure)
+  (match failure
+    ((field cause) (field-error->message cause))
+    ((non-array-criteria path)
+     (str "`" path "` is not an array"))
+    ((empty-criteria path) (str "`" path "` is empty"))
+    ((non-text-criterion index)
+     (str "`item.criteria[" index "]` is not text"))
+    ((non-array-reviews path)
+     (str "`" path "` is not an array"))
+    ((invalid-review _ cause) (field-error->message cause))
+    ((unknown-review-kind index kind)
+     (str "`pull_request.reviews[" index "].kind` is `" kind
+          "`, not `behavior` or `design`"))
+    ((unknown-review-verdict index verdict)
+     (str "`pull_request.reviews[" index "].verdict` is `"
+          verdict "`, not `approve` or `changes`"))
+    ((invalid-review-time index text)
+     (str "`pull_request.reviews[" index
+          "].created_at` is `" text
+          "`, not an RFC 3339 time"))
+    ((invalid-review-session index)
+     (str "`pull_request.reviews[" index
+          "].session_id` is not a whole number"))))
+
+(type parse-item-detail
+  (fn ((ref json))
+    (result item-detail item-error)))
+
+(defn parse-item-detail (document)
+  (let-try (item (required-object document "item" "item")
+            pull (required-object document "pull_request" "pull_request")
+            pr (required-number pull "number" "pull_request.number")
+            head (required-text pull "head" "pull_request.head")
+            session (required-object item "session" "item.session")
+            branch (required-text session "branch" "item.session.branch")
+            criteria (required-criteria item)
+            reviews (required-reviews pull))
+    (ok (->item-detail :pr pr
+                       :head (clone head)
+                       :branch branch
+                       :criteria criteria
+                       :title (optional-text item "title" "")
+                       :kind (optional-text item "kind" "build")
+                       :review-sessions (review-sessions-of pull)
+                       :approved-head (latest-approved-head reviews)))))
+
+(type session-review-kind
+  (fn ((ref item-detail) (ref string))
+    (option review-kind)))
+
+(defn session-review-kind (detail session)
+  (then-some (find (:review-sessions detail)
+               (fn (found)
+                 (= (:reviewer found) (clone session))))
+             (fn (found) (clone (:kind found)))))
+
+(type criteria->text
+  (fn ((ref (vec string))) string))
+
+(defn criteria->text (criteria)
+  (join (collect (map (range 0 (len criteria))
+                   (fn (index)
+                     (str "("
+                          (inc index)
+                          ") "
+                          (clone (at criteria index))))))
+        "; "))
+
+(type required-criteria
+  (fn ((ref json))
+    (result (vec string) item-error)))
+
+(defn required-criteria (item)
+  (let-try (found (required-field item "criteria" "item.criteria"))
+    (match (json-array found)
+      ((some items) (criterion-texts items 0 (vec)))
+      (none (err (item-error/non-array-criteria (str "item.criteria")))))))
+
+(type required-reviews
+  (fn ((ref json))
+    (result (vec pull-review) item-error)))
+
+(defn required-reviews (pull)
+  (let-try (found (required-field pull "reviews" "pull_request.reviews"))
+    (match (json-array found)
+      ((some items) (review-records items 0 (vec)))
+      (none (err (item-error/non-array-reviews (str
+                                                 "pull_request.reviews")))))))
+
+(type text->review-kind
+  (fn ((ref str)) (option review-kind)))
+
+(defn text->review-kind (text)
+  (cond
+    ((= text (str "behavior")) (some review-kind/behavior))
+    ((= text (str "design")) (some review-kind/design))
+    (else none)))
+
+(defn criterion-texts (items index texts)
+  (if (>= index (len items))
+    (checked-criteria texts)
+    (let-try (text (criterion-text (at items index) index))
+      (criterion-texts items (inc index) (with-text! texts text)))))
+
+(defn checked-criteria (texts)
+  (if (empty? texts)
+    (err (item-error/empty-criteria (str "item.criteria")))
+    (ok texts)))
+
+(defn criterion-text (value index)
+  (match (json-text value)
+    ((some text) (ok text))
+    (none (err (item-error/non-text-criterion index)))))
+
+(defn with-text! (texts text)
+  (do (push! texts text) texts))
+
+(defn review-records (items index reviews)
+  (if (>= index (len items))
+    (ok reviews)
+    (let-try (review (review-record (at items index) index))
+      (review-records items
+                      (inc index)
+                      (with-review! reviews review)))))
+
+(type review-record
+  (fn ((ref json) int)
+    (result pull-review item-error)))
+
+(defn review-record (value index)
+  (let-try (kind-text (review-text value "kind" index)
+            verdict-text (review-text value "verdict" index)
+            kind (indexed-review-kind kind-text index)
+            verdict (text->review-verdict verdict-text index)
+            reviewer (review-text value "reviewer" index)
+            head (review-text value "head" index)
+            created-text (review-text value "created_at" index)
+            recorded-at (text->record-time created-text index)
+            session-id (review-session-id value index))
+    (ok (->pull-review :kind kind
+                       :verdict verdict
+                       :reviewer reviewer
+                       :head head
+                       :session-id session-id
+                       :recorded-at recorded-at))))
+
+(defn review-session-id (value index)
+  (match (json-field value "session_id")
+    (none (ok none))
+    ((some found) (present-session-id found index))))
+
+(defn present-session-id (found index)
+  (match found
+    ((json/number text) (session-id-of-text text index))
+    (_ (err (item-error/invalid-review-session index)))))
+
+(defn session-id-of-text (text index)
+  (match (the (result int parse-int-error)
+              (parse (as-str text)))
+    ((ok id) (ok (some id)))
+    ((err _) (err (item-error/invalid-review-session index)))))
+
+(defn text->record-time (text index)
+  (match (timestamp-seconds (as-str text))
+    ((some seconds) (ok (->record-time :seconds seconds)))
+    (none (err (item-error/invalid-review-time index (clone text))))))
+
+(defn review-text (value key index)
+  (map-err (required-text value key
+                          (as-str (str "pull_request.reviews[" index "]." key)))
+           (fn (cause) (item-error/invalid-review index cause))))
+
+(defn indexed-review-kind (text index)
+  (ok-or (text->review-kind (as-str text))
+         (item-error/unknown-review-kind index (clone text))))
+
+(defn text->review-verdict (text index)
+  (cond
+    ((= text (str "approve")) (ok review-verdict/approve))
+    ((= text (str "changes")) (ok review-verdict/changes))
+    (else (err (item-error/unknown-review-verdict index (clone text))))))
+
+(defn with-review! (reviews review)
+  (do (push! reviews review) reviews))
+
+(type latest-approved-head
+  (fn ((ref (vec pull-review)))
+    (option string)))
+
+(defn latest-approved-head (reviews)
+  (match (last reviews)
+    ((some review) (approving-head review))
+    (none none)))
+
+(defn approving-head (review)
+  (if (approving? review)
+    (some (clone (:head review)))
+    none))
+
+(defn approving? (review)
+  (match (:verdict review)
+    (approve true)
+    (changes false)))
+
+(defn optional-text (value key default)
+  (match (json-field value key)
+    (none (str default))
+    ((some found) (unwrap-or (json-text found) (str default)))))
+
+(defn review-sessions-of (pull)
+  (-> (json-field pull "review_sessions")
+      (then-some (fn (found) (json-array found)))
+      (unwrap-or (vec))
+      (reduce (vec) with-review-session)))
+
+(defn with-review-session (sessions value)
+  (match (review-session-of value)
+    ((some found) (do (push! sessions found) sessions))
+    (none sessions)))
+
+(defn review-session-of (value)
+  (map-some (then-some (json-field value "reviewer")
+              (fn (found) (json-text found)))
+            (fn (reviewer)
+              (->review-session :reviewer reviewer
+                                :kind (then-some (json-field value "kind")
+                                        (fn (found)
+                                          (then-some (json-text found)
+                                            (fn (text)
+                                              (text->review-kind (as-str text))))))))))

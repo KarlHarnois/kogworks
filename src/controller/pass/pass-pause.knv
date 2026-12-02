@@ -1,0 +1,97 @@
+(module
+  "Runs the pause between controller passes against the clock, the log and the stop signal: sleeps, prints the alive and retrying lines, and ends early on a stop signal.")
+
+(use controller/pass/action-progress pass-outcome)
+
+(use controller/run/busy-pass-retry retried-state
+                                    retry-plan)
+
+(use controller/controller-settings controller-settings)
+(use controller/log/item/log-progress log-progress)
+(use controller/run/run-printer print-alive print-retrying)
+
+(use controller/pass/pass-wait pass-wait wait-after
+                               wait-step wait-step-of
+                               with-alive-line with-sleep)
+
+(use controller/run/quiet-clock quiet-clock quiet-minutes)
+
+(use controller/run/run-clock elapsed-seconds
+                              quiet-after-mark)
+
+(use controller/run/run-state run-state)
+(use controller/run/signal read-stop-signal)
+
+(use controller/run/stop-wait ->stop-wait wait-end
+                              wait-unless-stopped)
+
+(export pause-after-pass pause-before-retry)
+
+(def stop-check-millis 250)
+
+(type pause-after-pass
+  (fn ((ref controller-settings) pass-outcome run-state)
+    run-state))
+
+(defn pause-after-pass (settings outcome state)
+  (let (quiet (pause settings
+                     (ref (:progress state))
+                     (wait-after outcome
+                                 (clone (:quiet state))
+                                 (:poll-seconds settings))))
+    (assoc state :quiet quiet)))
+
+(type pause-before-retry
+  (fn ((ref controller-settings) run-state retry-plan)
+    run-state))
+
+(defn pause-before-retry (settings state plan)
+  (let (mark (print-retrying (:remote (:merge-wait settings))
+                             (ref (:retry plan)))
+        quiet (quiet-after-mark (clone (:quiet state))
+                                mark
+                                (:started settings))
+        waited (pause settings
+                      (ref (:progress state))
+                      (wait-after pass-outcome/idle quiet
+                                  (:poll-seconds settings))))
+    (retried-state state (ref plan) waited)))
+
+(type pause
+  (fn ((ref controller-settings) (ref log-progress) pass-wait)
+    quiet-clock))
+
+(defn pause (settings progress wait)
+  (match (wait-step-of (ref wait)
+                       (elapsed-seconds (:started settings)))
+    ((finished clock) clock)
+    (alive-due (pause settings progress
+                      (with-alive-line wait
+                                       (print-alive-at settings
+                                                       (clone (:clock wait))
+                                                       progress))))
+    ((sleep-for slice)
+     (sleep-in-pause settings progress wait slice))))
+
+(type sleep-in-pause
+  (fn ((ref controller-settings) (ref log-progress) pass-wait int)
+    quiet-clock))
+
+(defn sleep-in-pause (settings progress wait slice)
+  (match (wait-unless-stopped (->stop-wait :total-millis slice
+                                           :slice-millis stop-check-millis)
+                              read-stop-signal)
+    (elapsed (pause settings progress (with-sleep wait slice)))
+    ((stopped _) (clone (:clock wait)))))
+
+(type print-alive-at
+  (fn ((ref controller-settings) quiet-clock (ref log-progress))
+    quiet-clock))
+
+(defn print-alive-at (settings clock progress)
+  (let (mark (print-alive (:remote (:merge-wait settings))
+                          progress
+                          (quiet-minutes clock
+                                         (elapsed-seconds (:started settings)))
+                          (clone (:start-time settings))))
+    (quiet-after-mark clock mark (:started settings))))

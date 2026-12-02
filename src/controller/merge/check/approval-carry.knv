@@ -1,0 +1,78 @@
+(module
+  "Carries an approved build's verdicts to a new head that only merges the base branch cleanly, so that head needs no fresh review.")
+
+(use controller/merge/check/clean-merge ->merge-heads
+                                        clean-merge-result
+                                        merge-heads)
+
+(use controller/process ->command execute successful?)
+(use controller/repo default-branch)
+
+(export carry-approval carry-merged-head carry-outcome)
+
+(defenum carry-outcome
+  carried
+  not-carried)
+
+(defstruct moved-head
+  :approved string
+  :current string)
+
+(defn carry-approval (repo item detail)
+  (match (moved-head-of detail)
+    ((some moved) (carry-onto-default-branch repo item moved))
+    (none carry-outcome/not-carried)))
+
+(type carry-merged-head
+  (fn ((ref str) (ref string) merge-heads)
+    carry-outcome))
+
+(defn carry-merged-head (repo item heads)
+  (match (clean-merge-result repo (ref heads))
+    ((ok _) (record-carry repo item heads))
+    ((err _) carry-outcome/not-carried)))
+
+(defn carry-onto-default-branch (repo item moved)
+  (match (default-branch repo)
+    ((ok base)
+     (carry-merged-head repo item (merge-heads-of moved base)))
+    ((err _) carry-outcome/not-carried)))
+
+(defn moved-head-of (detail)
+  (then-some (clone (:approved-head detail))
+    (fn (approved)
+      (moved-head-between approved (clone (:head detail))))))
+
+(defn moved-head-between (approved current)
+  (if (= approved current)
+    none
+    (some (->moved-head :approved approved :current current))))
+
+(defn merge-heads-of (moved base)
+  (->merge-heads :approved (clone (:approved moved))
+                 :merged (clone (:current moved))
+                 :base base))
+
+(defn record-carry (repo item heads)
+  (if (successful? (execute repo (carry-command item heads)))
+    carry-outcome/carried carry-outcome/not-carried))
+
+(defn carry-command (item heads)
+  (let (reason (str "the head only merges "
+                    (:base heads)
+                    " cleanly into the approved head"))
+    (->command :program (str "rmap")
+               :args (vec (str "pr")
+                          (str "carry")
+                          (clone item)
+                          (str "--from")
+                          (clone (:approved heads))
+                          (str "--to")
+                          (clone (:merged heads))
+                          (str "--reason")
+                          (clone reason))
+               :label (str "rmap pr carry " item " --from "
+                           (:approved heads)
+                           " --to "
+                           (:merged heads)
+                           " --reason '" reason "'"))))

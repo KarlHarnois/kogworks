@@ -1,0 +1,105 @@
+(module
+  "Gathers, for a repeat design review, the last design-reviewed head, the findings of each earlier design-reviewed head and the item rulings.")
+
+(use controller/design-review/design-findings design-review-findings
+                                              earlier-design-reviews)
+
+(use controller/failure/failure ->action-failure
+                                command-effect
+                                controller-error)
+
+(use controller/rmap/json json-error->message parse-json)
+(use controller/failure/rmap-error rmap-error-of)
+
+(use controller/design-review/ruling parse-rulings ruling
+                                     rulings-error->message)
+
+(use controller/process ->command command-detail execute
+                        successful?)
+
+(export ->design-history design-history design-round
+        design-round-of)
+
+(def review-action (str "review"))
+
+(defenum design-round
+  first
+  (repeat design-history))
+
+(defstruct design-history
+  :last-head string
+  :findings (vec design-review-findings)
+  :rulings (vec ruling))
+
+(type design-round-of
+  (fn ((ref str)
+       (ref string)
+       (ref string)
+       (ref (vec design-review-findings)))
+    (result design-round controller-error)))
+
+(defn design-round-of (repo item head reviews)
+  (let (earlier (earlier-design-reviews reviews head))
+    (match (last earlier)
+      (none (ok design-round/first))
+      ((some latest)
+       (repeat-round repo item (clone (:head latest)) earlier)))))
+
+(defn repeat-round (repo item last-head findings)
+  (let-try (rulings (item-rulings repo item))
+    (ok (design-round/repeat (->design-history :last-head last-head
+                                               :findings findings
+                                               :rulings rulings)))))
+
+(defn item-rulings (repo item)
+  (let (command (rulings-command item))
+    (let (outcome (execute repo command))
+      (if (successful? outcome)
+        (rulings-from-output item command (:stdout outcome))
+        (err (rmap-command-failure item command outcome))))))
+
+(defn rulings-from-output (item command text)
+  (match (parse-json (as-str text))
+    ((err failure)
+     (err (invalid-rulings item command (json-error->message failure))))
+    ((ok document)
+     (rulings-from-document item command document))))
+
+(defn rulings-from-document (item command document)
+  (map-err (parse-rulings document)
+    (fn (failure)
+      (invalid-rulings item command
+                       (rulings-error->message failure)))))
+
+(defn invalid-rulings (item command reason)
+  (review-failure item
+                  (clone (:label command))
+                  0
+                  (str "invalid rulings JSON: " reason)
+                  none))
+
+(defn rmap-command-failure (item command outcome)
+  (review-failure item
+                  (clone (:label command))
+                  (:code outcome)
+                  (command-detail outcome)
+                  (rmap-error-of outcome)))
+
+(defn review-failure (item label code detail rmap-error)
+  (controller-error/command-failed (->action-failure
+                                     :effect command-effect/no-ledger-change
+                                     :action (clone review-action)
+                                     :item (some (clone item))
+                                     :command label
+                                     :code code
+                                     :detail detail
+                                     :rmap-error rmap-error)))
+
+(defn rulings-command (item)
+  (->command :program (str "rmap")
+             :args (vec (str "ruling")
+                        (str "list")
+                        (str "--item")
+                        (clone item)
+                        (str "--json"))
+             :label (str "rmap ruling list --item " item " --json")))

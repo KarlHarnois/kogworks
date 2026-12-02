@@ -1,0 +1,155 @@
+(module
+  "Runs the step that merge-step chooses for one merging build, and reads how long the build has been merging when the step asks for it.")
+
+(use controller/factory factory-config)
+(use controller/failure/failure controller-error)
+(use controller/merge/check/merge-checks send-checks-back)
+(use controller/merge/check/merge-conflict resolve-conflict)
+(use controller/merge/check/merge-moved record-merged-head)
+
+(use controller/merge/refresh/merge-refresh refresh-outcome
+                                            update-branch)
+
+(use controller/merge/merge-run merge-run run-merge)
+(use controller/merge/merge-settings merge-settings)
+
+(use controller/merge/check/merge-state close-item
+                                        closed-error)
+
+(use controller/merge/check/merge-state-record merge-state)
+
+(use controller/merge/merge-step merge-age merge-budget
+                                 merge-step merge-step-of)
+
+(use controller/merge/check/merge-target ->sent-back
+                                         conflict-resolution
+                                         merge-target
+                                         sent-back)
+
+(use controller/merge/merge-time merge-start-seconds
+                                 merge-timed-out?)
+
+(use controller/merge/merge-timeout send-timed-out-back)
+
+(export ->item-check ->merge-turn build-progress
+        check-merging-build item-check merge-turn)
+
+(defstruct item-check
+  :progress build-progress
+  :budget merge-budget)
+
+(defenum build-progress
+  merged
+  waiting
+  updated
+  (handed-back sent-back))
+
+(defstruct merge-turn
+  :now int
+  :budget merge-budget)
+
+(defstruct merging-build
+  :item string
+  :target merge-target
+  :state merge-state)
+
+(type check-merging-build
+  (fn ((ref str)
+       (ref factory-config)
+       (ref merge-settings)
+       (ref string)
+       (ref merge-target)
+       (ref merge-state)
+       merge-turn)
+    (result item-check controller-error)))
+
+(defn check-merging-build (repo config settings item target state turn)
+  (let (build (->merging-build :item (clone item)
+                               :target (clone target)
+                               :state (clone state)))
+    (run-step repo config settings
+              (ref build)
+              turn
+              (build-step (ref build) merge-age/unread turn))))
+
+(type run-step
+  (fn ((ref str)
+       (ref factory-config)
+       (ref merge-settings)
+       (ref merging-build)
+       merge-turn merge-step)
+    (result item-check controller-error)))
+
+(defn run-step (repo config settings build turn step)
+  (let (item (:item build)
+        target (:target build)
+        state (:state build)
+        budget (:budget turn))
+    (match step
+      (close (map-ok (close-item repo item)
+               (fn (_) (progress-check build-progress/merged budget))))
+      (fail-closed (err (closed-error item target)))
+      (record-head (map-ok (record-merged-head repo item target state)
+                     (fn (_) (progress-check build-progress/updated budget))))
+      (resolve-conflict
+        (map-ok (resolve-conflict repo
+                                  (:runner config)
+                                  settings item target
+                                  state)
+                (fn (resolution) (conflict-check target resolution budget))))
+      (send-checks-back
+        (map-ok (send-checks-back repo (:runner config) item target state)
+          (fn (back) (handed-back-check target back budget))))
+      (read-age (run-aged-step repo config settings build turn))
+      (time-out (send-timed-out-back repo settings item target))
+      (merge (map-ok (run-merge repo config settings item target)
+                     merge-run->item-check))
+      (update-branch (update-behind repo config settings item target budget))
+      (wait (ok (progress-check build-progress/waiting budget))))))
+
+(defn run-aged-step (repo config settings build turn)
+  (let-try (start (merge-start-seconds repo (:item build) (:target build)))
+    (run-step repo config settings build turn
+              (build-step build (merge-age-of start turn settings) turn))))
+
+(defn build-step (build age turn)
+  (merge-step-of (ref (:target build))
+                 (ref (:state build))
+                 age
+                 (:budget turn)))
+
+(defn merge-age-of (start turn settings)
+  (if (merge-timed-out? start
+                        (:now turn)
+                        (:timeout-seconds settings))
+    merge-age/timed-out merge-age/within-timeout))
+
+(defn conflict-check (target resolution budget)
+  (match resolution
+    (conflict-resolution/updated (progress-check build-progress/waiting budget))
+    ((conflict-resolution/handed-back found)
+     (handed-back-check target found budget))))
+
+(defn handed-back-check (target back budget)
+  (progress-check (build-progress/handed-back
+                    (->sent-back :target (clone target) :hand-back back))
+                  budget))
+
+(defn update-behind (repo config settings item target budget)
+  (match (update-branch repo (:runner config) settings item target)
+    (refreshed (ok (progress-check build-progress/updated budget)))
+    (skipped (ok (progress-check build-progress/waiting budget)))
+    ((refresh-outcome/sent-back back)
+     (ok (progress-check (build-progress/handed-back back) budget)))
+    ((failed failure) (err failure))))
+
+(defn merge-run->item-check (run)
+  (match run
+    (merge-run/merged (progress-check build-progress/merged merge-budget/spent))
+    (merge-run/requested (progress-check build-progress/waiting
+                                         merge-budget/spent))
+    (merge-run/refused (progress-check build-progress/waiting
+                                       merge-budget/available))))
+
+(defn progress-check (progress budget)
+  (->item-check :progress progress :budget budget))
