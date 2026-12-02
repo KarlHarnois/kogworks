@@ -19,28 +19,28 @@ At 118 columns:
 ```
 14:02:11  ● controller started  factory-mvp · manager kw-manager · 3/6 active
 
-14:02:12  rm-8bdc  build ▸ review ○ merge ○  building     Disarm auto-merge when the approved head changes or the ite…
-14:02:13  rm-35cb  build ▸ review ○ merge ○  building     Add kogworks check and remove the module and format commands
-14:02:40  rm-c41e  write ▸ accept ○          researching  Compare OSC 8 hyperlink support across terminals
-14:05:40  rm-8bdc  build ✓ review ▸ merge ○  reviewing    Disarm auto-merge when the approved head changes or the ite…
-14:09:12  rm-8bdc  build ✓ review ↺ merge ○  changes      Disarm auto-merge when the approved head changes or the ite…
+14:02:12  rm-8bdc  build ▸ review ○ merge ○  building            Disarm auto-merge when the approved head changes or …
+14:02:13  rm-35cb  build ▸ review ○ merge ○  building            Add kogworks check and remove the module and format …
+14:02:40  rm-c41e  write ▸ accept ○          researching         Compare OSC 8 hyperlink support across terminals
+14:05:40  rm-8bdc  build ✓ review ▸ merge ○  reviewing behavior  Disarm auto-merge when the approved head changes or …
+14:09:12  rm-8bdc  build ✓ review ↺ merge ○  changes (behavior)  Disarm auto-merge when the approved head changes or …
           ├─ criterion 2  no test shows the disarm when the approved head changes
           ├─ criterion 4  the return to fixing leaves auto-merge armed
           ╰─ reviewer     review-rm-8bdc-7da1703, behavior review
-14:09:40  rm-8bdc  build ▸ review ↺ merge ○  fixing (2)   Disarm auto-merge when the approved head changes or the ite…
+14:09:40  rm-8bdc  build ▸ review ↺ merge ○  fixing (2)          Disarm auto-merge when the approved head changes or …
 14:14:40  controller  no change for 5m
           ├─ running  rm-8bdc fixing 5m · rm-35cb building 12m · rm-c41e researching 12m
           ╰─ merged   0 since 14:02
-14:15:03  rm-8bdc  build ✓ review ▸ merge ○  reviewing    Disarm auto-merge when the approved head changes or the ite…
-14:17:44  rm-8bdc  build ✓ review ✓ merge ▸  merging      Disarm auto-merge when the approved head changes or the ite…
-14:18:40  rm-8bdc  build ✓ review ✓ merge ✓  merged #33   Disarm auto-merge when the approved head changes or the ite…
-14:18:41  rm-9a01  build ▸ review ○ merge ○  building     Show a heartbeat line while the controller waits on long bu…
-14:19:20  rm-c41e  write ✓ accept ▸          reported     Compare OSC 8 hyperlink support across terminals
-14:20:05  rm-c41e  write ✓ accept ✓          accepted     Compare OSC 8 hyperlink support across terminals
-14:20:30  rm-d210  write ▸ accept ○          designing    Lay out the stop summary for narrow terminals
-14:21:47  rm-35cb  build ✓ review ▸ merge ○  reviewing    Add kogworks check and remove the module and format commands
-14:22:30  rm-35cb  build ✓ review ✓ merge ▸  merging      Add kogworks check and remove the module and format commands
-14:23:02  rm-35cb  build ✓ review ✓ merge ↺  refused      Add kogworks check and remove the module and format commands
+14:15:03  rm-8bdc  build ✓ review ▸ merge ○  reviewing behavior  Disarm auto-merge when the approved head changes or …
+14:17:44  rm-8bdc  build ✓ review ✓ merge ▸  merging             Disarm auto-merge when the approved head changes or …
+14:18:40  rm-8bdc  build ✓ review ✓ merge ✓  merged #33          Disarm auto-merge when the approved head changes or …
+14:18:41  rm-9a01  build ▸ review ○ merge ○  building            Show a heartbeat line while the controller waits on …
+14:19:20  rm-c41e  write ✓ accept ▸          reported            Compare OSC 8 hyperlink support across terminals
+14:20:05  rm-c41e  write ✓ accept ✓          accepted            Compare OSC 8 hyperlink support across terminals
+14:20:30  rm-d210  write ▸ accept ○          designing           Lay out the stop summary for narrow terminals
+14:21:47  rm-35cb  build ✓ review ▸ merge ○  reviewing behavior  Add kogworks check and remove the module and format …
+14:22:30  rm-35cb  build ✓ review ✓ merge ▸  merging             Add kogworks check and remove the module and format …
+14:23:02  rm-35cb  build ✓ review ✓ merge ↺  refused             Add kogworks check and remove the module and format …
           ├─ error    PR 34 is not approved at head 9f1c2ab
           ├─ pr       #34  build-rm-35cb
           ├─ manager  message sent to kw-manager
@@ -54,11 +54,11 @@ At 118 columns:
 Below 110 columns the track shows glyphs only:
 
 ```
-14:02:12  rm-8bdc  ▸○○  building     Disarm auto-merge when the approved head c…
-14:02:13  rm-35cb  ▸○○  building     Add kogworks check and remove the module a…
-14:02:40  rm-c41e  ▸○   researching  Compare OSC 8 hyperlink support across ter…
-14:05:40  rm-8bdc  ✓▸○  reviewing    Disarm auto-merge when the approved head c…
-14:09:12  rm-8bdc  ✓↺○  changes      Disarm auto-merge when the approved head c…
+14:02:12  rm-8bdc  ▸○○  building            Disarm auto-merge when the approved…
+14:02:13  rm-35cb  ▸○○  building            Add kogworks check and remove the m…
+14:02:40  rm-c41e  ▸○   researching         Compare OSC 8 hyperlink support acr…
+14:05:40  rm-8bdc  ✓▸○  reviewing behavior  Disarm auto-merge when the approved…
+14:09:12  rm-8bdc  ✓↺○  changes (behavior)  Disarm auto-merge when the approved…
           ├─ criterion 2  no test shows the disarm when the approved head
           │               changes
 ```
@@ -98,11 +98,11 @@ When the controller starts, it replays the work already in progress, so the log 
 For a controller started at 03:14:50 with three active items:
 
 ```
-02:31:07  rm-9eca  build ▸ review ○ merge ○  building     Print lifecycle lines in the controller log from the rmap e…
-03:02:44  rm-b33c  build ✓ review ▸ merge ○  reviewing    Color the banner, time, item ID, tree and stop block in the…
-03:10:19  rm-ab9c  build ▸ review ↺ merge ○  fixing (2)   Branch the worker brief on the item kind
+02:31:07  rm-9eca  build ▸ review ○ merge ○  building            Print lifecycle lines in the controller log from the…
+03:02:44  rm-b33c  build ✓ review ▸ merge ○  reviewing behavior  Color the banner, time, item ID, tree and stop block…
+03:10:19  rm-ab9c  build ▸ review ↺ merge ○  fixing (2)          Branch the worker brief on the item kind
 03:14:50  ● controller started  factory-mvp · manager kw-manager · 3/6 active
-03:15:21  rm-e296  build ▸ review ○ merge ○  building     Drop the ● mark from the controller log banner
+03:15:21  rm-e296  build ▸ review ○ merge ○  building            Drop the ● mark from the controller log banner
 ```
 
 The start line divides the lines of earlier runs from the lines of this run: each line above it replays an event from before the start, and each line below it is a change seen by this run.
@@ -135,7 +135,9 @@ Below 110 columns the track shows only the glyphs, for example `✓▸○` or `�
 
 ### Status
 
-The status is at most 11 characters, except `approval carried`. It carries no SHA and no duration.
+The status column is 18 characters wide, the length of the longest status, so the title starts in the same column on every item line. The status carries no SHA and no duration.
+
+A build's head gets a behavior review and, when the factory has a design reviewer, a design review. Both share the one `review` step of the track, and the status names the kind of review that rmap recorded when the review started or when it recorded the verdict. A review that started before rmap recorded review kinds prints `reviewing` with no kind. The log never guesses the kind from the session name.
 
 | Status | Kind | When | Style |
 |---|---|---|---|
@@ -143,9 +145,12 @@ The status is at most 11 characters, except `approval carried`. It carries no SH
 | `researching` | research | the item is claimed | gray |
 | `designing` | design | the item is claimed | gray |
 | `working` | other | the item is claimed | gray |
-| `reviewing` | build | a review session starts | gray |
+| `reviewing behavior` | build | a behavior review session starts | gray |
+| `reviewing design` | build | a design review session starts | gray |
+| `reviewing` | build | a review session starts that rmap recorded with no kind | gray |
 | `verifying` | build | a verify session starts | gray |
-| `changes` | build | a review records the verdict `changes` | yellow |
+| `changes (behavior)` | build | a behavior review records the verdict `changes` | yellow |
+| `changes (design)` | build | a design review records the verdict `changes` | yellow |
 | `fixing (n)` | build | the item moves to `fixing`; `n` is the round that follows | gray |
 | `new head` | build | a new head is recorded during a review | yellow |
 | `approval carried` | build | rmap carries the approved head's verdicts to a new head that only merges the base cleanly | green |
@@ -226,7 +231,7 @@ If every check holds, the controller runs `rmap pr carry` and starts no review. 
 If the check fails, the controller starts the review as before and prints nothing for the carry. A failed git command or an rmap refusal of the carry counts as a failed check.
 
 ```
-16:04:11  rm-35cb  build ✓ review ✓ merge ○  approval carried  Add kogworks check and remove the module and format commands
+16:04:11  rm-35cb  build ✓ review ✓ merge ○  approval carried    Add kogworks check and remove the module and format …
           ╰─ carried  9f1c2ab to 4f5a6b7
 ```
 
@@ -237,9 +242,9 @@ When the owner accepts or rejects a decision, the controller prints one line for
 When a session records a ruling for an item, the controller prints one item line for that item, with the item's current track, the status `ruling` and the item's title. The current track is the track of the item's latest status that the controller has seen in this run or in the replay at start. With no such status, the track is empty. A `ruling` sub-line holds the choice.
 
 ```
-05:52:30  rm-4ea7  raise ✓ decide ✓          accepted     Nitpicks never block a review, and the manager triages each
-05:53:10  rm-77c1  raise ✓ decide ↺          rejected     Keep the running list in a file
-05:41:07  rm-43da  build ▸ review ○ merge ○  ruling       Stop a merge wait from blocking the controller's other act…
+05:52:30  rm-4ea7  raise ✓ decide ✓          accepted            Nitpicks never block a review, and the manager triages each
+05:53:10  rm-77c1  raise ✓ decide ↺          rejected            Keep the running list in a file
+05:41:07  rm-43da  build ▸ review ○ merge ○  ruling              Stop a merge wait from blocking the controller's ot…
           ╰─ ruling  --merge-poll is removed, since no merge sleeps anymore
 ```
 
@@ -278,7 +283,7 @@ When an rmap command fails with an error code, `next` follows the code:
 
 An rmap failure that holds no error code, such as output that is not JSON, reads `fix the error above, then rerun`.
 
-Under `changes`:
+Under `changes (behavior)` and `changes (design)`:
 
 | Label | Value |
 |---|---|
@@ -304,18 +309,18 @@ Under `waiting` for an item or a decision whose action waits on the manager or t
 When the send to the manager did not succeed, a `user` sub-line is followed by a second sub-line `manager` that reads `message not delivered to <manager session>`.
 
 ```
-04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
+04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting             Color the banner, time, item ID, tree and stop block…
           ╰─ manager  send fixes · message sent to kw-manager
 ```
 
 The controller sends the notice to the manager first, then prints this `waiting` line with the result of the send, and prints no other text for that notice. `<reason>` is the last line of the error from the runner's send command, or `exit code <n>` when the command failed without printing anything. When an earlier send in the same pass failed, the controller does not try this one, and `<reason>` reads `an earlier message in this pass failed, so this one was not sent`.
 
 ```
-04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
+04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting             Color the banner, time, item ID, tree and stop block…
           ╰─ manager  send fixes · message to kw-manager failed: the manager is not at its prompt
 ```
 
-The line prints even when a `changes` line for the same item printed just before.
+The line prints even when a `changes (<kind>)` line for the same item printed just before.
 
 When the stall time passes after the last notice that `rmap next` shows and the action still waits, the controller sends the notice again and prints the same line again with the notice number in the sub-line. `<n>` is the number of the notice just sent: the count in `rmap next` plus one.
 
@@ -325,26 +330,26 @@ When the stall time passes after the last notice that `rmap next` shows and the 
 | `user` | the command, then `· notice <n>` |
 
 ```
-04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
+04:12:03  rm-b33c  build ✓ review ↺ merge ○  waiting             Color the banner, time, item ID, tree and stop block…
           ╰─ manager  send fixes · message sent to kw-manager
-04:27:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
+04:27:03  rm-b33c  build ✓ review ↺ merge ○  waiting             Color the banner, time, item ID, tree and stop block…
           ╰─ manager  send fixes · notice 2 · message sent again to kw-manager
 ```
 
 A repeat that the manager did not get:
 
 ```
-04:27:03  rm-b33c  build ✓ review ↺ merge ○  waiting      Color the banner, time, item ID, tree and stop block in the…
+04:27:03  rm-b33c  build ✓ review ↺ merge ○  waiting             Color the banner, time, item ID, tree and stop block…
           ╰─ manager  send fixes · notice 2 · message not delivered to kw-manager
 ```
 
 A notice for the user that the manager did not get, first and on a repeat:
 
 ```
-05:40:12  rm-4ea7  raise ✓ decide ▸          waiting      Nitpicks never block a review, and the manager triages each
+05:40:12  rm-4ea7  raise ✓ decide ▸          waiting             Nitpicks never block a review, and the manager triages each
           ├─ user     rmap decision show rm-4ea7
           ╰─ manager  message not delivered to kw-manager
-05:55:12  rm-4ea7  raise ✓ decide ▸          waiting      Nitpicks never block a review, and the manager triages each
+05:55:12  rm-4ea7  raise ✓ decide ▸          waiting             Nitpicks never block a review, and the manager triages each
           ├─ user     rmap decision show rm-4ea7 · notice 2
           ╰─ manager  message not delivered to kw-manager
 ```
@@ -354,9 +359,9 @@ The controller records a notice with `rmap item notify` or `rmap decision notify
 For a decision, the ID column holds the decision's ID and the title is the decision's title. The track shows `raise ▸ decide ○` while the manager must put the decision to the owner, and `raise ✓ decide ▸` while the owner must settle it:
 
 ```
-05:38:40  rm-4ea7  raise ▸ decide ○          waiting      Nitpicks never block a review, and the manager triages each
+05:38:40  rm-4ea7  raise ▸ decide ○          waiting             Nitpicks never block a review, and the manager triages each
           ╰─ manager  raise · message sent to kw-manager
-05:40:12  rm-4ea7  raise ✓ decide ▸          waiting      Nitpicks never block a review, and the manager triages each
+05:40:12  rm-4ea7  raise ✓ decide ▸          waiting             Nitpicks never block a review, and the manager triages each
           ╰─ user  rmap decision show rm-4ea7
 ```
 
@@ -374,14 +379,14 @@ The track follows the item's status in `rmap`:
 A build that rmap holds at a design-review stop shows the `waiting` line for the user, as `rmap next` lists it:
 
 ```
-15:12:40  rm-2f77  build ✓ review ▸ merge ○  waiting      Stop the design rounds
+15:12:40  rm-2f77  build ✓ review ▸ merge ○  waiting             Stop the design rounds
           ╰─ user  rmap item show rm-2f77
 ```
 
 When the controller starts a missing session, the `waiting` line carries one `worker` or `reviewer` sub-line:
 
 ```
-15:12:40  rm-2f77  build ▸ review ○ merge ○  waiting      Start the worker again
+15:12:40  rm-2f77  build ▸ review ○ merge ○  waiting             Start the worker again
           ╰─ worker  started build-rm-2f77 · was missing
 ```
 
@@ -395,13 +400,13 @@ Under `fixing (n)`, when the controller sent the build back because its pull req
 | `worker` | `message sent to <session>`, with the worker session |
 
 ```
-05:02:45  rm-c35b  build ▸ review ○ merge ○  fixing (2)   Apply the factory's max active to the roadmap when the cont…
+05:02:45  rm-c35b  build ▸ review ○ merge ○  fixing (2)          Apply the factory's max active to the roadmap when t…
           ├─ error   conflicts with main
           ╰─ worker  message sent to build-rm-c35b
 ```
 
 ```
-05:02:45  rm-c35b  build ▸ review ○ merge ○  fixing (2)   Apply the factory's max active to the roadmap when the cont…
+05:02:45  rm-c35b  build ▸ review ○ merge ○  fixing (2)          Apply the factory's max active to the roadmap when t…
           ├─ error   checks failed: check, factory
           ╰─ worker  message sent to build-rm-c35b
 ```
@@ -411,51 +416,53 @@ The controller prints the `fixing (n)` line once for the move, with both sub-lin
 Review outcomes that do not stop the controller:
 
 ```
-15:01:10  rm-77c0  build ✓ review ▸ merge ○  reviewing    Print the stop summary when the controller exits
-15:03:22  rm-77c0  build ✓ review ○ merge ○  new head     Print the stop summary when the controller exits
-15:03:52  rm-77c0  build ✓ review ▸ merge ○  reviewing    Print the stop summary when the controller exits
-15:07:30  rm-77c0  build ✓ review ▸ merge ○  verifying    Print the stop summary when the controller exits
+15:01:10  rm-77c0  build ✓ review ▸ merge ○  reviewing behavior  Print the stop summary when the controller exits
+15:03:22  rm-77c0  build ✓ review ○ merge ○  new head            Print the stop summary when the controller exits
+15:03:52  rm-77c0  build ✓ review ▸ merge ○  reviewing behavior  Print the stop summary when the controller exits
+15:07:30  rm-77c0  build ✓ review ▸ merge ○  verifying           Print the stop summary when the controller exits
           ├─ criterion 3  no verdict on this head
           ├─ criterion 5  no verdict on this head
           ╰─ reviewer     review-rm-77c0-5d6e7f8 approved, verify starts
-15:09:41  rm-77c0  build ✓ review ✓ merge ▸  merging      Print the stop summary when the controller exits
+15:09:41  rm-77c0  build ✓ review ✓ merge ▸  merging             Print the stop summary when the controller exits
 
-15:20:04  rm-9a01  build ✓ review ↺ merge ○  changes      Show a heartbeat line while the controller waits on long bu…
+15:12:02  rm-9a01  build ✓ review ▸ merge ○  reviewing behavior  Show a heartbeat line while the controller waits on …
+15:16:40  rm-9a01  build ✓ review ▸ merge ○  reviewing design    Show a heartbeat line while the controller waits on …
+15:20:04  rm-9a01  build ✓ review ↺ merge ○  changes (design)    Show a heartbeat line while the controller waits on …
           ├─ criteria  all 6 met on this head
-          ╰─ reviewer  review-rm-9a01-4be21c0, behavior review
+          ╰─ reviewer  design-rm-9a01-4be21c0, design review
 
-15:31:18  rm-35cb  build ✓ review ○ merge ○  abandoned    Add kogworks check and remove the module and format commands
+15:31:18  rm-35cb  build ✓ review ○ merge ○  abandoned           Add kogworks check and remove the module and format …
           ╰─ session  review-rm-35cb-9f1c2ab ended with no verdict
-15:31:48  rm-35cb  build ✓ review ▸ merge ○  reviewing    Add kogworks check and remove the module and format commands
+15:31:48  rm-35cb  build ✓ review ▸ merge ○  reviewing behavior  Add kogworks check and remove the module and format …
 
-15:40:09  rm-77c0  build ▸ review ○ merge ○  fixing (2)   Print the stop summary when the controller exits
+15:40:09  rm-77c0  build ▸ review ○ merge ○  fixing (2)          Print the stop summary when the controller exits
           ╰─ moved  in_review to fixing with no review verdict
 ```
 
 Failures:
 
 ```
-14:52:57  rm-9a01  build ✓ review ✓ merge ↺  timed out    Show a heartbeat line while the controller waits on long bu…
+14:52:57  rm-9a01  build ✓ review ✓ merge ↺  timed out           Show a heartbeat line while the controller waits on …
           ├─ error    PR 35 did not merge within 3600 seconds
           ├─ pr       #35  build-rm-9a01 @ 4be21c0
           ├─ manager  message sent to kw-manager
           ╰─ next     the item went back to fixing and waits for its fix
 
-14:31:10  rm-77c0  build ✓ review ✓ merge ✗  refused      Print the stop summary when the controller exits
+14:31:10  rm-77c0  build ✓ review ✓ merge ✗  refused             Print the stop summary when the controller exits
           ├─ error    `gh api repos/KarlHarnois/kogworks/branches/main/protection --jq
           │           .required_status_checks.contexts | length` reports no required status check
           ├─ pr       #37  build-rm-77c0 @ a81f0c2
           ├─ manager  message sent to kw-manager
           ╰─ next     add a required status check to the main branch protection, then rerun
 
-14:35:48  rm-77c0  build ✓ review ↺ merge ○  failed       Print the stop summary when the controller exits
+14:35:48  rm-77c0  build ✓ review ↺ merge ○  failed              Print the stop summary when the controller exits
           ├─ error    a session named review-rm-77c0-a81f0c2 already exists
           ├─ exit 1   ringleader new --name review-rm-77c0-a81f0c2 --repo . --agent claude --prompt <filled brief>
           ├─ cleanup  rmap session end review-rm-77c0-a81f0c2 --reason abandoned
           ├─ manager  message sent to kw-manager
           ╰─ next     the controller ended the session in rmap and told the manager
 
-14:40:22  rm-9a01  build ↺ review ○ merge ○  failed       Show a heartbeat line while the controller waits on long bu…
+14:40:22  rm-9a01  build ↺ review ○ merge ○  failed              Show a heartbeat line while the controller waits on …
           ├─ error     agent "opencode" is not installed
           ├─ exit 127  ringleader new --name build-rm-9a01 --repo . --agent opencode --prompt <filled brief>
           ├─ cleanup   rmap session end build-rm-9a01 --reason abandoned
@@ -572,7 +579,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
           rm-35cb  ├─ pr       #34  build-rm-35cb
           rm-35cb  ├─ manager  message sent to kw-manager
           rm-35cb  ╰─ next     the item waits for a new approval
-05:41:07  rm-43da  build ▸ review ○ merge ○  ruling       Stop a merge wait from blocking the controller's other act…
+05:41:07  rm-43da  build ▸ review ○ merge ○  ruling              Stop a merge wait from blocking the controller's ot…
           rm-43da  ╰─ ruling  --merge-poll is removed, since no merge sleeps anymore
 14:25:40  ■ controller stopped  1 merged · 1 accepted · 1 failed · 2/6 active
           controller  ├─ running  rm-9a01 building 4m · its session keeps running
@@ -585,6 +592,7 @@ When stderr is a file or a pipe, each sub-line carries the item ID so that a sea
 |---|---|
 | Replayed lines at start | `rmap log --json`, the latest printable event of each active item, and its field `at` for the time |
 | Lifecycle changes | `rmap log --since <event id> --json`, event types `item-claimed`, `item-reported`, `review-started`, `item-reviewed`, `item-advanced`, `head-recorded`, `session-ended`, `item-closed` |
+| Kind of review in `reviewing <kind>` and `changes (<kind>)` | `rmap log --since <event id> --json`, field `changes.review_kind.new` of the `review-started` and `item-reviewed` events |
 | Settled decisions and rulings | `rmap log --since <event id> --json`, event types `decision-accepted` and `decision-rejected` with the field `decision_id`, and `ruling-recorded` with the fields `item_id` and `changes.choice` |
 | Title of a settled decision | `rmap decision show <id> --json`, field `decision.title` |
 | Title, kind, criteria, verdicts, reviews | `rmap item show <id> --json`, fields `item`, `criterion_verdicts`, `pull_request.reviews` |
