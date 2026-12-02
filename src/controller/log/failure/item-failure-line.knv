@@ -1,0 +1,125 @@
+(module
+  "Builds the log line of a failure that belongs to one roadmap item.")
+
+(use controller/failure/failure-track failure-track)
+
+(use controller/failure/logged-failure logged-failure
+                                       logged-failure->effect
+                                       logged-failure->error)
+
+(use controller/failure/failure controller-error)
+
+(use controller/log/log ->item-line item-line log-status
+                        sub-line)
+
+(use controller/log/item/log-item log-item)
+
+(use controller/merge/merge-error-next kept-failure-next
+                                       merge-error-next)
+
+(use controller/merge/merge-error-lines merge-error-pr
+                                        merge-error-status)
+
+(use controller/log/failure/failure-sub-lines command-failure-next
+                                              push-error!
+                                              push-exit!
+                                              push-line!
+                                              push-manager!)
+
+(export ->failure-detail failure-line)
+
+(defstruct failure-detail
+  :failure logged-failure
+  :read-error (option string))
+
+(type failure-line
+  (fn (string (ref log-item)
+              (option string)
+              (ref failure-detail))
+    item-line))
+
+(defn failure-line (time log-item manager detail)
+  (->item-line :time (str time)
+               :id (clone (:id log-item))
+               :track (failure-track-of (:kind log-item) detail)
+               :status (failure-status detail)
+               :title (clone (:title log-item))
+               :sub-lines (failure-sub-lines log-item manager detail)))
+
+(defn failure-status (detail)
+  (let (effect (logged-failure->effect (:failure detail)))
+    (match (logged-failure->error (:failure detail))
+      ((merge-failed cause) (merge-error-status cause effect))
+      (_ (log-status/failed effect)))))
+
+(defn failure-track-of (kind detail)
+  (failure-track kind
+                 (logged-failure->error (:failure detail))
+                 (logged-failure->effect (:failure detail))))
+
+(type failure-sub-lines
+  (fn ((ref log-item)
+       (option string)
+       (ref failure-detail))
+    (vec sub-line)))
+
+(defn failure-sub-lines (log-item manager detail)
+  (let (failure (logged-failure->error (:failure detail)))
+    (-> (vec)
+        (push-error! failure)
+        (push-read-error! (:read-error detail))
+        (push-exit! failure)
+        (push-pr! log-item failure)
+        (push-cleanup! failure)
+        (push-manager! manager)
+        (push-failure-next! detail))))
+
+(defn push-read-error! (lines read-error)
+  (match read-error
+    (none lines)
+    ((some message)
+     (push-line! lines (sub-line/error (clone message))))))
+
+(defn push-pr! (lines log-item failure)
+  (match (failure-pr log-item failure)
+    (none lines)
+    ((some summary) (push-line! lines (sub-line/pr summary)))))
+
+(defn push-cleanup! (lines failure)
+  (match (cleanup-session failure)
+    (none lines)
+    ((some session)
+     (push-line! lines
+                 (sub-line/cleanup
+                   (str "rmap session end " session " --reason abandoned"))))))
+
+(defn push-failure-next! (lines detail)
+  (push-line! lines (sub-line/next (failure-next detail))))
+
+(defn failure-pr (log-item failure)
+  (match failure
+    ((merge-failed cause) (merge-error-pr log-item cause))
+    ((command-failed _) (clone (:pull-request log-item)))
+    ((start-failed _) (clone (:pull-request log-item)))
+    ((placeholder-left _ _ _) (clone (:pull-request log-item)))
+    (_ none)))
+
+(defn cleanup-session (failure)
+  (match failure
+    ((start-failed start) (some (clone (:session start))))
+    (_ none)))
+
+(defn failure-next (detail)
+  (match (:failure detail)
+    ((stopped failure) (stopped-failure-next failure))
+    ((kept cause) (kept-failure-next cause))
+    ((skipped _)
+     (str "the controller ended the session in rmap and told the manager"))))
+
+(defn stopped-failure-next (failure)
+  (match failure
+    ((command-failed report) (command-failure-next report))
+    ((merge-failed cause) (merge-error-next cause))
+    ((placeholder-left _ _ _)
+     (str "fix the brief placeholder, then rerun"))
+    (_ (str "fix the error above, then rerun"))))

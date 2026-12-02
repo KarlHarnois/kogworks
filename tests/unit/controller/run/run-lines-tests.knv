@@ -1,13 +1,77 @@
 (use controller/failure/failure controller-error)
-(use controller/log/log output-target)
+(use controller/event/lifecycle-change lifecycle-change)
+(use controller/log/item/log-progress advance-progress)
+
+(use controller/log/log active-reading color-mode
+                        output-target render-start
+                        render-stop)
+
 (use controller/log/render/log-stamp ->log-stamp)
-(use controller/run/run-lines signal-stop-lines stop-lines)
-(use support/factories/log-items a-log-progress)
-(use support/factories/log-model a-log-settings a-stop-load)
+(use controller/merge/check/merge-approval merge-approval)
+(use controller/review/review-evidence review-evidence-read)
+(use controller/rmap/rules item-kind)
+
+(use controller/run/run-lines ->alive-clock alive-lines
+                              signal-stop-lines start-lines
+                              stop-lines)
+
+(use support/factories/log-items a-log-item a-log-progress
+                                 an-item-event)
+
+(use support/factories/log-model a-log-settings
+                                 a-roadmap-load a-start-line
+                                 a-stop-line a-stop-load)
+
+(def claim-seconds 1000)
 
 (defn stamp-on (target)
   (->log-stamp :settings (assoc (a-log-settings) :target target)
                :time (str "14:00:00")))
+
+(defn alive-text (width progress)
+  (alive-lines (->log-stamp :settings (log-settings-at width)
+                            :time (str "14:14:40"))
+               progress
+               (->alive-clock :quiet-minutes 5 :started (str "14:02"))
+               (ok (+ claim-seconds (* 12 60) 30))))
+
+(defn log-settings-at (width)
+  (assoc (a-log-settings)
+         :colors color-mode/no-color
+         :width (some width)
+         :target output-target/terminal
+         :remote none))
+
+(defn running-progress ()
+  (-> (idle-progress)
+      (advance-progress (claim-event "rm-35cb" item-kind/build))
+      (advance-progress (claim-event "rm-c41e" item-kind/research))))
+
+(defn idle-progress ()
+  (assoc (a-log-progress)
+         :event-id 0
+         :roadmap-id none
+         :fixing-counts (vec)
+         :merged 2
+         :accepted 1
+         :running (vec)
+         :reviews (vec)
+         :open-reviews (vec)))
+
+(defn claim-event (id kind)
+  (assoc (an-item-event)
+         :change (lifecycle-change/claimed (str id))
+         :at (some claim-seconds)
+         :item (assoc (a-log-item)
+                      :id (str id)
+                      :kind kind
+                      :title (str "A title")
+                      :branch none
+                      :approval merge-approval/not-approved
+                      :pull-request none
+                      :hand-back none)
+         :read-error none
+         :evidence review-evidence-read/not-read))
 
 (deftest starts-a-signal-stop-on-a-new-terminal-line
   (let (lines (signal-stop-lines (stamp-on output-target/terminal)
@@ -52,3 +116,59 @@
                          (str "kogworks controller")
                          (a-stop-load)
                          (ok 0)))))
+
+(deftest the-alive-line-says-no-change-with-running-and-merged-sub-lines
+  (assert (= (alive-text 118 (running-progress))
+             (vec (str "14:14:40  controller  no change for 5m")
+                  (str "          ├─ running  rm-35cb building 12m · rm-c41e researching 12m")
+                  (str "          ╰─ merged   2 since 14:02")))))
+
+(deftest the-running-sub-line-wraps-on-a-narrow-terminal
+  (assert (= (alive-text 60 (running-progress))
+             (vec (str "14:14:40  controller  no change for 5m")
+                  (str "          ├─ running  rm-35cb building 12m · rm-c41e")
+                  (str "          │           researching 12m")
+                  (str "          ╰─ merged   2 since 14:02")))))
+
+(deftest the-running-sub-line-reads-nothing-with-no-active-item
+  (assert (= (alive-text 118 (idle-progress))
+             (vec (str "14:14:40  controller  no change for 5m")
+                  (str "          ├─ running  nothing")
+                  (str "          ╰─ merged   2 since 14:02")))))
+
+(deftest start-lines-render-the-start-values
+  (let (stamp (stamp-on output-target/stream)
+        load (assoc (a-roadmap-load) :active 3 :max-active (some 6)))
+    (assert (= (start-lines stamp
+                            (str "roadmap")
+                            (some (str "mgr"))
+                            (clone load))
+               (render-start (:settings stamp)
+                             (assoc (a-start-line)
+                                    :time (str "14:00:00")
+                                    :roadmap (str "roadmap")
+                                    :manager (some (str "mgr"))
+                                    :load load))))))
+
+(deftest stop-lines-render-the-stop-values
+  (let (stamp (stamp-on output-target/stream)
+        progress (assoc (a-log-progress)
+                        :merged 2
+                        :accepted 0
+                        :running (vec))
+        load (assoc (a-stop-load)
+                    :active (active-reading/counted 4)
+                    :max-active (some 6)))
+    (assert (= (stop-lines stamp progress 1
+                           (str "kogworks controller")
+                           (clone load)
+                           (ok 0))
+               (render-stop (:settings stamp)
+                            (assoc (a-stop-line)
+                                   :time (str "14:00:00")
+                                   :merged 2
+                                   :accepted 0
+                                   :failed 1
+                                   :running (vec)
+                                   :load load
+                                   :rerun (str "kogworks controller")))))))
