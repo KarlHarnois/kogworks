@@ -28,7 +28,7 @@ A repository describes its factory in `.kogworks/factory.knv`:
          (worker :agent "claude")
          (reviewer :agent "claude")
          (design-reviewer :agent "claude-personal"
-                          :brief ".kogworks/briefs/my-design-reviewer.md"
+                          :brief ".kogworks/briefs/design-reviewer.md"
                           :max-rounds 3)))
 ```
 
