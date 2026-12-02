@@ -1,25 +1,21 @@
 (module
-  "Checks whether a session worktree holds work that deleting it would lose: an uncommitted change outside the ignored files, or a commit on no remote.")
+  "Reads with git the uncommitted changes of a session worktree and the commits it holds on no remote.")
 
 (use controller/process ->command command-detail execute
                         successful?)
 
-(export ->worktree-work check-worktree worktree-check
-        worktree-check->text worktree-work)
+(use controller/cleanup/worktree-check ->unpushed-commit
+                                       ->worktree-work
+                                       check-of
+                                       unpushed-commit
+                                       worktree-check
+                                       worktree-error)
 
-(defenum worktree-check
-  clean
-  (holds-work string worktree-work)
-  (unchecked worktree-error))
+(export check-worktree)
 
-(defstruct worktree-work
-  :uncommitted int
-  :unpushed int)
+(def merge-parent-count 2)
 
-(defenum worktree-error
-  unlisted
-  (git-failed string string)
-  (invalid-count string))
+(def conflict-exit-code 1)
 
 (type check-worktree
   (fn ((ref str) (option string))
@@ -30,15 +26,6 @@
     ((some path) (checked-worktree repo path))
     (none (worktree-check/unchecked worktree-error/unlisted))))
 
-(defn worktree-check->text (check)
-  (match check
-    (clean (str "its worktree holds no work"))
-    ((holds-work path work)
-     (str "its worktree `" path "` has " (work->text work)))
-    ((unchecked reason)
-     (str "could not check its worktree: "
-          (worktree-error->message reason)))))
-
 (defn checked-worktree (repo path)
   (match (worktree-work-of repo path)
     ((ok work) (check-of path work))
@@ -47,31 +34,75 @@
 (defn worktree-work-of (repo path)
   (let-try (status (git-output repo (status-command path))
             missing (git-output repo (unpushed-command path))
-            unpushed (unpushed-count (as-str missing)))
+            unpushed (unpushed-commits repo path (as-str missing)))
     (ok (->worktree-work :uncommitted (len (collect (lines (as-str status))))
                          :unpushed unpushed))))
 
-(type unpushed-count
-  (fn ((ref str))
-    (result int worktree-error)))
+(type unpushed-commits
+  (fn ((ref str) (ref string) (ref str))
+    (result (vec unpushed-commit) worktree-error)))
 
-(defn unpushed-count (text)
-  (map-err (parse (trim text))
-    (fn (_)
-      (worktree-error/invalid-count (str (trim text))))))
+(defn unpushed-commits (repo path listing)
+  (reduce (lines listing) (ok (vec))
+    (fn (read line)
+      (then-ok read
+        (fn (commits) (with-commit repo path commits line))))))
 
-(defn check-of (path work)
-  (if (and (= (:uncommitted work) 0)
-           (= (:unpushed work) 0))
-    worktree-check/clean
-    (worktree-check/holds-work path work)))
+(type with-commit
+  (fn ((ref str)
+       (ref string)
+       (vec unpushed-commit)
+       (ref str))
+    (result (vec unpushed-commit) worktree-error)))
+
+(defn with-commit (repo path commits line)
+  (let-try (commit (unpushed-commit-of repo path (commit-ids line)))
+    (let (all commits)
+      (push! all commit)
+      (ok all))))
+
+(defn commit-ids (line)
+  (collect (map (split (trim line) " ")
+             (fn (id) (str id)))))
+
+(type unpushed-commit-of
+  (fn ((ref str) (ref string) (vec string))
+    (result unpushed-commit worktree-error)))
+
+(defn unpushed-commit-of (repo path ids)
+  (let-try (tree (git-output repo (tree-command path (at ids 0)))
+            clean-merge-tree (clean-merge-tree-of repo path ids))
+    (ok (->unpushed-commit :tree (first-line (as-str tree))
+                           :clean-merge-tree clean-merge-tree))))
+
+(defn clean-merge-tree-of (repo path ids)
+  (if (= (len ids) (inc merge-parent-count))
+    (merged-parents-tree repo
+                         (merge-tree-command path (at ids 1) (at ids 2)))
+    (ok none)))
+
+(defn merged-parents-tree (repo command)
+  (let (outcome (execute repo (clone command)))
+    (cond
+      ((successful? outcome)
+       (ok (some (first-line (as-str (:stdout outcome))))))
+      ((= (:code outcome) conflict-exit-code) (ok none))
+      (else (err (git-failure command outcome))))))
+
+(defn first-line (text)
+  (match (first (collect (lines text)))
+    ((some line) (str (trim line)))
+    (none (str))))
 
 (defn git-output (repo command)
-  (let (outcome (execute repo command))
+  (let (outcome (execute repo (clone command)))
     (if (successful? outcome)
       (ok (clone (:stdout outcome)))
-      (err (worktree-error/git-failed (clone (:label command))
-                                      (command-detail outcome))))))
+      (err (git-failure command outcome)))))
+
+(defn git-failure (command outcome)
+  (worktree-error/git-failed (clone (:label command))
+                             (command-detail outcome)))
 
 (defn status-command (path)
   (git-command path
@@ -80,10 +111,21 @@
 (defn unpushed-command (path)
   (git-command path
                (vec (str "rev-list")
-                    (str "--count")
+                    (str "--parents")
                     (str "HEAD")
                     (str "--not")
                     (str "--remotes"))))
+
+(defn tree-command (path commit)
+  (git-command path
+               (vec (str "rev-parse") (str commit "^{tree}"))))
+
+(defn merge-tree-command (path ours theirs)
+  (git-command path
+               (vec (str "merge-tree")
+                    (str "--write-tree")
+                    (clone ours)
+                    (clone theirs))))
 
 (defn git-command (path args)
   (let (all (vec (str "-C") (clone path)))
@@ -92,29 +134,3 @@
     (->command :program (str "git")
                :args (clone all)
                :label (str "git " (join all " ")))))
-
-(defn work->text (work)
-  (-> (vec (counted (:uncommitted work)
-                    "uncommitted change"
-                    "uncommitted changes")
-           (counted (:unpushed work)
-                    "commit missing from the remote"
-                    "commits missing from the remote"))
-      (filter (fn (part) (not (empty? part))))
-      (map (fn (part) (clone part)))
-      collect
-      (join " and ")))
-
-(defn counted (count one many)
-  (cond
-    ((= count 0) (str))
-    ((= count 1) (str "1 " one))
-    (else (str count " " many))))
-
-(defn worktree-error->message (failure)
-  (match failure
-    (unlisted (str "the runner lists no worktree for it"))
-    ((git-failed command detail)
-     (str "`" command "` failed: " detail))
-    ((invalid-count text)
-     (str "`git rev-list --count` printed no count: " text))))
