@@ -1,0 +1,127 @@
+(module
+  "Reads from `rmap export` the items of the roadmap and the sessions rmap recorded, and answers what cleanup asks of them.")
+
+(use controller/rmap/json json json-array
+                          json-error->message json-field
+                          parse-json)
+
+(use controller/rmap/fields field-error field-error->message
+                            required-text)
+
+(use controller/rmap/optional-fields optional-text-option)
+
+(use controller/cleanup/recorded-session joined-standing
+                                         parse-recorded-session
+                                         recorded-session
+                                         session-error
+                                         session-error->message
+                                         session-standing)
+
+(export cleanup-ledger name-standing parse-cleanup-ledger
+        recorded-for?)
+
+(defstruct cleanup-ledger
+  :items (vec string)
+  :sessions (vec recorded-session))
+
+(defenum ledger-error
+  (unreadable-item field-error)
+  (unreadable-session session-error))
+
+(defn parse-cleanup-ledger (text roadmap)
+  (match (parse-json (as-str text))
+    ((ok document)
+     (map-err (ledger-of document roadmap) ledger-error->message))
+    ((err failure)
+     (err (str "invalid JSON: " (json-error->message failure))))))
+
+(defn recorded-for? (ledger session item)
+  (any? (iter (:sessions ledger))
+    (fn (record)
+      (and (= (as-str (:name record)) session)
+           (= (as-str (:item record)) item)))))
+
+(type name-standing
+  (fn ((ref cleanup-ledger) (ref recorded-session))
+    session-standing))
+
+(defn name-standing (ledger session)
+  (-> (iter (:sessions ledger))
+      (filter (fn (record)
+                (= (:name record) (:name session))))
+      (reduce (clone (:standing session))
+        (fn (standing record)
+          (joined-standing standing (:standing record))))))
+
+(type ledger-of
+  (fn ((ref json) (ref string))
+    (result cleanup-ledger ledger-error)))
+
+(defn ledger-of (document roadmap)
+  (let-try (items (roadmap-items! (array-at document "items") roadmap 0 (vec))
+            sessions (recorded-sessions! (array-at document "sessions")
+                                         0
+                                         (vec)))
+    (ok (->cleanup-ledger :items items :sessions sessions))))
+
+(type roadmap-items!
+  (fn ((ref (vec json))
+       (ref string)
+       int
+       (vec string))
+    (result (vec string) ledger-error)))
+
+(defn roadmap-items! (items roadmap index found)
+  (if (>= index (len items))
+    (ok found)
+    (let-try (item (roadmap-item-of (at items index) roadmap index))
+      (push-some! found item)
+      (recur items roadmap (inc index) found))))
+
+(type recorded-sessions!
+  (fn ((ref (vec json))
+       int
+       (vec recorded-session))
+    (result (vec recorded-session) ledger-error)))
+
+(defn recorded-sessions! (sessions index recorded)
+  (if (>= index (len sessions))
+    (ok recorded)
+    (let-try (found (parse-recorded-session (at sessions index)
+                                            (as-str (record-path "sessions"
+                                                                 index))))
+      (push! recorded found)
+      (recur sessions (inc index) recorded))))
+
+(defn push-some! (items found)
+  (match found
+    ((some item) (push! items item))
+    (none (do))))
+
+(type array-at
+  (fn ((ref json) (ref str)) (vec json)))
+
+(defn array-at (document key)
+  (-> (json-field document key)
+      (then-some (fn (value) (json-array value)))
+      (unwrap-or (vec))))
+
+(type roadmap-item-of
+  (fn ((ref json) (ref string) int)
+    (result (option string) ledger-error)))
+
+(defn roadmap-item-of (item roadmap index)
+  (if (= (optional-text-option item "roadmap")
+         (some (clone roadmap)))
+    (let-try (id (required-text item "id"
+                                (as-str (str (record-path "items" index)
+                                             ".id"))))
+      (ok (some id)))
+    (ok none)))
+
+(defn record-path (array index) (str array "[" index "]"))
+
+(defn ledger-error->message (failure)
+  (match failure
+    ((unreadable-item cause) (field-error->message cause))
+    ((unreadable-session cause) (session-error->message cause))))
