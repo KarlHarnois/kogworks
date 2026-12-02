@@ -1,0 +1,75 @@
+(module
+  "Chooses the next step of a merging build from its approved head, its pull request's merge state, how long it has been merging and the pass's merge budget.")
+
+(use controller/merge/check/merge-readiness merge-readiness)
+
+(use controller/merge/check/merge-state-record conflicting?
+                                               failed-checks
+                                               merge-state
+                                               pr-state)
+
+(use controller/merge/check/merge-target-record merge-target)
+
+(export merge-age merge-budget merge-step merge-step-of)
+
+(defenum merge-budget
+  available
+  spent)
+
+(defenum merge-age
+  unread
+  within-timeout
+  timed-out)
+
+(defenum merge-step
+  close
+  fail-closed
+  record-head
+  resolve-conflict
+  send-checks-back
+  read-age
+  time-out
+  merge
+  update-branch
+  wait)
+
+(type merge-step-of
+  (fn ((ref merge-target)
+       (ref merge-state)
+       merge-age merge-budget)
+    merge-step))
+
+(defn merge-step-of (target state age budget)
+  (if (= (:head state) (:head target))
+    (pull-request-step state age budget)
+    merge-step/record-head))
+
+(defn pull-request-step (state age budget)
+  (match (:state state)
+    (merged merge-step/close)
+    (closed merge-step/fail-closed)
+    ((open readiness) (open-step state readiness age budget))))
+
+(defn open-step (state readiness age budget)
+  (cond
+    ((conflicting? state) merge-step/resolve-conflict)
+    ((not (empty? (failed-checks state)))
+     merge-step/send-checks-back)
+    (else (aged-step readiness age budget))))
+
+(defn aged-step (readiness age budget)
+  (match age
+    (unread merge-step/read-age)
+    (timed-out merge-step/time-out)
+    (within-timeout (ready-step readiness budget))))
+
+(defn ready-step (readiness budget)
+  (match readiness
+    (ready (budget-step budget))
+    (behind merge-step/update-branch)
+    (not-ready merge-step/wait)))
+
+(defn budget-step (budget)
+  (match budget
+    (available merge-step/merge)
+    (spent merge-step/wait)))

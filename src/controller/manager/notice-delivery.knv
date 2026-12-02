@@ -1,0 +1,208 @@
+(module
+  "Sends each due notice to the manager session, records it with rmap notify, and prints its waiting line.")
+
+(use controller/runner/runner ->send-request runner)
+(use controller/runner/runner-adapter send-command-for)
+(use controller/log/log notice-wait send-outcome)
+
+(use controller/log/log-notice ->waiting-notice
+                               notice-source)
+
+(use controller/log/item/item-printer print-notice)
+
+(use controller/failure/failure ->action-failure
+                                action-failure
+                                command-effect
+                                controller-error)
+
+(use controller/manager/notice notice-clock notice-message
+                               notice-number notice-step
+                               notice-subject notify-command
+                               plan-notices show-text
+                               step-action subject-id
+                               waiting-action)
+
+(use controller/log/log-mark last-line later-line)
+(use controller/failure/rmap-error rmap-error-of)
+(use controller/rmap/rules next-line)
+(use controller/process command-detail execute successful?)
+
+(export ->notice-route notice-route send-notices)
+
+(defstruct notice-route
+  :repo string
+  :manager string
+  :runner runner
+  :remote (option string)
+  :clock notice-clock)
+
+(defstruct notice-pass
+  :run notice-run
+  :last-line last-line)
+
+(defenum notice-run
+  sending
+  halted
+  (stopped controller-error))
+
+(defstruct told
+  :step notice-step
+  :outcome notice-outcome)
+
+(defenum notice-outcome
+  sent
+  (sent-unrecorded action-failure)
+  skipped
+  (failed string))
+
+(type send-notices
+  (fn ((ref notice-route)
+       (ref (vec next-line)))
+    (result last-line controller-error)))
+
+(defn send-notices (route lines)
+  (let (steps (plan-notices lines (:clock route)))
+    (pass-result (reduce steps
+                         (->notice-pass :run notice-run/sending
+                                        :last-line last-line/silent)
+                         (fn (pass step) (next-pass route pass step))))))
+
+(defn pass-result (pass)
+  (match (:run pass)
+    ((stopped failure) (err (clone failure)))
+    (_ (ok (clone (:last-line pass))))))
+
+(type next-pass
+  (fn ((ref notice-route) notice-pass (ref notice-step))
+    notice-pass))
+
+(defn next-pass (route pass step)
+  (match (:run pass)
+    ((stopped _) pass)
+    (_ (told-pass route (ref pass) step))))
+
+(type told-pass
+  (fn ((ref notice-route)
+       (ref notice-pass)
+       (ref notice-step))
+    notice-pass))
+
+(defn told-pass (route pass step)
+  (let (told (tell route (:run pass) step)
+        mark (print-told route (ref told)))
+    (->notice-pass :run (run-after (:outcome told))
+                   :last-line (later-line (clone (:last-line pass)) mark))))
+
+(defn run-after (outcome)
+  (match outcome
+    (sent notice-run/sending)
+    ((sent-unrecorded failure)
+     (notice-run/stopped (controller-error/command-failed (clone failure))))
+    (_ notice-run/halted)))
+
+(type tell
+  (fn ((ref notice-route)
+       (ref notice-run)
+       (ref notice-step))
+    told))
+
+(defn tell (route run step)
+  (match run
+    (sending (->told :step (clone step)
+                     :outcome (sent-outcome route step)))
+    (_ (->told :step (clone step) :outcome notice-outcome/skipped))))
+
+(defn sent-outcome (route step)
+  (match (send-message route (notice-message step))
+    ((ok _) (record-notice route (step-action step)))
+    ((err reason) (notice-outcome/failed reason))))
+
+(type record-notice
+  (fn ((ref notice-route) waiting-action) notice-outcome))
+
+(defn record-notice (route action)
+  (let (command (notify-command action (as-str (:manager route)))
+        outcome (execute (as-str (:repo route)) command))
+    (if (successful? outcome)
+      notice-outcome/sent
+      (notice-outcome/sent-unrecorded
+        (->action-failure :effect command-effect/ledger-change
+                          :action (str "notice")
+                          :item (some (subject-id (:subject action)))
+                          :command (clone (:label command))
+                          :code (:code outcome)
+                          :detail (command-detail outcome)
+                          :rmap-error (rmap-error-of outcome))))))
+
+(type print-told
+  (fn ((ref notice-route) (ref told))
+    last-line))
+
+(defn print-told (route told)
+  (let (action (step-action (:step told)))
+    (print-notice (:remote route)
+                  (->waiting-notice
+                    :id (subject-id (:subject action))
+                    :title (notice-title action)
+                    :show-command (show-text (:subject action))
+                    :source (notice-source-of action)
+                    :owner (clone (:owner action))
+                    :manager (clone (:manager route))
+                    :send (outcome->send-outcome (:outcome told))
+                    :wait (notice-wait-of (:step told))
+                    :record-failure (record-failure-of (:outcome told))))))
+
+(defn outcome->send-outcome (outcome)
+  (match outcome
+    (sent send-outcome/sent)
+    ((sent-unrecorded _) send-outcome/sent)
+    (skipped send-outcome/skipped)
+    ((failed reason) (send-outcome/failed (clone reason)))))
+
+(defn record-failure-of (outcome)
+  (match outcome
+    ((sent-unrecorded failure)
+     (some (record-failure-text failure)))
+    (_ none)))
+
+(defn record-failure-text (failure)
+  (str "`"
+       (:command failure)
+       "` exited "
+       (:code failure)
+       ": "
+       (:detail failure)))
+
+(defn notice-wait-of (step)
+  (match step
+    ((announce _) notice-wait/first)
+    ((repeat _ _) (notice-wait/repeated (notice-number step)))))
+
+(defn notice-source-of (action)
+  (match (:subject action)
+    ((notice-subject/item _ detail)
+     (notice-source/item (clone (:kind detail))
+                         (clone (:status detail))
+                         (clone (:kind action))))
+    ((notice-subject/decision _ _) notice-source/decision)))
+
+(defn notice-title (action)
+  (match (:subject action)
+    ((notice-subject/item _ detail) (clone (:title detail)))
+    ((notice-subject/decision _ title) (clone title))))
+
+(defn send-message (route message)
+  (let (command (send-command-for (:runner route)
+                                  (->send-request :session (clone (:manager
+                                                                    route))
+                                                  :message (clone message)))
+        outcome (execute (as-str (:repo route)) command))
+    (if (successful? outcome)
+      (ok (do))
+      (err (failure-reason outcome)))))
+
+(defn failure-reason (outcome)
+  (let (detail (command-detail outcome))
+    (if (empty? detail)
+      (str "exit code " (:code outcome))
+      detail)))

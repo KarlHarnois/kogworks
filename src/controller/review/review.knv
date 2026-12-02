@@ -1,0 +1,316 @@
+(module
+  "Starts a fresh reviewer for a build that rmap marks for review or verify, and builds the start of a live reviewer session that rmap already holds.")
+
+(use controller/worker/brief review-scope)
+(use controller/worker/brief-save save-rendered-brief)
+(use controller/review/design-history design-scope-for)
+(use controller/review/reviewer-brief fill-reviewer-brief)
+
+(use controller/failure/failure ->action-failure
+                                ->session-start-failure
+                                command-effect
+                                controller-error
+                                runner-failure)
+
+(use controller/factory factory-config role)
+
+(use controller/item/item item-detail item-error->message
+                          parse-item-detail review-kind
+                          session-review-kind)
+
+(use controller/item/item-show read-item)
+(use controller/merge/check/merge-target merge-approval)
+(use controller/failure/rmap-error rmap-error-of)
+
+(use controller/process ->command command command-detail
+                        execute successful?)
+
+(use controller/repo default-branch)
+(use controller/runner/runner-adapter command-for)
+
+(use controller/session/session abandon-command
+                                failed-start-detail)
+
+(use controller/runner/runner ->start-request runner
+                              runner-request)
+
+(export design-seat review-approval review-mode
+        review-mode->text reviewer-start show-item
+        start-review start-review-with-detail
+        start-review-with-role started-review)
+
+(defenum review-mode
+  review
+  verify
+  design)
+
+(defstruct review-seat
+  :review-mode review-mode
+  :role role)
+
+(defstruct started-review
+  :session string
+  :detail item-detail)
+
+(defn review-approval (mode)
+  (match mode
+    (review-mode/verify merge-approval/approved)
+    (review-mode/design merge-approval/not-approved)
+    (review-mode/review merge-approval/not-approved)))
+
+(defn start-review (repo config item mode)
+  (match (show-item repo mode item)
+    ((err failure) (err failure))
+    ((ok detail)
+     (start-review-with-detail repo config item mode detail))))
+
+(defn start-review-with-detail (repo config item mode detail)
+  (start-review-with-role repo config item mode
+                          (:reviewer config)
+                          detail))
+
+(type reviewer-start
+  (fn ((ref str)
+       (ref factory-config)
+       (ref string)
+       (ref string))
+    (result command controller-error)))
+
+(defn reviewer-start (repo config item session)
+  (let-try (detail (show-item repo review-mode/review item))
+    (let (seat (review-seat-of config session
+                               (session-review-kind (ref detail) session)))
+      (let-try (base (default-branch repo)
+                prompt (reviewer-prompt repo config item
+                                        (:review-mode seat)
+                                        (:role seat)
+                                        (clone detail)
+                                        session
+                                        (ref base)))
+        (reviewer-start-command repo
+                                (:runner config)
+                                (:role seat)
+                                session
+                                (clone (:branch detail))
+                                prompt)))))
+
+(defn show-item (repo mode item)
+  (read-item repo
+             (review-mode->text mode)
+             item item-detail-of))
+
+(defn review-mode->text (mode)
+  (match mode
+    (verify (str "verify"))
+    (_ (str "review"))))
+
+(defn start-review-with-role (repo config item mode role detail)
+  (match (default-branch repo)
+    ((err failure) (err failure))
+    ((ok base)
+     (begin-review repo config item mode role detail base))))
+
+(defn design-seat (config)
+  (match (:design-reviewer config)
+    ((some design-reviewer)
+     (->review-seat :review-mode review-mode/design
+                    :role (clone (:role design-reviewer))))
+    (none (behavior-seat config))))
+
+(type review-seat-of
+  (fn ((ref factory-config)
+       (ref string)
+       (option review-kind))
+    review-seat))
+
+(defn review-seat-of (config session kind)
+  (match kind
+    ((some review-kind/design) (design-seat config))
+    ((some review-kind/behavior) (behavior-seat config))
+    (none (seat-by-name config session))))
+
+(defn seat-by-name (config session)
+  (if (starts-with? session "design-")
+    (design-seat config)
+    (behavior-seat config)))
+
+(defn behavior-seat (config)
+  (->review-seat :review-mode review-mode/review
+                 :role (clone (:reviewer config))))
+
+(defn item-detail-of (document)
+  (map-err (parse-item-detail document) item-error->message))
+
+(type begin-review
+  (fn ((ref str)
+       (ref factory-config)
+       (ref string)
+       review-mode
+       (ref role)
+       (ref item-detail)
+       (ref string))
+    (result started-review controller-error)))
+
+(defn begin-review (repo config item mode role detail base)
+  (let (session (reviewer-session item mode (clone (:head detail))))
+    (match (reviewer-prompt repo config item mode role
+                            (clone detail)
+                            session base)
+      ((err failure) (err failure))
+      ((ok prompt)
+       (start-review-session repo
+                             (:runner config)
+                             item mode role
+                             (clone detail)
+                             session prompt)))))
+
+(type reviewer-session
+  (fn ((ref string) review-mode (ref string))
+    string))
+
+(defn reviewer-session (item mode head)
+  (match mode
+    (design (str "design-" item "-" (head-prefix head)))
+    (_ (str "review-" item "-" (head-prefix head)))))
+
+(type head-prefix
+  (fn ((ref str)) string))
+
+(defn head-prefix (head)
+  (join (collect (map (take (chars head) 7)
+                   (fn (character) (str character))))
+        ""))
+
+(type reviewer-prompt
+  (fn ((ref str)
+       (ref factory-config)
+       (ref string)
+       review-mode
+       (ref role)
+       item-detail
+       (ref string)
+       (ref string))
+    (result string controller-error)))
+
+(defn reviewer-prompt (repo config item mode role detail session base)
+  (let-try (scope (review-scope-for repo item mode (clone detail))
+            brief (fill-reviewer-brief repo config item role
+                                       detail session base
+                                       scope))
+    (save-rendered-brief repo
+                         (as-str session)
+                         (stressed-prompt mode brief))))
+
+(defn review-scope-for (repo item mode detail)
+  (match mode
+    (review-mode/design (design-review-scope repo item detail))
+    (_ (ok review-scope/behavior))))
+
+(defn design-review-scope (repo item detail)
+  (let-try (scope (design-scope-for repo item detail))
+    (ok (review-scope/design scope))))
+
+(defn stressed-prompt (mode prompt)
+  (match mode
+    (verify (verify-stress prompt))
+    (_ (clone prompt))))
+
+(defn verify-stress (prompt)
+  (str "Verify action: the head is approved, but at least one acceptance "
+       "criterion has no verdict on it. Record every missing "
+       "`rmap item verify` verdict before `rmap pr review`.\n\n"
+       prompt))
+
+(type start-review-session
+  (fn ((ref str)
+       runner
+       (ref string)
+       review-mode
+       (ref role)
+       item-detail
+       (ref string)
+       (ref string))
+    (result started-review controller-error)))
+
+(defn start-review-session (repo runner item mode role detail session prompt)
+  (let (start (review-start-command item session))
+    (let (outcome (execute repo start))
+      (if (successful? outcome)
+        (start-reviewer repo runner item mode role
+                        (clone detail)
+                        session prompt)
+        (err (command-failure mode item start outcome
+                              command-effect/ledger-change))))))
+
+(type start-reviewer
+  (fn ((ref str)
+       runner
+       (ref string)
+       review-mode
+       (ref role)
+       item-detail
+       (ref string)
+       (ref string))
+    (result started-review controller-error)))
+
+(defn start-reviewer (repo runner item mode role detail session prompt)
+  (let-try (start (reviewer-start-command repo runner role
+                                          session
+                                          (clone (:branch detail))
+                                          prompt))
+    (let (outcome (execute repo start))
+      (if (successful? outcome)
+        (reviewer-started session detail)
+        (abandon-and-fail repo item mode session start outcome)))))
+
+(defn reviewer-started (session detail)
+  (ok (->started-review :session (clone session)
+                        :detail (clone detail))))
+
+(defn abandon-and-fail (repo item mode session start outcome)
+  (let (abandon (abandon-command session))
+    (let (end-outcome (execute repo abandon))
+      (err (start-failure mode item session start outcome end-outcome)))))
+
+(defn start-failure (mode item session start outcome end-outcome)
+  (controller-error/start-failed
+    (->session-start-failure
+      :failure (->action-failure :effect command-effect/no-ledger-change
+                                 :action (review-mode->text mode)
+                                 :item (some (clone item))
+                                 :command (clone (:label start))
+                                 :code (:code outcome)
+                                 :detail (failed-start-detail outcome
+                                                              end-outcome)
+                                 :rmap-error none)
+      :session (clone session))))
+
+(defn command-failure (mode item command outcome effect)
+  (controller-error/command-failed (->action-failure
+                                     :effect effect
+                                     :action (review-mode->text mode)
+                                     :item (some (clone item))
+                                     :command (clone (:label command))
+                                     :code (:code outcome)
+                                     :detail (command-detail outcome)
+                                     :rmap-error (rmap-error-of outcome))))
+
+(defn review-start-command (item session)
+  (->command :program (str "rmap")
+             :args (vec (str "review")
+                        (str "start")
+                        (clone item)
+                        (str "--session")
+                        (clone session))
+             :label (str "rmap review start " item " --session " session)))
+
+(defn reviewer-start-command (repo runner role session branch prompt)
+  (let (agent (:agent role))
+    (let (request (->start-request :session (clone session)
+                                   :branch (clone session)
+                                   :base-branch (some (clone branch))
+                                   :agent (clone agent)
+                                   :repo (str repo)
+                                   :prompt (clone prompt)))
+      (map-err (command-for runner (runner-request/start request))
+               runner-failure))))

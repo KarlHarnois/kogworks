@@ -1,0 +1,95 @@
+(module
+  "Decides how a pass answers an action that failed: skip a failed session start, reread rmap after a stale read, keep a one-build merge failure, or stop.")
+
+(use controller/pass/action-progress action-progress
+                                     failed-build-progress)
+
+(use controller/failure/failure build-merge-error
+                                controller-error
+                                failure-report)
+
+(use controller/failure/logged-failure build-merge-error-of)
+(use controller/pass/pass-failures pass-stop)
+(use controller/pass/pass-result report->stop)
+(use controller/failure/refusal stale-read?)
+
+(use controller/rmap/rules item-action lists-action?
+                           next-line)
+
+(export failure-response manager-notice reach reach->result
+        reread-response respond-after-reread
+        respond-to-failure)
+
+(defenum failure-response
+  (skip-start string manager-notice)
+  recheck
+  (finish reach))
+
+(defenum manager-notice
+  tell
+  already-told)
+
+(defenum reread-response
+  (finish reach)
+  dropped)
+
+(defenum reach
+  (kept build-merge-error)
+  (stopped pass-stop))
+
+(type respond-to-failure
+  (fn ((ref failure-report)
+       (ref (vec string)))
+    failure-response))
+
+(defn respond-to-failure (report told-failed)
+  (match (failed-start-session (:error report))
+    ((some session)
+     (failure-response/skip-start (clone session)
+                                  (notice-for told-failed session)))
+    (none (respond-to-other-failure report))))
+
+(type respond-after-reread
+  (fn ((ref failure-report)
+       (ref item-action)
+       (ref (vec next-line)))
+    reread-response))
+
+(defn respond-after-reread (report action lines)
+  (if (lists-action? lines action)
+    (reread-response/finish (reach-of report))
+    reread-response/dropped))
+
+(type reach->result
+  (fn (reach) (result action-progress pass-stop)))
+
+(defn reach->result (reached)
+  (match reached
+    ((kept cause) (ok (failed-build-progress cause)))
+    ((stopped stop) (err stop))))
+
+(type respond-to-other-failure
+  (fn ((ref failure-report)) failure-response))
+
+(defn respond-to-other-failure (report)
+  (if (stale-read? (:error report))
+    failure-response/recheck
+    (failure-response/finish (reach-of report))))
+
+(defn failed-start-session (failure)
+  (match failure
+    ((start-failed start) (some (clone (:session start))))
+    (_ none)))
+
+(defn notice-for (told-failed session)
+  (if (any? (iter told-failed)
+        (fn (told) (= told session)))
+    manager-notice/already-told manager-notice/tell))
+
+(type reach-of
+  (fn ((ref failure-report)) reach))
+
+(defn reach-of (report)
+  (match (build-merge-error-of (:error report))
+    ((some cause) (reach/kept cause))
+    (none (reach/stopped (report->stop report)))))
