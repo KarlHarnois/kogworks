@@ -1,0 +1,117 @@
+(module
+  "Parses the JSON document that `rmap log --json` prints into the controller's event log.")
+
+(use controller/event/event-fields change-new field-error
+                                   int-field object-field
+                                   object-value text-field)
+
+(use controller/event/log/event-change event-change)
+(use controller/event/log/event-entry ->event-entry)
+
+(use controller/event/log/event-log event-read
+                                    event-reads->log)
+
+(use controller/event/log/event-time event-time
+                                     timestamp->event-time)
+
+(use controller/event/log/roadmap-link ->roadmap-link)
+(use controller/event/log/skipped-event ->skipped-event)
+
+(use controller/rmap/json json json-array json-error
+                          json-error->message json-field
+                          json-text parse-json)
+
+(export event-error event-error->message parse-event-log)
+
+(defenum event-error
+  (json json-error)
+  (missing-events)
+  (non-array-events))
+
+(defn parse-event-log (text)
+  (match (parse-json (as-str text))
+    ((ok document) (parse-log-document document))
+    ((err failure) (err (event-error/json failure)))))
+
+(defn event-error->message (failure)
+  (match failure
+    ((json cause)
+     (str "invalid JSON: " (json-error->message cause)))
+    (missing-events (str "`events` is missing"))
+    (non-array-events (str "`events` is not an array"))))
+
+(defn parse-log-document (document)
+  (let-try (items (events-array document))
+    (ok (event-reads->log (collect (map items read-event))))))
+
+(defn events-array (document)
+  (match (json-field document "events")
+    (none (err event-error/missing-events))
+    ((some found) (array-items found))))
+
+(defn array-items (found)
+  (match (json-array found)
+    ((some items) (ok items))
+    (none (err event-error/non-array-events))))
+
+(defn read-event (value)
+  (match (object-value (clone value) (str "event"))
+    ((ok record) (read-record record))
+    ((err failure)
+     (err (->skipped-event :id none :roadmap-id none :reason failure)))))
+
+(defn read-record (record)
+  (match (int-field record "id")
+    ((ok id) (read-identified-event id record))
+    ((err failure) (err (skipped-of none record failure)))))
+
+(defn read-identified-event (id record)
+  (match (parse-event id record)
+    ((ok read) (ok read))
+    ((err failure) (err (skipped-of (some id) record failure)))))
+
+(defn skipped-of (id record failure)
+  (->skipped-event :id id
+                   :roadmap-id (readable-roadmap record)
+                   :reason failure))
+
+(defn readable-roadmap (record)
+  (match (text-field record "roadmap_id")
+    ((ok roadmap) (some roadmap))
+    ((err _) none)))
+
+(type parse-event
+  (fn (int (ref json))
+    (result event-read field-error)))
+
+(defn parse-event (id record)
+  (let-try (type (text-field record "type")
+            roadmap (text-field record "roadmap_id")
+            payload (object-field record "payload")
+            changes (object-field payload "changes"))
+    (if (= (as-str type) "roadmap-created")
+      (roadmap-created id roadmap changes)
+      (read-change id roadmap record type changes))))
+
+(defn read-change (id roadmap record type changes)
+  (let-try (change (event-change (as-str type) record changes))
+    (ok (changed-event id roadmap record change))))
+
+(defn roadmap-created (id roadmap changes)
+  (let-try (name (change-new changes "name"))
+    (ok (event-read/roadmap-created
+          (->roadmap-link :event-id id :id roadmap :name name)))))
+
+(defn changed-event (id roadmap record change)
+  (match change
+    ((some found)
+     (event-read/changed (->event-entry :id id
+                                        :roadmap-id roadmap
+                                        :time (event-time-of record)
+                                        :change found)))
+    (none (event-read/unchanged id))))
+
+(defn event-time-of (record)
+  (match (then-some (json-field record "at") json-text)
+    ((some text) (timestamp->event-time (as-str text)))
+    (none event-time/unreadable)))
