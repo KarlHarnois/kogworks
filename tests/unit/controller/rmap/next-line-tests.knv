@@ -1,0 +1,116 @@
+(use support/factories/rmap-next a-next-decision a-next-item
+                                 item-entry next-action-of
+                                 next-list->json
+                                 rmap-next-entry)
+
+(use support/factories/line-details a-line-detail)
+(use controller/rmap/json parse-json)
+(use controller/item/item-status item-status)
+(use controller/item/item-kind item-kind)
+(use controller/rmap/action-kind action-kind->text)
+(use controller/rmap/next-line parse-next-response subject)
+
+(def untitled-next
+  (str "{\"next\":[{\"actions\":[{\"action\":\"send-fixes\","
+       "\"actor\":\"manager\",\"session\":\"build-rm-19f3\"}],"
+       "\"item\":\"rm-19f3\",\"kind\":\"build\",\"roadmap\":\"demo\","
+       "\"status\":\"in_review\"}],\"schema_version\":4}"))
+
+(defn controller-next (action item)
+  (next-list->json (vec (rmap-next-entry/item (assoc (a-next-item)
+                                                     :item (str item)
+                                                     :kind (str "build")
+                                                     :status (str "open")
+                                                     :title (str "Fake item")
+                                                     :next-actions (vec (next-action-of
+                                                                          action
+                                                                          "controller")))))))
+
+(defn actorless-wait-next ()
+  (next-list->json (vec (item-entry "rm-4" "build"
+                                    (assoc (next-action-of "wait" "controller")
+                                           :actor none)))))
+
+(defn decision-next ()
+  (next-list->json (vec (rmap-next-entry/decision (assoc (a-next-decision)
+                                                         :decision (str "rm-d1")
+                                                         :title (str "Fake decision")
+                                                         :next-actions (vec (next-action-of
+                                                                              "ask"
+                                                                              "manager"))))
+                        (item-entry "rm-5" "build"
+                                    (next-action-of "merge" "controller")))))
+
+(defn next-lines-from (text)
+  (match (parse-json (as-str text))
+    ((ok document) (parse-next-response document))
+    ((err _) (err (str "invalid JSON")))))
+
+(defn assert-controller-actor (actor-value)
+  (match actor-value
+    ((some controller) (assert true))
+    (_ (assert false))))
+
+(deftest parse-next-response-reads-a-line
+  (match (next-lines-from (controller-next "review" "rm-1"))
+    ((ok lines)
+     (assert (= (len lines) 1))
+     (let (line (clone (at lines 0)))
+       (assert (= (:subject line)
+                  (subject/item (str "rm-1")
+                                (assoc (a-line-detail)
+                                       :kind item-kind/build
+                                       :status item-status/open
+                                       :title (str "Fake item")))))
+       (assert (= (len (:actions line)) 1))
+       (let (action (clone (at (:actions line) 0)))
+         (assert (= (action-kind->text (:kind action))
+                    (str "review")))
+         (assert-controller-actor (:actor action)))))
+    ((err _) (assert false))))
+
+(deftest parse-next-response-reads-a-null-actor-as-no-actor
+  (let (lines (unwrap-ok (next-lines-from (actorless-wait-next)))
+        action (clone (at (:actions (at lines 0)) 0)))
+    (assert (= (action-kind->text (:kind action))
+               (str "wait")))
+    (assert (= (:actor action) none))))
+
+(deftest parse-next-response-reads-a-decision
+  (match (next-lines-from (decision-next))
+    ((ok lines)
+     (assert (= (len lines) 2))
+     (assert (= (:subject (clone (at lines 0)))
+                (subject/decision (str "rm-d1") (str "Fake decision")))))
+    ((err _) (assert false))))
+
+(deftest parse-next-response-rejects-a-decision-without-a-title
+  (match (next-lines-from (str "{\"next\":[{\"decision\":\"rm-d1\","
+                               "\"actions\":[]}]}"))
+    ((err reason)
+     (assert (= reason (str "`title` is missing"))))
+    ((ok _) (assert false))))
+
+(deftest parse-next-response-rejects-a-line-without-a-subject
+  (match (next-lines-from (str "{\"next\":[{\"actions\":[]}]}"))
+    ((err reason) (assert (= reason (str "`item` is missing"))))
+    ((ok _) (assert false))))
+
+(deftest parse-next-response-rejects-a-missing-next
+  (let (document (unwrap-ok (parse-json (as-str (str "{}")))))
+    (match (parse-next-response document)
+      ((err reason) (assert (= reason (str "`next` is missing"))))
+      ((ok _) (assert false)))))
+
+(deftest parse-next-response-rejects-an-item-line-without-a-title
+  (assert (= (next-lines-from untitled-next)
+             (err (str "`title` is missing")))))
+
+(deftest parse-next-response-rejects-an-unknown-review-kind
+  (assert (= (next-lines-from (next-list->json
+                                (vec (item-entry
+                                       "rm-1" "build"
+                                       (assoc (next-action-of "review"
+                                                              "controller")
+                                              :review-kind (some (str "security")))))))
+             (err (str "`review_kind` is not behavior or design")))))

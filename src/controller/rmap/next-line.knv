@@ -1,0 +1,122 @@
+(module
+  "Reads rmap next into its lines: the item, decision or ruling each line is about, its actions and its notices.")
+
+(use controller/rmap/entry-fields field-text optional-text
+                                  required-array
+                                  required-text)
+
+(use controller/item/item-kind item-kind item-kind-of)
+
+(use controller/item/item-status item-status
+                                 text->item-status)
+
+(use controller/rmap/action-kind action-kind)
+
+(use controller/rmap/line-notice line-notice
+                                 optional-line-notices)
+
+(use controller/rmap/next-action next-action
+                                 parse-next-actions)
+
+(use controller/rmap/json json-field)
+
+(export ->line-detail line-detail next-line
+        parse-next-response recorded-notice subject)
+
+(defstruct next-line
+  :subject subject
+  :title (option string)
+  :actions (vec next-action)
+  :notices (vec line-notice))
+
+(defenum subject
+  (item string line-detail)
+  (decision string string)
+  (ruling string))
+
+(defstruct line-detail
+  :kind item-kind
+  :status item-status
+  :title string)
+
+(defenum next-line-step
+  (line next-line)
+  (failure string)
+  done)
+
+(defn parse-next-response (document)
+  (let-try (items (required-array document "next"))
+    (parse-next-lines items)))
+
+(type recorded-notice
+  (fn ((ref next-line) (ref action-kind))
+    (option line-notice)))
+
+(defn recorded-notice (line kind)
+  (map-some (find (:notices line)
+              (fn (notice) (= (:kind notice) kind)))
+            clone))
+
+(defn parse-next-lines (items)
+  (loop (index 0
+         lines (vec))
+    (match (next-line-step-at items index)
+      ((line line) (recur (inc index) (with-line! lines line)))
+      ((failure reason) (err reason))
+      (done (ok lines)))))
+
+(defn with-line! (lines line)
+  (do (push! lines line) lines))
+
+(defn next-line-step-at (items index)
+  (if (>= index (len items))
+    next-line-step/done
+    (parsed-next-line (parse-next-line (at items index)))))
+
+(defn parsed-next-line (parsed)
+  (match parsed
+    ((ok line) (next-line-step/line line))
+    ((err failure) (next-line-step/failure failure))))
+
+(defn parse-next-line (value)
+  (let-try (subject (required-subject value)
+            title (optional-text value "title")
+            action-values (required-array value "actions")
+            actions (parse-next-actions action-values)
+            notices (optional-line-notices value))
+    (ok (->next-line :subject subject
+                     :title title
+                     :actions actions
+                     :notices notices))))
+
+(defn required-subject (value)
+  (match (json-field value "ruling")
+    ((some found) (ruling-subject found))
+    (none (decision-or-item-subject value))))
+
+(defn ruling-subject (found)
+  (let-try (id (field-text found "ruling"))
+    (ok (subject/ruling id))))
+
+(defn decision-or-item-subject (value)
+  (match (json-field value "decision")
+    ((some found) (decision-subject value found))
+    (none (item-subject value))))
+
+(defn decision-subject (value found)
+  (let-try (id (field-text found "decision")
+            title (required-text value "title"))
+    (ok (subject/decision id title))))
+
+(defn item-subject (value)
+  (let-try (id (required-text value "item")
+            detail (required-line-detail value))
+    (ok (subject/item id detail))))
+
+(defn required-line-detail (value)
+  (let-try (kind (required-text value "kind")
+            status (required-text value "status")
+            title (required-text value "title"))
+    (ok (->line-detail :kind (item-kind-of kind)
+                       :status (text->item-status status)
+                       :title title))))

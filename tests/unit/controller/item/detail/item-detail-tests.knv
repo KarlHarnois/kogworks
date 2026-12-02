@@ -1,0 +1,92 @@
+(use support/factories/rmap-items a-session-document
+                                  an-item-document
+                                  an-item-show-document
+                                  item-show->json)
+
+(use support/factories/rmap-pull-requests a-pull-request-document)
+
+(use controller/item/detail/item-detail item-detail-of
+                                        session-review-kind)
+
+(use controller/review/review-kind review-kind)
+(use support/fixtures/controller-fixture read-text)
+(use controller/rmap/json parse-json)
+
+(defn item-json ()
+  (item-json-with (vec (str "first criterion") (str "second criterion"))))
+
+(defn item-json-with (criteria)
+  (item-show->json (assoc (an-item-show-document)
+                          :item (assoc (an-item-document)
+                                       :criteria criteria
+                                       :session (some (assoc (a-session-document)
+                                                             :branch (str "build-rm-1"))))
+                          :pull-request (some (assoc (a-pull-request-document)
+                                                     :number 7
+                                                     :head (str
+                                                             "0123456789abcdef")
+                                                     :reviews (vec))))))
+
+(defn reason-for (text)
+  (match (item-detail-of (document-from text))
+    ((err reason) reason)
+    ((ok _) (str "no failure"))))
+
+(defn document-from (text)
+  (unwrap-ok (parse-json (as-str text))))
+
+(deftest parse-item-detail-reads-the-review-fields
+  (match (item-detail-of (document-from (item-json)))
+    ((ok detail)
+     (assert (= (:pr detail) (str "7")))
+     (assert (= (:head detail) (str "0123456789abcdef")))
+     (assert (= (:branch detail) (str "build-rm-1")))
+     (assert (= (len (:criteria detail)) 2))
+     (assert (= (clone (at (:criteria detail) 0))
+                (str "first criterion"))))
+    ((err _) (assert false))))
+
+(deftest parse-item-detail-rejects-a-missing-pull-request
+  (assert (contains? (reason-for (str
+                                   "{\"item\":{\"criteria\":[\"a criterion\"],"
+                                   "\"session\":{\"branch\":\"build-rm-1\"}}}"))
+                     "pull_request")))
+
+(deftest parse-item-detail-rejects-a-missing-head
+  (assert (contains? (reason-for (str
+                                   "{\"item\":{\"criteria\":[\"a criterion\"],"
+                                   "\"session\":{\"branch\":\"build-rm-1\"}},"
+                                   "\"pull_request\":{\"number\":7}}"))
+                     "pull_request.head")))
+
+(deftest parse-item-detail-rejects-a-missing-session-branch
+  (assert (contains? (reason-for (str
+                                   "{\"item\":{\"criteria\":[\"a criterion\"],"
+                                   "\"session\":{}},"
+                                   "\"pull_request\":{\"number\":7,"
+                                   "\"head\":\"0123456789abcdef\"}}"))
+                     "item.session.branch")))
+
+(deftest parse-item-detail-rejects-a-non-number-pull-request
+  (assert (contains? (reason-for (str
+                                   "{\"item\":{\"criteria\":[\"a criterion\"],"
+                                   "\"session\":{\"branch\":\"build-rm-1\"}},"
+                                   "\"pull_request\":{\"number\":\"seven\","
+                                   "\"head\":\"0123456789abcdef\"}}"))
+                     "pull_request.number")))
+
+(deftest parse-item-detail-rejects-empty-criteria
+  (assert (contains? (reason-for (item-json-with (vec)))
+                     "item.criteria")))
+
+(deftest parse-item-detail-reads-the-head-of-an-approving-latest-review
+  (assert (= (map-ok (item-detail-of (document-from (unwrap-ok (read-text "tests/fixtures/rmap/carry/carry-moved-item.json"))))
+                     (fn (detail)
+                       (clone (:approved-head detail))))
+             (ok (some (str "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))))))
+
+(deftest session-review-kind-reads-the-kind-of-the-review-session
+  (let (detail (unwrap-ok (item-detail-of (document-from (unwrap-ok (read-text "tests/fixtures/rmap/brief/design-review-item.json"))))))
+    (assert (= (session-review-kind (ref detail)
+                                    (ref (str "design-rm-e834-abcdef1")))
+               (some review-kind/design)))))
