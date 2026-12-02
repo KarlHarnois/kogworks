@@ -37,9 +37,12 @@
   :text string)
 
 (defn setup (name first-view files)
+  (setup-with name (behind-settings first-view) files))
+
+(defn setup-with (name settings files)
   (let (root (str "target/knave/controller-tests/" name))
     (let-try (_ (prepare-repo (as-str root))
-              _ (write-fakes (as-str root) (behind-settings first-view))
+              _ (write-fakes (as-str root) settings)
               _ (write-files root (common-files))
               _ (write-files root files))
       (ok root))))
@@ -170,6 +173,42 @@
        " a fixed report with the new head. A fresh review is needed"
        " at the new head."))
 
+(defn manager-notice-line ()
+  (str "ringleader send fake-manager "
+       (with-reminder (str "fake-manager") (refusal-message))
+       "\n" "rmap item notify " behind-item
+       " --session fake-manager --notice update-refused\n"))
+
+(defn refusal-message ()
+  (str "merge: " behind-item
+       ": PR 103 is behind main, and `gh pr update-branch 103"
+       "` exited 1: "
+       (refusal-text)
+       ". The controller tries the update again on each pass, and the merge"
+       " timeout keeps running. Read `rmap item show "
+       behind-item "`."))
+
+(defn notified-item ()
+  (replace-text (rmap-fixture (str "refresh/refresh-item-" behind-item))
+                (str "\"proposals\":")
+                (str "\"notices\":[{\"count\":1,\"item_id\":\""
+                     behind-item
+                     "\",\"kind\":\"update-refused\","
+                     "\"notified_at\":\"2026-12-01T21:28:49.865Z\"}],"
+                     "\"proposals\":")))
+
+(defn refused-files ()
+  (vec (->value-file :name (str "view-103.json")
+                     :text (behind-view))
+       (->value-file :name (str "update-103-error")
+                     :text (refusal-text))))
+
+(defn refusal-text ()
+  (str (trim (as-str (fixture-text "gh/update-branch-refused.txt")))))
+
+(defn fixture-text (path)
+  (unwrap-ok (read-text (as-str (str "tests/fixtures/" path)))))
+
 (deftest updates-a-behind-build-that-the-controller-did-not-merge-past
   (let (root (unwrap-ok (setup "behind-hand-merge"
                                (unknown-view "a")
@@ -226,3 +265,55 @@
     (assert (contains? (as-str sequence)
                        (as-str (view-line))))
     (assert (not (contains? (as-str sequence) "update-branch")))))
+
+(deftest keeps-a-stalled-behind-update-merging-and-records-the-head-later
+  (let (root (unwrap-ok (setup "behind-stalled"
+                               (unknown-view "a")
+                               (vec (->value-file :name (str "view-103.json")
+                                                  :text (behind-view)))))
+        stalled (unwrap-ok (run root))
+        stalled-sequence (sequence-text root)
+        _ (unwrap-ok (write-text (as-str (str root "/view-103.json"))
+                                 (as-str (updated-view))))
+        later (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code stalled) 0))
+    (assert (contains? (as-str stalled-sequence)
+                       (as-str (update-line))))
+    (assert (not (contains? (as-str stalled-sequence) "ringleader send")))
+    (assert (not (contains? (as-str stalled-sequence) "rmap item advance")))
+    (assert (not (contains? (as-str stalled-sequence) "rmap pr head")))
+    (assert (= (exit-code later) 0))
+    (assert (contains?
+              (as-str sequence)
+              (as-str (str "rmap pr head " behind-item " " moved-head "\n"))))
+    (assert (not (contains? (as-str sequence) "ringleader send")))))
+
+(deftest tells-the-manager-once-per-head-about-a-refused-update
+  (let (root (unwrap-ok
+               (setup "behind-refused" (unknown-view "a") (refused-files)))
+        first (unwrap-ok (run root))
+        _ (unwrap-ok (write-text (as-str
+                                   (str root "/item-" behind-item ".json"))
+                                 (as-str (notified-item))))
+        second (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code first) 0))
+    (assert (= (exit-code second) 0))
+    (assert (= (occurrences sequence (manager-notice-line)) 1))
+    (assert (= (occurrences sequence (str "ringleader send")) 1))
+    (assert (not (contains? (as-str sequence) "rmap item advance")))))
+
+(deftest stops-without-a-notice-record-when-the-manager-send-fails
+  (let (root (unwrap-ok (setup-with "behind-refused-send-failed"
+                                    (assoc (behind-settings (unknown-view "a"))
+                                           :manager-send-failures 1)
+                                    (refused-files)))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 1))
+    (assert (contains? (as-str sequence)
+                       (as-str (str "ringleader send fake-manager "
+                                    (refusal-message)))))
+    (assert (not (contains? (as-str sequence) "rmap item notify")))
+    (assert (not (contains? (as-str sequence) "rmap item advance")))))
