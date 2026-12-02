@@ -1,0 +1,81 @@
+(use controller/item/item-read-error item-read-error)
+
+(use controller/log/log ->item-line log-status stage-state
+                        sub-line track)
+
+(use controller/log/item/retrying-line retrying-line)
+(use controller/rmap/json parse-json)
+
+(use support/factories/failures a-github-outage
+                                an-action-outage
+                                an-outage-retry)
+
+(use support/factories/rmap-items an-item-document
+                                  an-item-show-document
+                                  item-show->json)
+
+(def time "04:12:03")
+
+(def network-error "net/http: TLS handshake timeout")
+
+(defn merge-retry (patience)
+  (assoc (an-outage-retry)
+         :outage (assoc (an-action-outage)
+                        :outage (assoc (a-github-outage)
+                                       :item (str "rm-0009")
+                                       :detail (str network-error)))
+         :patience patience))
+
+(defn shown (status)
+  (ok (unwrap-ok
+        (parse-json (as-str (item-show->json (assoc (an-item-show-document)
+                                                    :item (assoc (an-item-document)
+                                                                 :id (str "rm-0009")
+                                                                 :kind (str "build")
+                                                                 :title (str "Merge it")
+                                                                 :status (str status)))))))))
+
+(defn expected-line (track title next)
+  (->item-line :time (str time)
+               :id (str "rm-0009")
+               :track track
+               :status log-status/retrying
+               :title (str title)
+               :sub-lines (vec (sub-line/error (str network-error))
+                               (sub-line/next (str next)))))
+
+(defn merging-track ()
+  (track/build-track stage-state/done stage-state/done
+                     stage-state/active))
+
+(deftest shows-the-merging-track-the-error-and-the-patience
+  (assert (= (retrying-line (str time)
+                            (ref (merge-retry 600))
+                            (shown "merging"))
+             (expected-line (merging-track)
+                            "Merge it"
+                            "retrying each pass for up to 10m"))))
+
+(deftest shows-the-review-track-of-a-build-in-review
+  (assert (= (:track (retrying-line (str time)
+                                    (ref (merge-retry 600))
+                                    (shown "in_review")))
+             (track/build-track stage-state/done
+                                stage-state/active
+                                stage-state/waiting))))
+
+(deftest rounds-the-patience-up-to-whole-minutes
+  (assert (= (:sub-lines (retrying-line (str time)
+                                        (ref (merge-retry 90))
+                                        (shown "merging")))
+             (vec (sub-line/error (str network-error))
+                  (sub-line/next (str "retrying each pass for up to 2m"))))))
+
+(deftest shows-an-unknown-track-when-the-item-read-fails
+  (assert (= (retrying-line (str time)
+                            (ref (merge-retry 600))
+                            (err (item-read-error/show-failed (str "rmap item show rm-0009 --json")
+                                                              9
+                                                              (str "show refused"))))
+             (expected-line track/unknown-track "rm-0009"
+                            "retrying each pass for up to 10m"))))
