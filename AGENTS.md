@@ -25,8 +25,12 @@ knave task check-file-lengths
 knave task check-folder-sizes
 knave task check-imports
 ./target/knave/kogworks/kogworks check .kogworks
-knave test
+KOGWORKS_SKIP_CONVERGENCE=1 knave test
 ```
+
+**`KOGWORKS_SKIP_CONVERGENCE=1` skips the convergence test in `tests/e2e/controller/convergence-tests.knv`.** The `Knave` workflow runs `knave test` without the variable, so CI runs the convergence test on every pull request.
+
+**If your change alters how the controller passes, merges, stops or restarts, run `knave test` without the variable.**
 
 `knave check`, `knave fmt` and `knave lint` do not reach `.kogworks` on their own. `kogworks check .kogworks` runs `knave check`, `knave lint` and `knave fmt --check` on `.kogworks/factory.knv`. `kogworks check .kogworks` then evaluates the factory and fails when the committed `.kogworks/factory.json` is stale. It changes no file in `.kogworks`.
 
