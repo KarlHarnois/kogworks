@@ -1,0 +1,124 @@
+(use controller/failure/failure command-effect
+                                controller-error)
+
+(use controller/merge/pass/build-turn build-progress)
+(use controller/merge/merge-step merge-budget)
+
+(use controller/merge/pass/merge-tally empty-tally
+                                       settled-ids
+                                       with-checked)
+
+(use controller/outage/github-outage action-stage)
+
+(use support/factories/failures an-action-failure
+                                an-action-outage)
+
+(use support/factories/item-checks an-item-check)
+(use support/factories/merge-targets a-merge-target)
+(use support/factories/refusals a-ledger-refusal)
+(use support/factories/hand-backs a-sent-back)
+
+(defn checked (progress budget)
+  (ok (assoc (an-item-check) :progress progress :budget budget)))
+
+(defn sent-back-of (item)
+  (assoc (a-sent-back)
+         :target (assoc (a-merge-target) :id (str item))))
+
+(defn ledger-failure ()
+  (controller-error/command-failed (assoc (an-action-failure)
+                                          :item (some (str "rm-0001"))
+                                          :effect command-effect/ledger-change
+                                          :code 1)))
+
+(defn outage-at (stage)
+  (controller-error/outage (assoc (an-action-outage) :stage stage)))
+
+(deftest settles-nothing-before-a-check
+  (let (tally (empty-tally))
+    (assert (= (settled-ids (ref tally)) (vec)))
+    (assert (= (:budget tally) merge-budget/available))))
+
+(deftest settles-a-merged-build
+  (let (tally (with-checked (empty-tally)
+                            (str "rm-0001")
+                            (checked build-progress/merged merge-budget/spent)))
+    (assert (= (:merged tally)
+               (vec (str "rm-0001"))))
+    (assert (= (:budget tally) merge-budget/spent))
+    (assert (= (settled-ids (ref tally))
+               (vec (str "rm-0001"))))))
+
+(deftest settles-an-updated-build
+  (let (tally (with-checked (empty-tally)
+                            (str "rm-0002")
+                            (checked build-progress/updated
+                                     merge-budget/available)))
+    (assert (= (:merged tally) (vec)))
+    (assert (= (:updated tally)
+               (vec (str "rm-0002"))))
+    (assert (= (settled-ids (ref tally))
+               (vec (str "rm-0002"))))))
+
+(deftest settles-the-target-of-a-build-sent-back
+  (let (back (sent-back-of "rm-0003")
+        tally (with-checked (empty-tally)
+                            (str "rm-0003")
+                            (checked (build-progress/handed-back (clone back))
+                                     merge-budget/available)))
+    (assert (= (:sent-back tally) (vec back)))
+    (assert (= (settled-ids (ref tally))
+               (vec (str "rm-0003"))))))
+
+(deftest leaves-a-waiting-build-unsettled
+  (let (tally (with-checked (empty-tally)
+                            (str "rm-0004")
+                            (checked build-progress/waiting
+                                     merge-budget/available)))
+    (assert (= (settled-ids (ref tally)) (vec)))
+    (assert (= (:budget tally) merge-budget/available))))
+
+(deftest keeps-each-settled-build-in-check-order
+  (let (merged (with-checked (empty-tally)
+                             (str "rm-0001")
+                             (checked build-progress/merged merge-budget/spent))
+        tally (with-checked merged
+                            (str "rm-0002")
+                            (checked build-progress/updated
+                                     merge-budget/spent)))
+    (assert (= (settled-ids (ref tally))
+               (vec (str "rm-0001") (str "rm-0002"))))))
+
+(deftest spends-the-budget-on-a-ledger-refusal
+  (let (tally (with-checked (empty-tally)
+                            (str "rm-0001")
+                            (err (ledger-failure))))
+    (assert (= (:refused tally)
+               (vec (assoc (a-ledger-refusal)
+                           :item (str "rm-0001")
+                           :error (ledger-failure)))))
+    (assert (= (:budget tally) merge-budget/spent))
+    (assert (= (:stopping (:failures tally)) none))))
+
+(deftest keeps-the-budget-after-an-outage-before-the-change
+  (let (tally (with-checked (empty-tally)
+                            (str "rm-0001")
+                            (err (outage-at action-stage/before-change))))
+    (assert (= (:budget tally) merge-budget/available))
+    (assert (= (:refused tally) (vec)))
+    (assert (= (:stopping (:failures tally)) none))))
+
+(deftest spends-the-budget-after-an-outage-after-the-change
+  (let (tally (with-checked (empty-tally)
+                            (str "rm-0001")
+                            (err (outage-at action-stage/after-change))))
+    (assert (= (:budget tally) merge-budget/spent))
+    (assert (= (:stopping (:failures tally)) none))))
+
+(deftest stops-on-another-failure
+  (let (tally (with-checked (empty-tally)
+                            (str "rm-0001")
+                            (err controller-error/clock-unreadable)))
+    (assert (= (:budget tally) merge-budget/spent))
+    (assert (= (:stopping (:failures tally))
+               (some controller-error/clock-unreadable)))))
