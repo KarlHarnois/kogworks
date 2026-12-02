@@ -5,6 +5,7 @@
 (use support/fixtures/controller-fixture default-settings
                                          exit-code
                                          prepare-repo
+                                         read-text
                                          run-controller
                                          stderr-text
                                          write-fakes
@@ -36,6 +37,10 @@
                                      unreadable-history-events
                                      unreadable-later-events)
 
+(use controller/review/recorded-review review-verdict)
+(use support/factories/log-items a-review-mark)
+(use controller/review/review-kind review-kind)
+
 (def unread-error-line
   (str "rm-0002  ╰─ error  `rmap item show rm-0002 --json` exited 9: show refused"))
 
@@ -51,6 +56,9 @@
 
 (def two-dispatched-items
   (unwrap-ok (slurp "tests/fixtures/rmap/dispatch/items-two-dispatched.json")))
+
+(def snapshot-head
+  "abcdef1234567abcdef1234567abcdef12345678")
 
 (defstruct abandoned-pair
   :item string
@@ -164,6 +172,12 @@
                          (fn (line) (not (empty? (trim line)))))))
     (str "{\"events\":[" (join lines ",") "]}")))
 
+(defn snapshot-changes ()
+  (let (text (unwrap-ok (read-text
+                          "tests/fixtures/rmap/log/log-review-kinds.json")))
+    (collect (map (:entries (unwrap-ok (parse-event-log text)))
+               (fn (entry) (clone (:change entry)))))))
+
 (deftest replays-a-build-with-one-fix-round
   (let (root (unwrap-ok (setup "events-build"
                                (assoc (default-settings (wait-next)
@@ -196,11 +210,11 @@
     (let (output (unwrap-ok (run root (vec (str "--once")))))
       (assert (= (exit-code output) 0))
       (assert (= (item-lines (stderr-text output) (str "rm-0002"))
-                 (vec (str "rm-0002                            working      rm-0002")
+                 (vec (str "rm-0002                            working             rm-0002")
                       (clone unread-error-line)
-                      (str "rm-0002                            reported     rm-0002")
+                      (str "rm-0002                            reported            rm-0002")
                       (clone unread-error-line)
-                      (str "rm-0002                            accepted     rm-0002")
+                      (str "rm-0002                            accepted            rm-0002")
                       (clone unread-error-line)))))))
 
 (deftest prints-no-history-from-before-the-controller-started
@@ -244,7 +258,7 @@
     (let (output (unwrap-ok (run root (vec (str "--once")))))
       (assert (= (exit-code output) 0))
       (assert (= (item-lines (stderr-text output) (str "rm-0005"))
-                 (vec (str "rm-0005  build ▸ review ○ merge ○  building     Build the thing"))))
+                 (vec (str "rm-0005  build ▸ review ○ merge ○  building            Build the thing"))))
       (assert (= (notice-lines (stderr-text output))
                  (vec (str "controller  skipped event 5: `item_id` is missing")))))))
 
@@ -367,7 +381,7 @@
     (let (output (unwrap-ok (run root (vec (str "--once")))))
       (assert (= (exit-code output) 0))
       (assert (= (item-lines (stderr-text output) (str "rm-0004"))
-                 (vec (str "rm-0004  build ✓ review ○ merge ○  new head     Build the thing")))))))
+                 (vec (str "rm-0004  build ✓ review ○ merge ○  new head            Build the thing")))))))
 
 (deftest replays-a-recorded-head-and-an-abandoned-review
   (let (root (unwrap-ok (setup "events-head-abandon"
@@ -394,73 +408,97 @@
 
 (deftest explains-changes-with-the-failed-criteria-of-the-reviewed-head
   (assert (= (replay-review (str "changes-failed"))
-             (vec
-               (str "rm-ae37  build ▸ review ○ merge ○  building     Demo item")
-               (str "rm-ae37  build ✓ review ▸ merge ○  reviewing    Demo item")
-               (str "rm-ae37  build ✓ review ↺ merge ○  changes      Demo item")
-               (str "rm-ae37  ├─ criterion 2  no test shows the second case")
-               (str "rm-ae37  ╰─ reviewer     review-rm-ae37-1111111, behavior review")))))
+             (vec (str "rm-ae37  build ▸ review ○ merge ○  building            Demo item")
+                  (str "rm-ae37  build ✓ review ▸ merge ○  reviewing behavior  Demo item")
+                  (str "rm-ae37  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
+                  (str "rm-ae37  ├─ criterion 2  no test shows the second case")
+                  (str "rm-ae37  ╰─ reviewer     review-rm-ae37-1111111, behavior review")))))
 
 (deftest explains-changes-when-every-criterion-is-met
   (assert (= (replay-review (str "changes-all-met"))
-             (vec (str
-                    "rm-ae37  build ✓ review ↺ merge ○  changes      Demo item")
+             (vec (str "rm-ae37  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
                   (str "rm-ae37  ├─ criteria  all 3 met on this head")
                   (str "rm-ae37  ╰─ reviewer  verify-rm-ae37-2222222, behavior review")))))
 
 (deftest lists-the-criteria-without-a-verdict-on-the-current-head
   (assert (= (replay-review (str "verifying"))
-             (vec (str
-                    "rm-ae37  build ✓ review ▸ merge ○  verifying    Demo item")
+             (vec (str "rm-ae37  build ✓ review ▸ merge ○  verifying           Demo item")
                   (str "rm-ae37  ├─ criterion 2  no verdict on this head")
                   (str "rm-ae37  ├─ criterion 3  no verdict on this head")
                   (str "rm-ae37  ╰─ reviewer     review-rm-ae37-2222222 approved, verify starts")))))
 
 (deftest names-the-session-of-an-abandoned-review
   (assert (= (replay-review (str "abandoned"))
-             (vec (str
-                    "rm-ae37  build ✓ review ○ merge ○  abandoned    Demo item")
+             (vec (str "rm-ae37  build ✓ review ○ merge ○  abandoned           Demo item")
                   (str "rm-ae37  ╰─ session  review-rm-ae37-3333333 ended with no verdict")))))
 
 (deftest says-a-fix-round-moved-with-no-review-verdict
   (assert (= (replay-review (str "fixing-no-verdict"))
-             (vec (str
-                    "rm-ae37  build ▸ review ○ merge ○  fixing (2)   Demo item")
+             (vec (str "rm-ae37  build ▸ review ○ merge ○  fixing (2)          Demo item")
                   (str "rm-ae37  ╰─ moved  in_review to fixing with no review verdict")))))
 
 (deftest prints-no-moved-line-after-a-review-verdict
   (assert (= (replay-review (str "fixing-after-changes"))
-             (vec (str "rm-ae37  build ▸ review ○ merge ○  fixing (2)   Demo item")))))
+             (vec (str "rm-ae37  build ▸ review ○ merge ○  fixing (2)          Demo item")))))
 
 (deftest shows-each-changes-line-with-the-review-its-event-names
   (assert (= (replay-review-of (str "two-changes") (str "rm-58df"))
-             (vec
-               (str "rm-58df  build ✓ review ↺ merge ○  changes      Demo item")
-               (str "rm-58df  ├─ criterion 2  no test shows the second case")
-               (str "rm-58df  ╰─ reviewer     review-rm-58df-1111111, behavior review")
-               (str "rm-58df  build ✓ review ↺ merge ○  changes      Demo item")
-               (str "rm-58df  ├─ criterion 3  the third case prints nothing")
-               (str "rm-58df  ╰─ reviewer     review-rm-58df-2222222, behavior review")))))
+             (vec (str "rm-58df  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
+                  (str "rm-58df  ├─ criterion 2  no test shows the second case")
+                  (str "rm-58df  ╰─ reviewer     review-rm-58df-1111111, behavior review")
+                  (str "rm-58df  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
+                  (str "rm-58df  ├─ criterion 3  the third case prints nothing")
+                  (str "rm-58df  ╰─ reviewer     review-rm-58df-2222222, behavior review")))))
 
 (deftest keeps-the-track-and-shows-an-error-when-the-verdicts-are-malformed
-  (assert
-    (= (replay-review (str "malformed-verdicts"))
-       (vec (str "rm-ae37  build ✓ review ↺ merge ○  changes      Demo item")
-            (str "rm-ae37  ╰─ error  `criterion_verdicts` is not an array")
-            (str "rm-ae37  build ▸ review ↺ merge ○  fixing (2)   Demo item")
-            (str "rm-ae37  ╰─ error  `criterion_verdicts` is not an array")
-            (str "rm-ae37  build ✓ review ▸ merge ○  verifying    Demo item")
-            (str "rm-ae37  ╰─ error  `criterion_verdicts` is not an array")))))
+  (assert (=
+            (replay-review (str "malformed-verdicts"))
+            (vec (str "rm-ae37  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
+                 (str "rm-ae37  ╰─ error  `criterion_verdicts` is not an array")
+                 (str "rm-ae37  build ▸ review ↺ merge ○  fixing (2)          Demo item")
+                 (str "rm-ae37  ╰─ error  `criterion_verdicts` is not an array")
+                 (str "rm-ae37  build ✓ review ▸ merge ○  verifying           Demo item")
+                 (str "rm-ae37  ╰─ error  `criterion_verdicts` is not an array")))))
 
 (deftest names-the-review-a-changes-event-points-at-when-it-is-missing
   (assert (= (replay-review (str "missing-review"))
-             (vec (str
-                    "rm-ae37  build ✓ review ↺ merge ○  changes      Demo item")
+             (vec (str "rm-ae37  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
                   (str "rm-ae37  ╰─ error  `pull_request.reviews` holds no review by session_id 2 at 1111111")))))
 
 (deftest counts-the-criteria-without-a-verdict-on-the-reviewed-head
   (assert (= (replay-review-of (str "changes-partial") (str "rm-c374"))
-             (vec (str
-                    "rm-c374  build ✓ review ↺ merge ○  changes      Demo item")
+             (vec (str "rm-c374  build ✓ review ↺ merge ○  changes (behavior)  Demo item")
                   (str "rm-c374  ├─ criteria  1 of 3 met on this head, 2 without a verdict")
                   (str "rm-c374  ╰─ reviewer  review-rm-c374-1111111, behavior review")))))
+
+(deftest reads-the-kind-of-a-started-review
+  (assert (contains? (snapshot-changes)
+                     (lifecycle-change/review-started (str "rm-7ea7")
+                                                      (str "review-x")
+                                                      (some review-kind/behavior)))))
+
+(deftest reads-the-kind-from-rmap-when-the-session-name-disagrees
+  (assert (contains? (snapshot-changes)
+                     (lifecycle-change/review-started (str "rm-7ea7")
+                                                      (str "review-y")
+                                                      (some
+                                                        review-kind/design)))))
+
+(deftest reads-the-kind-of-each-recorded-verdict
+  (let (changes (snapshot-changes))
+    (assert (contains? changes
+                       (lifecycle-change/reviewed
+                         (str "rm-7ea7")
+                         review-verdict/approve
+                         (assoc (a-review-mark)
+                                :head (str snapshot-head)
+                                :session-id 2
+                                :kind review-kind/behavior))))
+    (assert (contains? changes
+                       (lifecycle-change/reviewed
+                         (str "rm-7ea7")
+                         review-verdict/changes
+                         (assoc (a-review-mark)
+                                :head (str snapshot-head)
+                                :session-id 3
+                                :kind review-kind/design))))))
