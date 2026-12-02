@@ -9,7 +9,11 @@
 (use controller/merge/merge-commands record-head-command
                                      update-branch-command)
 
-(use controller/merge/merge-retry execute-github)
+(use controller/outage/github-command execute-github
+                                      github-failure
+                                      transient-outcome?)
+
+(use controller/outage/outage-failure after-change)
 (use controller/merge/check/merge-state read-merge-state)
 (use controller/merge/check/merge-state-record merge-state)
 
@@ -27,6 +31,8 @@
 (export read-moved-head resolve-conflict send-refused-back)
 
 (def head-reads 5)
+
+(def head-read-delay-seconds 2)
 
 (defstruct branch-conflict
   :base string
@@ -47,11 +53,14 @@
 
 (defn resolve-conflict (repo runner settings item target state)
   (let (command (update-branch-command (:pull-request target))
-        outcome (execute-github repo command
-                                (:retry-delay-seconds settings)))
-    (if (successful? outcome)
-      (record-updated-head repo runner settings item target state)
-      (send-refused-back repo runner item target state outcome))))
+        outcome (execute-github repo command))
+    (cond
+      ((successful? outcome)
+       (record-updated-head repo runner settings item target state))
+      ((transient-outcome? outcome)
+       (after-change "merge"
+                     (err (github-failure item command outcome))))
+      (else (send-refused-back repo runner item target state outcome)))))
 
 (defn send-refused-back (repo runner item target state outcome)
   (send-conflict-back repo runner item target
@@ -61,13 +70,14 @@
                                                     (command-detail outcome)))))
 
 (defn read-moved-head (repo settings item target read)
-  (let-try (state (read-merge-state repo settings item target))
+  (let-try (state (read-merge-state repo item target))
     (if (= (:head state) (:head target))
       (wait-for-head repo settings item target read)
       (ok (some state)))))
 
 (defn record-updated-head (repo runner settings item target state)
-  (let-try (moved (read-moved-head repo settings item target 1))
+  (let-try (moved (after-change "merge"
+                                (read-moved-head repo settings item target 1)))
     (match moved
       ((some moved)
        (map-ok (run-merge-step repo item
@@ -83,7 +93,7 @@
   (if (>= read head-reads)
     (ok none)
     (do
-      (sleep (seconds (:retry-delay-seconds settings)))
+      (sleep (seconds head-read-delay-seconds))
       (read-moved-head repo settings item target (inc read)))))
 
 (type send-conflict-back

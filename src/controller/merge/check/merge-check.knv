@@ -2,13 +2,13 @@
   "Checks every merging build once per pass, merges at most one ready pull request and closes each merged item.")
 
 (use controller/factory factory-config)
+(use controller/failure/failure controller-error)
 
-(use controller/failure/failure build-merge-error
-                                controller-error)
-
-(use controller/pass/pass-failures ->pass-failures
-                                   ->pass-stop pass-failures
-                                   pass-stop with-found)
+(use controller/pass/pass-failures ->pass-stop
+                                   no-pass-failures
+                                   pass-failures pass-stop
+                                   stop-without-held
+                                   with-found)
 
 (use controller/item/item-list listed-item merging-ids
                                read-item-list skip-ids)
@@ -25,13 +25,15 @@
 (use controller/merge/check/merge-state check-merge-target
                                         read-merge-state)
 
-(use controller/merge/merge-step merge-budget)
+(use controller/merge/merge-step budget-after-failure
+                                 merge-budget)
 
 (use controller/merge/check/merge-target merge-settings
                                          read-merge-target
                                          sent-back)
 
 (use controller/merge/merge-time read-clock)
+(use controller/outage/outage-failure before-change)
 
 (use controller/failure/refusal ledger-refusal
                                 ledger-refusal-of)
@@ -46,7 +48,7 @@
   :merged int
   :refused (vec ledger-refusal)
   :sent-back (vec sent-back)
-  :held (vec build-merge-error))
+  :failures pass-failures)
 
 (defstruct merge-tally
   :merged (vec string)
@@ -100,8 +102,7 @@
 
 (defn stop-alone (step)
   (map-err step
-    (fn (failure)
-      (->pass-stop :held (vec) :failure failure))))
+    (fn (failure) (stop-without-held failure))))
 
 (type finished-pass
   (fn ((ref (vec listed-item))
@@ -114,7 +115,7 @@
                                     (ref outcomes)))
     (match (:stopping found)
       ((some failure)
-       (err (->pass-stop :held (clone (:held found))
+       (err (->pass-stop :earlier-failures (clone (:waiting-failures found))
                          :failure (clone failure))))
       (none (ok (->merge-pass :skip-ids (skip-ids items)
                               :merged (len (:merged tally))
@@ -122,7 +123,7 @@
                               :sent-back (with-refreshed (clone (:sent-back
                                                                   tally))
                                                          (ref outcomes))
-                              :held (clone (:held found))))))))
+                              :failures (clone found)))))))
 
 (defn read-merging-list (repo roadmap)
   (map-err (read-item-list repo roadmap)
@@ -141,8 +142,7 @@
          tally (->merge-tally :merged (vec)
                               :updated (vec)
                               :budget merge-budget/available
-                              :failures (->pass-failures :held (vec)
-                                                         :stopping none)
+                              :failures (no-pass-failures)
                               :refused (vec)
                               :sent-back (vec)))
     (if (>= index (len ids))
@@ -197,12 +197,9 @@
            :budget merge-budget/spent
            :refused refused)))
 
-(type tally-after-other-failure
-  (fn ((ref merge-tally) controller-error) merge-tally))
-
 (defn tally-after-other-failure (tally found)
   (assoc (clone tally)
-         :budget merge-budget/spent
+         :budget (budget-after-failure (:budget tally) (ref found))
          :failures (with-found (clone (:failures tally)) found)))
 
 (defn with-merged (merged item progress)
@@ -226,7 +223,7 @@
 (defn check-merging-item (repo config settings item turn)
   (let-try (target (read-merge-target repo item)
             _ (check-merge-target item target)
-            state (read-merge-state repo settings item target))
+            state (before-change "merge" (read-merge-state repo item target)))
     (check-merging-build repo config settings item
                          (ref target)
                          (ref state)

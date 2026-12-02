@@ -1,28 +1,33 @@
 (module
   "Holds what the actions of one pass did, and joins the progress of held actions with the action that ends the pass.")
 
-(use controller/failure/failure build-merge-error)
 (use controller/pass/pass-failures pass-stop)
 (use controller/log/log-lines log-item)
 (use controller/log/log-mark last-line later-line)
 (use controller/session/session-watch start-note)
 
-(export ->action-progress ->held-output action-progress
-        carried-progress failed-build-progress held-outcome?
-        held-output held-progress idle-progress
-        items-progress pass-outcome with-earlier-items
-        with-held-output with-start-note)
+(use controller/failure/waiting-failures joined-waiting
+                                         no-waiting
+                                         waiting-build
+                                         waiting-failures
+                                         waiting-outage)
+
+(export ->action-progress action-progress carried-progress
+        failed-build-progress held-outcome? held-output
+        held-progress idle-progress items-output
+        items-progress outage-progress pass-outcome
+        with-earlier-items with-held-output with-start-note)
 
 (defstruct action-progress
   :outcome pass-outcome
   :items (vec log-item)
-  :held (vec build-merge-error)
+  :held-failures waiting-failures
   :last-line last-line
   :start-notes (vec start-note))
 
 (defstruct held-output
   :items (vec log-item)
-  :held (vec build-merge-error)
+  :held-failures waiting-failures
   :last-line last-line)
 
 (defenum pass-outcome
@@ -40,8 +45,8 @@
     ((some (ok progress))
      (->held-output :items (joined-items (clone (:items held))
                                          (:items progress))
-                    :held (joined-held (clone (:held held))
-                                       (:held progress))
+                    :held-failures (joined-waiting (clone (:held-failures held))
+                                                   (:held-failures progress))
                     :last-line (later-line (clone (:last-line held))
                                            (clone (:last-line progress)))))
     (_ held)))
@@ -55,22 +60,26 @@
     ((ok progress) (ok (after-held held progress)))
     ((err stop) (err (stop-after-held held stop)))))
 
+(defn items-output (items)
+  (->held-output :items items
+                 :held-failures (no-waiting)
+                 :last-line last-line/silent))
+
 (defn held-outcome? (outcome)
   (match outcome
     ((some (ok progress)) (held? (:outcome progress)))
     (_ false)))
 
 (defn failed-build-progress (cause)
-  (->action-progress :outcome pass-outcome/held
-                     :items (vec)
-                     :held (vec cause)
-                     :last-line last-line/silent
-                     :start-notes (vec)))
+  (waiting-progress (waiting-build cause)))
+
+(defn outage-progress (outage)
+  (waiting-progress (waiting-outage outage)))
 
 (defn held-progress (mark)
   (->action-progress :outcome pass-outcome/held
                      :items (vec)
-                     :held (vec)
+                     :held-failures (no-waiting)
                      :last-line mark
                      :start-notes (vec)))
 
@@ -80,7 +89,7 @@
 (defn items-progress (outcome items)
   (->action-progress :outcome outcome
                      :items items
-                     :held (vec)
+                     :held-failures (no-waiting)
                      :last-line last-line/silent
                      :start-notes (vec)))
 
@@ -101,8 +110,8 @@
   (assoc progress
          :items (joined-items (clone (:items held))
                               (:items progress))
-         :held (joined-held (clone (:held held))
-                            (:held progress))
+         :held-failures (joined-waiting (clone (:held-failures held))
+                                        (:held-failures progress))
          :last-line (later-line (clone (:last-line held))
                                 (clone (:last-line progress)))))
 
@@ -111,8 +120,8 @@
 
 (defn stop-after-held (held stop)
   (assoc stop
-         :held (joined-held (clone (:held held))
-                            (:held stop))))
+         :earlier-failures (joined-waiting (clone (:held-failures held))
+                                           (:earlier-failures stop))))
 
 (type joined-items
   (fn ((vec log-item) (ref (vec log-item)))
@@ -121,16 +130,15 @@
 (defn joined-items (earlier later)
   (reduce later earlier pushed-clone))
 
-(type joined-held
-  (fn ((vec build-merge-error)
-       (ref (vec build-merge-error)))
-    (vec build-merge-error)))
-
-(defn joined-held (earlier later)
-  (reduce later earlier pushed-clone))
-
 (defn pushed-clone (values value)
   (do (push! values (clone value)) values))
 
 (defn held? (outcome)
   (match outcome (pass-outcome/held true) (_ false)))
+
+(defn waiting-progress (waiting)
+  (->action-progress :outcome pass-outcome/held
+                     :items (vec)
+                     :held-failures waiting
+                     :last-line last-line/silent
+                     :start-notes (vec)))

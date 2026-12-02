@@ -2,40 +2,28 @@
   "Prints the roadmap's progress on one screen. Reads rmap and writes nothing.")
 
 (use controller/factory read-factory-document)
-
-(use controller/failure/failure factory-error
-                                factory-error->message)
-
+(use controller/failure/failure factory-error)
 (use controller/rmap/fields required-text)
 
 (use controller/merge/merge-commands list-command
                                      show-command)
 
-(use controller/process ->command canonical-path
-                        command-detail execute successful?)
-
-(use controller/item/item-list active-item? output-error
-                               output-error->message
-                               parse-item-list)
-
+(use controller/process ->command canonical-path)
+(use controller/item/item-list active-item? parse-item-list)
 (use controller/rmap/rules item-kind)
 
 (use status/report ->active-item ->roadmap-status
-                   ->target-wait build-progress chain-of
-                   done? report-lines waiting-ids)
+                   build-progress report-lines)
 
-(use status/rmap-output blocked-item parse-blocked-item
-                        parse-decision-list
+(use status/rmap-output parse-decision-list
                         parse-pull-request)
 
-(export ->status-request status-and-exit status-error
-        status-error->message status-request)
+(use status/merge-read read-merges)
+(use status/rmap-read read-rmap)
+(use status/status-error status-error status-error->message)
+(use status/target-read read-target)
 
-(defenum status-error
-  (factory factory-error)
-  (unreadable-repo string string)
-  (command-failed string string)
-  (invalid-output string output-error))
+(export ->status-request status-and-exit status-request)
 
 (defstruct status-request
   :repo string
@@ -50,23 +38,13 @@
      (eprintln (status-error->message failure))
      (exit 1))))
 
-(defn status-error->message (failure)
-  (match failure
-    ((factory cause) (factory-error->message cause))
-    ((unreadable-repo path reason)
-     (str "cannot resolve the repository " path ": " reason))
-    ((command-failed label detail)
-     (str "`" label "` failed: " detail))
-    ((invalid-output label cause)
-     (str "`" label "` printed invalid output: "
-          (output-error->message cause)))))
-
 (defn read-status (request)
   (let-try (dir (absolute-repo (:repo request))
             roadmap (read-roadmap (as-str dir))
             items (read-rmap (as-str dir)
                              (list-command roadmap)
                              parse-item-list)
+            merges (read-merges (as-str dir) (ref items))
             active (read-active (as-str dir)
                                 (ref items)
                                 0
@@ -78,6 +56,7 @@
                                 (ref (:target request))))
     (ok (->roadmap-status :roadmap roadmap
                           :roadmap-items items
+                          :merges merges
                           :active active
                           :decisions decisions
                           :target target))))
@@ -106,15 +85,6 @@
              :label (str "rmap decision list --roadmap "
                          roadmap
                          " --status proposed --json")))
-
-(defn read-rmap (dir command parse-output)
-  (let (outcome (execute dir (ref command)))
-    (if (successful? outcome)
-      (map-err (parse-output (as-str (:stdout outcome)))
-        (fn (cause)
-          (status-error/invalid-output (clone (:label command)) cause)))
-      (err (status-error/command-failed (clone (:label command))
-                                        (command-detail outcome))))))
 
 (defn read-active (dir items index active)
   (if (>= index (len items))
@@ -145,51 +115,6 @@
   (match number
     ((some found) (build-progress/pull-request found))
     (none build-progress/no-pull-request)))
-
-(defn read-target (dir target)
-  (match target
-    ((some id)
-     (map-ok (read-wait dir id)
-       (fn (wait) (some wait))))
-    (none (ok none))))
-
-(defn read-wait (dir id)
-  (let-try (graph (walk dir (vec (clone id)) 0 (vec)))
-    (ok (->target-wait :target (clone id)
-                       :waiting (waiting-ids (ref graph) (as-str id))
-                       :chain (chain-of (ref graph) (as-str id))))))
-
-(defn walk (dir ids index graph)
-  (if (>= index (len ids))
-    (ok graph)
-    (walk-next dir ids index graph)))
-
-(defn walk-next (dir ids index graph)
-  (let-try (node (read-rmap dir
-                            (show-command (at ids index))
-                            parse-blocked-item))
-    (walk dir
-          (add-blockers! ids (ref node))
-          (inc index)
-          (push-value! graph node))))
-
-(type add-blockers!
-  (fn ((vec string) (ref blocked-item))
-    (vec string)))
-
-(defn add-blockers! (ids node)
-  (if (done? (:status node))
-    ids
-    (-> ids
-        (add-new-ids! (ref (:blockers node))))))
-
-(defn add-new-ids! (ids more)
-  (do
-    (for-each (iter more)
-      (fn (id)
-        (unless (contains? ids (clone id))
-          (push! ids (clone id)))))
-    ids))
 
 (defn push-value! (values value)
   (do (push! values value) values))
