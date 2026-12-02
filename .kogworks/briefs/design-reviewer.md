@@ -12,14 +12,6 @@
 1. Invoke the `writing-knave` skill first.
 2. Read the description and acceptance criteria with `rmap item show {{item}}`.
 3. Read `AGENTS.md`.
-4. Choose the findings mode with `rmap pr review --help`.
-
-## Findings mode
-
-**The findings mode is how this review records its findings.** Run `rmap pr review --help` before you review.
-
-- If the help lists `--findings`, the findings mode is rmap findings. Follow the section Rmap findings.
-- Otherwise, the findings mode is notes and messages. Follow the section Notes and messages.
 
 ## Review
 
@@ -87,9 +79,9 @@ The controller took this list from `rmap review start`. It holds the blocking fi
 - a question for the manager that does not stop the review
 - a `git merge-tree` failure
 
-## Rmap findings
+## Findings document
 
-**Follow this section only when the findings mode is rmap findings.** The manager reads every finding from rmap.
+**The manager reads every finding from rmap.**
 
 **The findings document is `target/scratch/{{session}}-findings.json`.** Create its directory with `mkdir -p target/scratch`. Write the findings document in this format:
 
@@ -112,28 +104,14 @@ The controller took this list from `rmap review start`. It holds the blocking fi
 
 **Send every review note to the manager in one `{{message-manager}}` message before you record the design verdict.** Then record the design verdict. If no review note stands, send no message. If the send exits nonzero, retry it once. If it still fails, record the design verdict and stop.
 
-## Notes and messages
-
-**Follow this section only when the findings mode is notes and messages.**
-
-**Send the design problem message before you record the design verdict.** The design problem message is one `{{message-manager}}` message to the manager with every design problem, follow-up suggestion and review note. For each design problem, name the source file and what to change. If the send exits nonzero, retry it once. If it still fails, record the design verdict and stop.
-
-**If no design problem, follow-up suggestion or review note stands, send no design problem message.**
-
 ## Design verdict
 
 **Record the design verdict LAST.** `rmap pr review` ends the live review session.
 
-**If the findings mode is rmap findings, run:**
+**Record the design verdict with `rmap pr review`.** Run:
 
 ```sh
 rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}} --reviewer {{session}} --findings target/scratch/{{session}}-findings.json
-```
-
-**If the findings mode is notes and messages, run:**
-
-```sh
-rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}} --reviewer {{session}}
 ```
 
 **Choose the verdict by the design.** If the design is sound, use `--verdict approve`. If a design problem stands, use `--verdict changes`.
