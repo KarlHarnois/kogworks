@@ -1,0 +1,93 @@
+(module
+  "Reads one finding of a review record that rmap prints, and names each way a review record can be malformed.")
+
+(use controller/design-review/design-findings ->design-finding
+                                              design-finding
+                                              finding-kind
+                                              finding-place)
+
+(use controller/rmap/fields field-error field-error->message
+                            required-text)
+
+(use controller/rmap/json json json-field)
+
+(export finding-of review-records-error
+        review-records-error->message)
+
+(defenum review-records-error
+  (field field-error)
+  (unknown-review-kind string string)
+  (unknown-finding-kind string string))
+
+(defn review-records-error->message (failure)
+  (match failure
+    ((field cause) (field-error->message cause))
+    ((unknown-review-kind path kind)
+     (str "`" path "` is `" kind "`, not `behavior` or `design`"))
+    ((unknown-finding-kind path kind)
+     (str "`" path "` is `" kind
+          "`, not `blocking` or `non-blocking`"))))
+
+(type finding-of
+  (fn ((ref json) string)
+    (result design-finding review-records-error)))
+
+(defn finding-of (entry path)
+  (let-try (kind (finding-kind-of entry (str path ".kind"))
+            text (required-text entry "text" (as-str (str path ".text")))
+            file (optional-text entry "file" (str path ".file"))
+            line (optional-line entry (str path ".line")))
+    (ok (->design-finding :kind kind
+                          :text text
+                          :place (place-of file line)))))
+
+(type finding-kind-of
+  (fn ((ref json) string)
+    (result finding-kind review-records-error)))
+
+(defn finding-kind-of (entry path)
+  (let-try (kind (required-text entry "kind" (as-str path)))
+    (cond
+      ((= kind (str "blocking")) (ok finding-kind/blocking))
+      ((= kind (str "non-blocking"))
+       (ok finding-kind/non-blocking))
+      (else (err (review-records-error/unknown-finding-kind path kind))))))
+
+(defn place-of (file line)
+  (match file
+    (none finding-place/unplaced)
+    ((some name) (place-in-file name line))))
+
+(defn place-in-file (name line)
+  (match line
+    (none (finding-place/in-file name))
+    ((some number) (finding-place/at-line name number))))
+
+(type optional-text
+  (fn ((ref json) (ref str) string)
+    (result (option string) field-error)))
+
+(defn optional-text (value key path)
+  (match (json-field value key)
+    ((some (json/text text)) (ok (some (clone text))))
+    ((some json/null) (ok none))
+    (none (ok none))
+    (_ (err (field-error/non-text-field path)))))
+
+(type optional-line
+  (fn ((ref json) string)
+    (result (option int) field-error)))
+
+(defn optional-line (value path)
+  (match (json-field value "line")
+    ((some (json/number text))
+     (map-ok (line-number text path) some))
+    ((some json/null) (ok none))
+    (none (ok none))
+    (_ (err (field-error/non-number-field path)))))
+
+(defn line-number (text path)
+  (map-err (the (result int parse-int-error)
+                (parse (as-str text)))
+           (fn (cause)
+             (field-error/non-whole-number-field (clone path) cause))))

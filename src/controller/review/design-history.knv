@@ -1,33 +1,26 @@
 (module
-  "Gathers the findings file of a design review and, for a repeat design review, the last design-reviewed head, the earlier design findings and the item rulings.")
+  "Gathers, for a repeat design review, the last design-reviewed head, the findings of each earlier design-reviewed head and the item rulings.")
+
+(use controller/design-review/design-findings design-review-findings
+                                              earlier-design-reviews)
 
 (use controller/failure/failure ->action-failure
                                 command-effect
                                 controller-error)
 
-(use controller/rmap/fields field-error field-error->message
-                            required-field required-text)
-
-(use controller/rmap/json json json-array
-                          json-error->message parse-json)
-
+(use controller/rmap/json json-error->message parse-json)
 (use controller/failure/rmap-error rmap-error-of)
-(use git-common-dir read-common-dir)
+
+(use controller/design-review/ruling parse-rulings ruling
+                                     rulings-error->message)
 
 (use controller/process ->command command-detail execute
-                        join-path read-optional-text-file
                         successful?)
 
-(export ->design-history ->design-scope ->earlier-finding
-        ->ruling design-history design-round design-scope
-        design-scope-for earlier-finding recorded-findings
-        ruling)
+(export ->design-history design-history design-round
+        design-round-of)
 
 (def review-action (str "review"))
-
-(defstruct design-scope
-  :findings-file string
-  :round design-round)
 
 (defenum design-round
   first
@@ -35,101 +28,28 @@
 
 (defstruct design-history
   :last-head string
-  :findings (vec earlier-finding)
+  :findings (vec design-review-findings)
   :rulings (vec ruling))
 
-(defstruct earlier-finding
-  :reviewer string
-  :head string
-  :findings recorded-findings)
+(type design-round-of
+  (fn ((ref str)
+       (ref string)
+       (ref string)
+       (ref (vec design-review-findings)))
+    (result design-round controller-error)))
 
-(defenum recorded-findings
-  (recorded string)
-  none-recorded)
+(defn design-round-of (repo item head reviews)
+  (let (earlier (earlier-design-reviews reviews head))
+    (match (last earlier)
+      (none (ok design-round/first))
+      ((some latest)
+       (repeat-round repo item (clone (:head latest)) earlier)))))
 
-(defstruct ruling
-  :id string
-  :question string
-  :choice string
-  :reason string)
-
-(defenum rulings-error
-  (field field-error)
-  non-array-rulings)
-
-(defn design-scope-for (repo item detail)
-  (let-try (directory (findings-directory repo item)
-            round (design-round-for repo item detail directory))
-    (ok (->design-scope :findings-file (findings-file directory (:head detail))
-                        :round round))))
-
-(defn findings-directory (repo item)
-  (match (read-common-dir repo)
-    ((ok common-dir)
-     (ok (join-path (as-str common-dir)
-                    (as-str (str "kogworks/design-findings/" item)))))
-    ((err failure)
-     (err (command-failure item (:command failure) (:outcome failure))))))
-
-(defn design-round-for (repo item detail directory)
-  (match (last (:design-reviews detail))
-    (none (ok design-round/first))
-    ((some latest)
-     (repeat-round repo item detail directory
-                   (clone (:head latest))))))
-
-(defn repeat-round (repo item detail directory last-head)
-  (let-try (rulings (item-rulings repo item)
-            findings (earlier-findings directory
-                                       (latest-review-per-head (:design-reviews
-                                                                 detail))
-                                       0
-                                       (vec)))
+(defn repeat-round (repo item last-head findings)
+  (let-try (rulings (item-rulings repo item))
     (ok (design-round/repeat (->design-history :last-head last-head
                                                :findings findings
                                                :rulings rulings)))))
-
-(defn latest-review-per-head (reviews)
-  (-> (range 0 (len reviews))
-      (filter (fn (index) (latest-at-head? reviews index)))
-      (map (fn (index) (clone (at reviews index))))
-      collect))
-
-(defn latest-at-head? (reviews index)
-  (let (head (:head (at reviews index)))
-    (not (any? (range (inc index) (len reviews))
-           (fn (later)
-             (= (:head (at reviews later)) head))))))
-
-(defn earlier-findings (directory reviews index findings)
-  (if (>= index (len reviews))
-    (ok findings)
-    (let-try (found (read-earlier-finding directory (at reviews index)))
-      (earlier-findings directory reviews
-                        (inc index)
-                        (with-finding! findings found)))))
-
-(defn read-earlier-finding (directory review)
-  (let-try (findings (recorded-findings-at (findings-file directory
-                                                          (:head review))))
-    (ok (->earlier-finding :reviewer (clone (:reviewer review))
-                           :head (clone (:head review))
-                           :findings findings))))
-
-(defn recorded-findings-at (path)
-  (match (read-optional-text-file (as-str path))
-    ((ok (some text))
-     (ok (recorded-findings/recorded (str (trim (as-str text))))))
-    ((ok none) (ok recorded-findings/none-recorded))
-    ((err reason)
-     (err (controller-error/unreadable-findings (str path) reason)))))
-
-(defn findings-file (directory head)
-  (join-path (as-str directory)
-             (as-str (str head ".md"))))
-
-(defn with-finding! (findings found)
-  (do (push! findings found) findings))
 
 (defn item-rulings (repo item)
   (let (command (rulings-command item))
@@ -151,65 +71,11 @@
       (invalid-rulings item command
                        (rulings-error->message failure)))))
 
-(type parse-rulings
-  (fn ((ref json))
-    (result (vec ruling) rulings-error)))
-
-(defn parse-rulings (document)
-  (let-try (found (required-field document "rulings" "rulings"))
-    (rulings-array found)))
-
-(defn rulings-array (found)
-  (match (json-array found)
-    (none (err rulings-error/non-array-rulings))
-    ((some entries) (parsed-rulings entries 0 (vec)))))
-
-(defn parsed-rulings (entries index rulings)
-  (if (>= index (len entries))
-    (ok rulings)
-    (let-try (found (parse-ruling (at entries index) index))
-      (parsed-rulings entries
-                      (inc index)
-                      (with-ruling! rulings found)))))
-
-(type parse-ruling
-  (fn ((ref json) int)
-    (result ruling rulings-error)))
-
-(defn parse-ruling (entry index)
-  (let (path (str "rulings[" index "]"))
-    (let-try (id (required-text entry "id" (as-str (str path ".id")))
-              question (required-text entry "question"
-                                      (as-str (str path ".question")))
-              choice (required-text entry "choice"
-                                    (as-str (str path ".choice")))
-              reason (required-text entry "reason"
-                                    (as-str (str path ".reason"))))
-      (ok (->ruling :id id
-                    :question question
-                    :choice choice
-                    :reason reason)))))
-
-(defn with-ruling! (rulings found)
-  (do (push! rulings found) rulings))
-
-(defn rulings-error->message (failure)
-  (match failure
-    ((field cause) (field-error->message cause))
-    (non-array-rulings (str "`rulings` is not an array"))))
-
 (defn invalid-rulings (item command reason)
   (review-failure item
                   (clone (:label command))
                   0
                   (str "invalid rulings JSON: " reason)
-                  none))
-
-(defn command-failure (item command outcome)
-  (review-failure item
-                  (clone (:label command))
-                  (:code outcome)
-                  (command-detail outcome)
                   none))
 
 (defn rmap-command-failure (item command outcome)
