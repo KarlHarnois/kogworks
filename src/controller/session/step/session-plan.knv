@@ -1,0 +1,118 @@
+(module
+  "Plans one step for each session that rmap names on its turn, from the runner listing and what the controller did before.")
+
+(use controller/runner/runner session-state)
+
+(use controller/runner/session-view repo-sessions
+                                    session-view)
+
+(use controller/session/step/restart-limit restart-step)
+
+(use controller/session/step/session-step session-step
+                                          start-kind)
+
+(use controller/session/step/stall-nudge idle-clock
+                                         waiting-step)
+
+(use controller/session/step/start-limit start-step)
+
+(use controller/session/step/watched-session fresh-record
+                                             watched-session)
+
+(use controller/session/turn/session-turn session-turn
+                                          turn-kind)
+
+(export plan-session-steps)
+
+(type plan-session-steps
+  (fn ((ref (vec watched-session))
+       (ref (vec session-turn))
+       (ref session-view)
+       (ref idle-clock))
+    (vec session-step)))
+
+(defn plan-session-steps (previous turns view clock)
+  (reduce turns (vec)
+    (fn (steps turn)
+      (with-step steps (step-for previous view clock turn)))))
+
+(defn with-step (steps step)
+  (match step
+    ((some found) (do (push! steps found) steps))
+    (none steps)))
+
+(type step-for
+  (fn ((ref (vec watched-session))
+       (ref session-view)
+       (ref idle-clock)
+       (ref session-turn))
+    (option session-step)))
+
+(defn step-for (previous view clock turn)
+  (let (record (record-of previous turn))
+    (match (state-of view turn)
+      ((some state) (step-in-state record turn state clock))
+      (none (missing-step record turn)))))
+
+(type state-of
+  (fn ((ref session-view) (ref session-turn))
+    (option session-state)))
+
+(defn state-of (view turn)
+  (map-some (find (repo-sessions view)
+              (fn (session)
+                (= (:name session) (:session turn))))
+            (fn (session) (clone (:state session)))))
+
+(type step-in-state
+  (fn ((option watched-session)
+       (ref session-turn)
+       session-state
+       (ref idle-clock))
+    (option session-step)))
+
+(defn step-in-state (record turn state clock)
+  (match state
+    (exited (some (restart-step (record-or-fresh record turn) state)))
+    (stopped (some (restart-step (record-or-fresh record turn) state)))
+    (waiting (some (waiting-step (record-or-fresh record turn) clock)))
+    (_ (map-some record busy-step))))
+
+(defn busy-step (record)
+  (session-step/keep (assoc record :idle-since none)))
+
+(type record-or-fresh
+  (fn ((option watched-session) (ref session-turn))
+    watched-session))
+
+(defn record-or-fresh (record turn)
+  (match record
+    ((some found) found)
+    (none (fresh-record (clone turn)))))
+
+(type record-of
+  (fn ((ref (vec watched-session))
+       (ref session-turn))
+    (option watched-session)))
+
+(defn record-of (previous turn)
+  (map-some (find previous
+              (fn (record) (= (:turn record) turn)))
+            (fn (record) (clone record))))
+
+(type missing-step
+  (fn ((option watched-session) (ref session-turn))
+    (option session-step)))
+
+(defn missing-step (record turn)
+  (match (start-kind-of (:kind turn))
+    ((some kind)
+     (some (start-step (record-or-fresh record turn) kind)))
+    (none (map-some record
+            (fn (found) (session-step/keep found))))))
+
+(defn start-kind-of (kind)
+  (match kind
+    (turn-kind/work (some start-kind/work))
+    (turn-kind/fix none)
+    (turn-kind/review (some start-kind/review))))

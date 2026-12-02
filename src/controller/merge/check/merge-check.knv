@@ -1,7 +1,7 @@
 (module
   "Checks every merging build once per pass, merges at most one ready pull request and closes each merged item.")
 
-(use controller/factory factory-config)
+(use factory/factory-config factory-config)
 (use controller/failure/failure controller-error)
 
 (use controller/pass/pass-failures no-pass-failures
@@ -33,7 +33,7 @@
                                          read-merge-target
                                          sent-back)
 
-(use controller/merge/merge-time read-clock)
+(use controller/merge/timeout/merge-clock merge-clock)
 (use controller/outage/outage-failure before-change)
 
 (use controller/failure/refusal ledger-refusal
@@ -62,16 +62,16 @@
 (type check-merges
   (fn ((ref str)
        (ref factory-config)
-       (ref merge-settings))
+       (ref merge-settings)
+       merge-clock)
     (result merge-pass merge-stop)))
 
-(defn check-merges (repo config settings)
-  (let-try (now (map-err (read-clock) stop-before-merges)
-            items (map-err (read-merging-list repo (:roadmap config))
+(defn check-merges (repo config settings clock)
+  (let-try (items (map-err (read-merging-list repo (:roadmap config))
                            stop-before-merges))
     (let (tally (check-merging-ids repo config settings
                                    (merging-ids items)
-                                   now))
+                                   clock))
       (finished-pass items tally
                      (refresh-after-merge repo config settings items tally)))))
 
@@ -131,26 +131,23 @@
        (ref factory-config)
        (ref merge-settings)
        (ref (vec string))
-       int)
+       merge-clock)
     merge-tally))
 
-(defn check-merging-ids (repo config settings ids now)
-  (loop (index 0
-         tally (->merge-tally :merged (vec)
-                              :updated (vec)
-                              :budget merge-budget/available
-                              :failures (no-pass-failures)
-                              :refused (vec)
-                              :sent-back (vec)))
-    (if (>= index (len ids))
-      tally
-      (recur (inc index)
-             (next-tally tally
-                         (at ids index)
-                         (check-merging-item
-                           repo config settings
-                           (at ids index)
-                           (->merge-turn :now now :budget (:budget tally))))))))
+(defn check-merging-ids (repo config settings ids clock)
+  (reduce ids
+          (->merge-tally :merged (vec)
+                         :updated (vec)
+                         :budget merge-budget/available
+                         :failures (no-pass-failures)
+                         :refused (vec)
+                         :sent-back (vec))
+          (fn (tally item)
+            (next-tally tally item
+                        (check-merging-item
+                          repo config settings item
+                          (->merge-turn :clock clock
+                                        :budget (:budget tally)))))))
 
 (defn next-tally (tally item checked)
   (match checked

@@ -1,0 +1,70 @@
+(module
+  "Decodes one backslash escape inside a JSON string.")
+
+(use controller/rmap/json/cursor character-at)
+(use controller/rmap/json/error json-error)
+
+(export escaped-character parse-escape)
+
+(def hex-digit
+  (rust "{0}.to_digit(16).map(|digit| digit as i64)"
+    (fn (char) (option int))))
+
+(def char-from-code
+  (rust "char::from_u32({0} as u32).unwrap_or('?')"
+    (fn (int) char)))
+
+(defstruct escaped-character
+  :character char
+  :position int)
+
+(type parse-escape
+  (fn ((ref (vec char)) int)
+    (result escaped-character json-error)))
+
+(defn parse-escape (characters position)
+  (let (index (inc position))
+    (let-try (character (character-at characters index))
+      (if (= character (char "u"))
+        (parse-unicode characters (inc index))
+        (simple-escape character position)))))
+
+(defn simple-escape (character position)
+  (match (escape-character character)
+    ((some decoded)
+     (ok (->escaped-character :character decoded
+                              :position (+ position 2))))
+    (none (err (json-error/invalid-escape position)))))
+
+(defn escape-character (character)
+  (cond
+    ((= character (char "\"")) (some (char "\"")))
+    ((= character (char "\\")) (some (char "\\")))
+    ((= character (char "/")) (some (char "/")))
+    ((= character (char "b")) (some (char "\u{8}")))
+    ((= character (char "f")) (some (char "\u{c}")))
+    ((= character (char "n")) (some (char "\n")))
+    ((= character (char "r")) (some (char "\r")))
+    ((= character (char "t")) (some (char "\t")))
+    (else none)))
+
+(defn parse-unicode (characters position)
+  (if (> (+ position 4) (len characters))
+    (err (json-error/unexpected-end position))
+    (let-try (code (hex-code characters position 0 4))
+      (ok (->escaped-character :character (char-from-code code)
+                               :position (+ position 4))))))
+
+(defn hex-code (characters position value remaining)
+  (if (= remaining 0)
+    (ok value)
+    (hex-code-step characters position value remaining)))
+
+(defn hex-code-step (characters position value remaining)
+  (match (hex-digit (deref (at characters position)))
+    ((some digit)
+     (hex-code characters
+               (inc position)
+               (+ (* value 16) digit)
+               (dec remaining)))
+    (none (err (json-error/invalid-escape position)))))
