@@ -1,0 +1,84 @@
+(use support/factories/rmap-items ready-list->json)
+
+(use fixtures/controller-fixture default-settings exit-code
+                                 prepare-repo read-text
+                                 run-controller write-fakes)
+
+(def manager-send-prefix "ringleader send fake-manager ")
+
+(def build-id "rm-0d0f")
+
+(def stop-decision-id "rm-5e0a")
+
+(def passes-before-poll-limit 4)
+
+(def below-limit-fixture "next-design-changes-below-limit")
+
+(def at-limit-fixture "next-design-changes-at-limit")
+
+(defn design-stop-root (run first-next later-next)
+  (let (root (str "target/knave/controller-tests/design-stop-order-" run)
+        settings (assoc (default-settings (fixture-text first-next)
+                                          (ready-list->json (vec)))
+                        :later-next-json (fixture-text later-next)
+                        :stop-after passes-before-poll-limit))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root) settings))
+    root))
+
+(defn fixture-text (name)
+  (unwrap-ok (read-text (as-str (str "tests/fixtures/rmap/" name ".json")))))
+
+(defn manager-notices-after-polling (root)
+  (let (output (unwrap-ok (run-polling root)))
+    (assert (= (exit-code output) 1))
+    (manager-notices root)))
+
+(defn run-polling (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll")
+                       (str "0")
+                       (str "--stall")
+                       (str "0"))))
+
+(defn manager-notices (root)
+  (let (text (unwrap-ok (read-text (as-str (str root "/sequence")))))
+    (collect (map (filter (lines (as-str text))
+                    (fn (line) (stop-order-notice? line)))
+                  notice-of-send))))
+
+(defn stop-order-notice? (line)
+  (and (starts-with? line manager-send-prefix)
+       (or (contains? line build-id)
+           (contains? line stop-decision-id))))
+
+(defn notice-of-send (line)
+  (-> (split (subs line (len manager-send-prefix) (len line))
+             ".")
+      (take 1)
+      (map str)
+      collect
+      (join "")))
+
+(deftest sends-fixes-below-the-limit-and-only-the-stop-decision-at-it
+  (assert (= (manager-notices-after-polling (design-stop-root
+                                              "below-then-at"
+                                              below-limit-fixture
+                                              at-limit-fixture))
+             (vec (str "send-fixes: rm-0d0f: waiting for the manager")
+                  (str "await-decision: rm-5e0a: waiting for the user")
+                  (str "await-decision: rm-0d0f: waiting for the user")
+                  (str "await-decision: rm-5e0a: still waiting for the user (notice 2)")
+                  (str "await-decision: rm-0d0f: still waiting for the user (notice 2)")))))
+
+(deftest sends-no-fix-round-when-the-limit-verdict-lands
+  (assert (= (manager-notices-after-polling (design-stop-root "at-limit"
+                                                              at-limit-fixture
+                                                              at-limit-fixture))
+             (vec (str "await-decision: rm-5e0a: waiting for the user")
+                  (str "await-decision: rm-0d0f: waiting for the user")
+                  (str "await-decision: rm-5e0a: still waiting for the user (notice 2)")
+                  (str "await-decision: rm-0d0f: still waiting for the user (notice 2)")
+                  (str "await-decision: rm-5e0a: still waiting for the user (notice 3)")
+                  (str "await-decision: rm-0d0f: still waiting for the user (notice 3)")))))
