@@ -1,0 +1,104 @@
+(module
+  "Tallies the checks of one merge pass: the builds it merged, updated, refused or sent back, the failures it met and the merge budget it left.")
+
+(use controller/failure/refusal ledger-refusal
+                                ledger-refusal-of)
+
+(use controller/merge/pass/build-turn build-progress
+                                      item-check)
+
+(use controller/merge/merge-step budget-after-failure
+                                 merge-budget)
+
+(use controller/pass/pass-failures no-pass-failures
+                                   pass-failures with-found)
+
+(use controller/worker/sent-back sent-back)
+
+(export empty-tally merge-tally settled-ids with-checked)
+
+(defstruct merge-tally
+  :merged (vec string)
+  :updated (vec string)
+  :budget merge-budget
+  :failures pass-failures
+  :refused (vec ledger-refusal)
+  :sent-back (vec sent-back))
+
+(defn empty-tally ()
+  (->merge-tally :merged (vec)
+                 :updated (vec)
+                 :budget merge-budget/available
+                 :failures (no-pass-failures)
+                 :refused (vec)
+                 :sent-back (vec)))
+
+(defn with-checked (tally item checked)
+  (match checked
+    ((ok found) (tally-after-check tally item found))
+    ((err found) (tally-after-failure tally found))))
+
+(type settled-ids
+  (fn ((ref merge-tally)) (vec string)))
+
+(defn settled-ids (tally)
+  (let (ids (reduce (:updated tally) (clone (:merged tally))
+              (fn (ids item)
+                (do (push! ids (clone item)) ids))))
+    (reduce (:sent-back tally) ids
+      (fn (ids back)
+        (do
+          (push! ids (clone (:id (:target back))))
+          ids)))))
+
+(type tally-after-check
+  (fn ((ref merge-tally) (ref string) item-check)
+    merge-tally))
+
+(defn tally-after-check (tally item found)
+  (assoc (clone tally)
+         :merged (with-merged (clone (:merged tally))
+                              item
+                              (:progress found))
+         :updated (with-updated (clone (:updated tally))
+                                item
+                                (:progress found))
+         :budget (:budget found)
+         :sent-back (with-sent-back (clone (:sent-back tally))
+                                    (:progress found))))
+
+(defn with-sent-back (sent progress)
+  (match progress
+    ((build-progress/handed-back back)
+     (do (push! sent (clone back)) sent))
+    (_ sent)))
+
+(defn with-merged (merged item progress)
+  (match progress
+    (build-progress/merged (do (push! merged (clone item)) merged))
+    (_ merged)))
+
+(defn with-updated (updated item progress)
+  (match progress
+    (build-progress/updated (do (push! updated (clone item)) updated))
+    (_ updated)))
+
+(defn tally-after-failure (tally found)
+  (match (ledger-refusal-of found)
+    ((some refusal) (tally-after-refusal tally refusal))
+    (none (tally-after-other-failure tally found))))
+
+(type tally-after-refusal
+  (fn ((ref merge-tally) ledger-refusal) merge-tally))
+
+(defn tally-after-refusal (tally refusal)
+  (let (refused (clone (:refused tally)))
+    (push! refused refusal)
+    (assoc (clone tally)
+           :budget merge-budget/spent
+           :refused refused)))
+
+(defn tally-after-other-failure (tally found)
+  (assoc (clone tally)
+         :budget (budget-after-failure (:budget tally) (ref found))
+         :failures (with-found (clone (:failures tally)) found)))
