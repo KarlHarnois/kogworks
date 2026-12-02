@@ -1,43 +1,82 @@
 (module
-  "Prints the brief that the controller saved for a session.")
+  "Prints the brief of a session, rendered from its role's brief template, the factory and rmap as the controller renders it to start the session.")
 
-(use brief/session-name parse-session-name
-                        session-name-error
-                        session-name-error->message)
+(use controller/factory factory-config read-factory)
 
-(use brief/store read-saved-brief saved-brief-path)
+(use controller/failure/failure controller-error
+                                error->message factory-error
+                                factory-error->message)
 
-(use brief/store-error brief-store-error
-                       brief-store-error->message)
+(use controller/manager/manager fill-manager-brief)
+
+(use controller/review/live-reviewer ->live-reviewer
+                                     live-reviewer-prompt)
+
+(use controller/session/session-name parse-session-name
+                                     parsed-session)
+
+(use controller/session/session-start ->live-worker
+                                      live-worker-prompt)
 
 (export brief-and-exit)
 
+(def brief-action (str "brief"))
+
 (defenum brief-error
-  (session session-name-error)
-  (store brief-store-error)
-  (missing string string))
+  (factory factory-error)
+  (unnamed string)
+  (unresolved string controller-error))
 
 (defn brief-and-exit (repo session)
-  (match (saved-brief repo session)
+  (match (rendered-brief repo session)
     ((ok brief) (print brief))
     ((err failure)
      (eprintln (str "kogworks brief: " (brief-error->message failure)))
      (exit 1))))
 
-(type saved-brief
+(type rendered-brief
   (fn ((ref str) (ref str))
     (result string brief-error)))
 
-(defn saved-brief (repo session)
-  (let (name (try (parse-session-name session))
-        path (try (saved-brief-path repo (ref name))))
-    (match (try (read-saved-brief (as-str path)))
-      ((some brief) (ok brief))
-      (none (err (brief-error/missing (str session) path))))))
+(defn rendered-brief (repo session)
+  (let (config (try (read-factory repo)))
+    (match (parse-session-name (as-str (:manager config)) session)
+      ((some target)
+       (target-brief repo (ref config) session target))
+      (none (err (brief-error/unnamed (str session)))))))
+
+(type target-brief
+  (fn ((ref str)
+       (ref factory-config)
+       (ref str)
+       parsed-session)
+    (result string brief-error)))
+
+(defn target-brief (repo config session target)
+  (map-err (target-prompt repo config (str session) target)
+    (fn (cause)
+      (brief-error/unresolved (str session) cause))))
+
+(defn target-prompt (repo config session target)
+  (match target
+    (manager (fill-manager-brief repo config (:manager-role config)))
+    ((worker item)
+     (live-worker-prompt repo config
+                         (ref (->live-worker :action (clone brief-action)
+                                             :item item
+                                             :session session))))
+    ((reviewer name)
+     (live-reviewer-prompt repo config
+                           (ref (->live-reviewer :action (clone brief-action)
+                                                 :session session
+                                                 :name name))))))
 
 (defn brief-error->message (failure)
   (match failure
-    ((session cause) (session-name-error->message cause))
-    ((store cause) (brief-store-error->message cause))
-    ((missing session path)
-     (str "no saved brief for session " session " at " path))))
+    ((factory cause) (factory-error->message cause))
+    ((unnamed session)
+     (str "cannot resolve session " session
+          ": its name names no role of the factory"))
+    ((unresolved session cause)
+     (str "cannot resolve session " session ": "
+          (error->message cause)))))
