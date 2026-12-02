@@ -1,0 +1,381 @@
+(use support/factories/rmap-items ready-list->json)
+(use support/factories/rmap-next next-list->json)
+
+(use support/fixtures/controller-fixture absolute-path
+                                         default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(use support/fixtures/worktree-fixture pushed-worktree
+                                       run-shell
+                                       uncommitted-change
+                                       unpushed-commit)
+
+(def no-grace (str "0"))
+
+(def longest-grace (str "4294967295"))
+
+(def refused-worker "build-rm-792c")
+
+(def review-session "review-rm-792c-1111111")
+
+(def start-listings
+  (+ manager-check-listings session-check-listings))
+
+(def session-check-listings 1)
+
+(def manager-check-listings 1)
+
+(def superseded-review "review-rm-2def-1111111")
+
+(def latest-review "review-rm-2def-2222222")
+
+(def open-worker "build-rm-2def")
+
+(def fake-worktree
+  "/fake/worktrees/fake-repo/build-rm-792c")
+
+(def split-refusal
+  (str "kogworks controller could not delete session `build-rm-792c`: ringleader: build-rm-792c: could not remove the worktree (git worktree remove failed: fatal: build-rm-792c contains modified or untracked files, use --force to delete it ); kept the worktree, the branch, and the session, which is now stopped; it keeps the session."))
+
+(defstruct held-run
+  :deletes (vec string)
+  :sends (vec string)
+  :worktree string)
+
+(defn held-outcome (name extra-work)
+  (let (root (str "target/knave/controller-tests/" name)
+        held (unwrap-ok (setup-held name extra-work)))
+    (assert (= (exit-code (unwrap-ok (run-with-grace root no-grace)))
+               0))
+    (assoc held
+           :deletes (runner-lines root "ringleader delete build-rm-792c")
+           :sends (runner-lines root "ringleader send"))))
+
+(defn setup-held (name extra-work)
+  (let-try (root (setup name)
+            _ (run-shell (as-str root) (as-str pushed-worktree))
+            _ (run-shell (as-str root) (as-str extra-work))
+            worktree (absolute-path (as-str (str root "/work")))
+            _ (point-at-worktree root worktree)
+            _ (hold-worker root))
+    (ok (->held-run :deletes (vec) :sends (vec) :worktree worktree))))
+
+(defn hold-worker (root)
+  (write-text (as-str (str root "/held-deletes"))
+              (as-str (str refused-worker "\n"))))
+
+(defn point-at-worktree (root worktree)
+  (let-try (sessions (read-text (as-str (str root "/sessions.json"))))
+    (write-text (as-str (str root "/sessions.json"))
+                (as-str (-> sessions as-str
+                            (split fake-worktree)
+                            collect
+                            (join (as-str worktree)))))))
+
+(defn kept-notice (worktree work)
+  (vec (str "ringleader send fake-manager kogworks controller could not delete session `build-rm-792c`: its worktree `"
+            worktree "` has " work
+            "; it keeps the session.")))
+
+(defn deleted-after-grace (name)
+  (let (root (unwrap-ok (setup name)))
+    (assert (= (exit-code (unwrap-ok (run-with-grace root no-grace)))
+               0))
+    (runner-lines root "ringleader delete")))
+
+(defn setup (name)
+  (setup-with name "cleanup" review-session))
+
+(defn setup-superseded (name)
+  (setup-with name "superseded" superseded-review))
+
+(defn setup-with (name fixture unique-head)
+  (let (root (str "target/knave/controller-tests/" name))
+    (let-try (_ (prepare-repo (as-str root))
+              _ (write-fakes (as-str root)
+                             (default-settings (no-next) (no-ready)))
+              _ (copy-fixture root
+                              (as-str (str "rmap/export/export-"
+                                           fixture ".json"))
+                              "export.json")
+              _ (copy-fixture root
+                              (as-str (str "ringleader/sessions-"
+                                           fixture ".json"))
+                              "sessions.json")
+              _ (write-text (as-str (str root "/repo-name")) "fake-repo")
+              _ (write-text (as-str (str root "/unique-heads"))
+                            (as-str (str unique-head "\n"))))
+      (ok root))))
+
+(defn no-next ()
+  (next-list->json (vec)))
+
+(defn no-ready ()
+  (ready-list->json (vec)))
+
+(defn copy-fixture (root fixture target)
+  (let-try (text (read-text (as-str (str "tests/fixtures/" fixture))))
+    (write-text (as-str (str root "/" target))
+                (as-str text))))
+
+(defn run-with-grace (root grace)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--once")
+                       (str "--keep-sessions")
+                       (str grace))))
+
+(defn run-with-default-keep (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--once"))))
+
+(defn run-checks (root session-check)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll")
+                       (str "0")
+                       (str "--session-check")
+                       (str session-check)
+                       (str "--keep-sessions")
+                       (str no-grace))))
+
+(defn runner-lines (root prefix)
+  (-> (sequence-text root)
+      as-str lines
+      (filter (fn (line) (starts-with? line prefix)))
+      (map (fn (line) (str line)))
+      collect))
+
+(defn listing-count (root)
+  (match (read-text (as-str (str root "/listings")))
+    ((ok text) (len (collect (lines (as-str text)))))
+    ((err _) 0)))
+
+(defn sequence-text (root)
+  (match (read-text (as-str (str root "/sequence")))
+    ((ok text) text)
+    ((err _) (str))))
+
+(deftest deletes-the-sessions-of-merged-accepted-and-dropped-items
+  (assert (= (deleted-after-grace "cleanup-closed-items")
+             (vec (str "ringleader delete build-rm-792c")
+                  (str "ringleader delete review-rm-792c-1111111 --force")
+                  (str "ringleader delete research-rm-c950")))))
+
+(deftest keeps-no-ended-session-by-default
+  (let (root (unwrap-ok (setup "cleanup-default-keep")))
+    (unwrap-ok (run-with-default-keep root))
+    (assert (contains? (runner-lines root "ringleader delete")
+                       (str "ringleader delete build-rm-792c")))))
+
+(deftest forces-a-review-session-whose-head-is-on-no-other-ref
+  (let (root (unwrap-ok (setup "cleanup-review-force")))
+    (unwrap-ok (run-with-grace root no-grace))
+    (assert (contains? (runner-lines root "ringleader delete review")
+                       (str
+                         "ringleader delete review-rm-792c-1111111 --force")))
+    (assert (= (runner-lines root "ringleader send") (vec)))))
+
+(deftest keeps-every-session-until-the-grace-time-is-over
+  (let (root (unwrap-ok (setup "cleanup-grace")))
+    (assert (= (exit-code (unwrap-ok (run-with-grace root longest-grace)))
+               0))
+    (assert (= (runner-lines root "ringleader delete") (vec)))
+    (assert (= (listing-count root) start-listings))))
+
+(deftest reuses-the-listing-of-the-session-check
+  (let (root (unwrap-ok (setup "cleanup-one-listing")))
+    (unwrap-ok (run-with-grace root no-grace))
+    (assert (= (listing-count root) start-listings))))
+
+(deftest deletes-a-superseded-review-of-an-open-item-with-force
+  (let (root (unwrap-ok (setup-superseded "cleanup-superseded")))
+    (assert (= (exit-code (unwrap-ok (run-with-grace root no-grace)))
+               0))
+    (assert (= (runner-lines root "ringleader delete")
+               (vec (str "ringleader delete " superseded-review " --force"))))
+    (assert (= (runner-lines root "ringleader send") (vec)))))
+
+(deftest keeps-an-ended-review-within-the-keep-time
+  (let (root (unwrap-ok (setup-superseded "cleanup-superseded-grace")))
+    (unwrap-ok (run-with-grace root longest-grace))
+    (assert (= (runner-lines root "ringleader delete") (vec)))))
+
+(deftest deletes-the-sessions-rmap-ends-between-two-checks-on-the-next-pass
+  (let (root (unwrap-ok (setup-superseded "cleanup-closes-between-checks")))
+    (unwrap-ok (write-fakes (as-str root)
+                            (assoc (default-settings (no-next) (no-ready))
+                                   :stop-after 3)))
+    (unwrap-ok (copy-fixture root
+                             "rmap/export/export-superseded-closed.json"
+                             "export-2.json"))
+    (let (output (unwrap-ok (run-checks root 3600)))
+      (assert (contains? (stderr-text output) "poll limit"))
+      (assert (= (listing-count root) start-listings))
+      (assert (= (runner-lines root
+                               (as-str (str "ringleader delete " open-worker)))
+                 (vec (str "ringleader delete " open-worker))))
+      (assert (= (runner-lines root
+                               (as-str (str "ringleader delete "
+                                            latest-review)))
+                 (vec (str "ringleader delete " latest-review " --force")))))))
+
+(deftest makes-no-listing-between-two-checks
+  (let (root (unwrap-ok (setup-superseded "cleanup-between-checks")))
+    (unwrap-ok (write-fakes (as-str root)
+                            (assoc (default-settings (no-next) (no-ready))
+                                   :stop-after 3)))
+    (unwrap-ok (run-checks root 3600))
+    (assert (= (listing-count root) start-listings))))
+
+(deftest reads-no-export-when-the-listing-holds-only-the-manager
+  (let (root (unwrap-ok (setup-superseded "cleanup-manager-only")))
+    (unwrap-ok (copy-fixture root
+                             "ringleader/sessions-manager-only.json"
+                             "sessions.json"))
+    (unwrap-ok (run-with-grace root no-grace))
+    (assert (err? (read-text (as-str (str root "/export-count")))))))
+
+(deftest tells-the-manager-once-of-a-delete-it-keeps-refusing
+  (let (root (unwrap-ok (setup-superseded "cleanup-refused-twice")))
+    (unwrap-ok (write-fakes (as-str root)
+                            (assoc (default-settings (no-next) (no-ready))
+                                   :stop-after 3)))
+    (unwrap-ok (write-text (as-str (str root "/refused-deletes"))
+                           (as-str (str superseded-review "\n"))))
+    (unwrap-ok (run-checks root 0))
+    (assert (= (len (runner-lines root
+                                  "ringleader send fake-manager kogworks controller could not delete"))
+               1))
+    (assert (= (len (runner-lines root "ringleader delete")) 1))))
+
+(deftest skips-a-session-that-is-already-gone
+  (assert (not (contains? (deleted-after-grace "cleanup-gone")
+                          (str "ringleader delete build-rm-f2d2")))))
+
+(deftest leaves-the-manager-an-open-item-and-unknown-sessions
+  (let (deleted (deleted-after-grace "cleanup-kept"))
+    (assert (not (contains? deleted (str "ringleader delete fake-manager"))))
+    (assert (not (contains? deleted (str "ringleader delete build-rm-c8ab"))))
+    (assert (not (contains? deleted
+                            (str "ringleader delete research-rm-392b"))))
+    (assert (not (contains? deleted
+                            (str "ringleader delete unrecorded-session"))))))
+
+(deftest tells-the-manager-once-of-a-refused-worker-delete
+  (let (root (unwrap-ok (setup "cleanup-refused")))
+    (unwrap-ok (write-text (as-str (str root "/refused-deletes"))
+                           (as-str (str refused-worker "\n"))))
+    (let (output (unwrap-ok (run-with-grace root no-grace)))
+      (assert (= (exit-code output) 0))
+      (assert (= (runner-lines root "ringleader delete build-rm-792c")
+                 (vec (str "ringleader delete build-rm-792c"))))
+      (assert (= (runner-lines root "ringleader send")
+                 (vec (str "ringleader send fake-manager kogworks controller could not delete session `build-rm-792c`: session build-rm-792c has work that is not pushed; it keeps the session."))))
+      (assert (contains? (runner-lines root "ringleader delete")
+                         (str "ringleader delete research-rm-c950"))))))
+
+(deftest shows-the-whole-reason-of-a-delete-refused-over-several-lines
+  (let (root (unwrap-ok (setup "cleanup-split-refusal")))
+    (unwrap-ok (write-text (as-str (str root "/split-refused-deletes"))
+                           (as-str (str refused-worker "\n"))))
+    (let (output (unwrap-ok (run-with-grace root no-grace)))
+      (assert (= (exit-code output) 0))
+      (assert (= (runner-lines root "ringleader send")
+                 (vec (str "ringleader send fake-manager " split-refusal))))
+      (assert (contains? (collect (lines (as-str (stderr-text output))))
+                         (as-str split-refusal))))))
+
+(deftest prints-no-log-line-for-a-deleted-session
+  (let (root (unwrap-ok (setup "cleanup-quiet")))
+    (let (output (unwrap-ok (run-with-grace root no-grace)))
+      (assert (not (contains? (stderr-text output) "build-rm-792c")))
+      (assert (not (contains? (stderr-text output) "research-rm-c950"))))))
+
+(deftest tells-the-manager-when-the-ledger-cannot-be-read
+  (let (root (unwrap-ok (setup "cleanup-bad-export")))
+    (unwrap-ok (write-text (as-str (str root "/export.json")) "not json"))
+    (let (output (unwrap-ok (run-with-grace root no-grace)))
+      (assert (= (exit-code output) 0))
+      (assert (= (runner-lines root "ringleader delete") (vec)))
+      (assert (= (runner-lines root "ringleader send")
+                 (vec (str "ringleader send fake-manager kogworks controller could not clean up finished sessions: `rmap export` failed: invalid JSON: invalid token `null` at 0")))))))
+
+(deftest tells-the-manager-once-while-the-ledger-stays-unreadable
+  (let (root (unwrap-ok (setup-superseded "cleanup-bad-export-twice")))
+    (unwrap-ok (write-fakes (as-str root)
+                            (assoc (default-settings (no-next) (no-ready))
+                                   :stop-after 3)))
+    (unwrap-ok (write-text (as-str (str root "/export.json")) "not json"))
+    (unwrap-ok (run-checks root 0))
+    (assert (= (len (runner-lines root
+                                  "ringleader send fake-manager kogworks controller could not clean up"))
+               1))))
+
+(deftest tells-the-manager-nothing-when-a-signal-stops-the-export
+  (let (root (unwrap-ok (setup "cleanup-export-signal")))
+    (unwrap-ok (write-text (as-str (str root "/export-signal")) "INT"))
+    (let (output (unwrap-ok (run-with-grace root no-grace)))
+      (assert (= (exit-code output) 130))
+      (assert (contains? (stderr-text output) "controller stopped"))
+      (assert (= (runner-lines root "ringleader delete") (vec)))
+      (assert (= (runner-lines root "ringleader send") (vec))))))
+
+(deftest stops-deleting-and-tells-the-manager-nothing-after-a-signal
+  (let (root (unwrap-ok (setup "cleanup-delete-signal")))
+    (unwrap-ok (write-text (as-str (str root "/delete-signal")) "INT"))
+    (let (output (unwrap-ok (run-with-grace root no-grace)))
+      (assert (= (exit-code output) 130))
+      (assert (contains? (stderr-text output) "controller stopped"))
+      (assert (= (len (runner-lines root "ringleader delete")) 1))
+      (assert (= (runner-lines root "ringleader send") (vec))))))
+
+(deftest forces-the-delete-of-a-held-worker-whose-worktree-holds-no-work
+  (let (outcome (held-outcome "cleanup-held-clean" (str ":")))
+    (assert (= (:deletes outcome)
+               (vec (str "ringleader delete build-rm-792c")
+                    (str "ringleader delete build-rm-792c --force"))))
+    (assert (= (:sends outcome) (vec)))))
+
+(deftest keeps-a-held-worker-with-an-uncommitted-change
+  (let (outcome (held-outcome "cleanup-held-uncommitted"
+                              (str uncommitted-change)))
+    (assert (= (:deletes outcome)
+               (vec (str "ringleader delete build-rm-792c"))))
+    (assert (= (:sends outcome)
+               (kept-notice (:worktree outcome) "1 uncommitted change")))))
+
+(deftest keeps-a-held-worker-with-an-unpushed-commit
+  (let (outcome (held-outcome "cleanup-held-unpushed" unpushed-commit))
+    (assert (= (:deletes outcome)
+               (vec (str "ringleader delete build-rm-792c"))))
+    (assert (= (:sends outcome)
+               (kept-notice (:worktree outcome)
+                            "1 commit missing from the remote")))))
+
+(deftest keeps-a-held-worker-whose-worktree-cannot-be-checked
+  (let (root (unwrap-ok (setup "cleanup-held-unchecked")))
+    (unwrap-ok (hold-worker root))
+    (unwrap-ok (run-with-grace root no-grace))
+    (assert (= (runner-lines root "ringleader delete build-rm-792c")
+               (vec (str "ringleader delete build-rm-792c"))))
+    (assert (= (len (runner-lines root
+                                  "ringleader send fake-manager kogworks controller could not delete session `build-rm-792c`: could not check its worktree: `git -C /fake/worktrees/fake-repo/build-rm-792c status --porcelain` failed"))
+               1))))
+
+(deftest forces-no-delete-after-a-signal-during-the-held-delete
+  (let (root (str "target/knave/controller-tests/cleanup-held-signal"))
+    (unwrap-ok (setup-held "cleanup-held-signal" (str ":")))
+    (unwrap-ok (write-text (as-str (str root "/held-signal")) "INT"))
+    (let (output (unwrap-ok (run-with-grace root no-grace)))
+      (assert (= (exit-code output) 130))
+      (assert (= (runner-lines root "ringleader delete build-rm-792c")
+                 (vec (str "ringleader delete build-rm-792c"))))
+      (assert (= (runner-lines root "ringleader send") (vec))))))

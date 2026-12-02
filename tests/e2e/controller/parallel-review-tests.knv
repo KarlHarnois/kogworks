@@ -1,0 +1,82 @@
+(use support/factories/value-files a-value-file)
+
+(use support/fixtures/controller-fixture exit-code
+                                         stderr-text)
+
+(use support/fixtures/hand-back-fixture gh-fixture
+                                        item-log-file
+                                        merge-settings
+                                        rmap-fixture run
+                                        sequence-text setup
+                                        write-items)
+
+(def first-build "rm-2c37")
+
+(def second-build "rm-945e")
+
+(defstruct review-run
+  :code int
+  :log string
+  :sequence string)
+
+(defn waiting-root (name)
+  (unwrap-ok (setup name
+                    (merge-settings (str "parallel-review/waiting-next")
+                                    (str "parallel-review/waiting-items"))
+                    (pass-files "waiting"))))
+
+(defn pass-files (state)
+  (vec (item-log-file)
+       (state-item-file state first-build)
+       (state-item-file state second-build)
+       (view-file "116")
+       (view-file "117")))
+
+(defn state-item-file (state item)
+  (assoc (a-value-file)
+         :name (str "item-" item ".json")
+         :text (rmap-fixture (str "parallel-review/" state "-item-" item))))
+
+(defn view-file (number)
+  (assoc (a-value-file)
+         :name (str "view-" number ".json")
+         :text (gh-fixture "pr-view-113-mergeable")))
+
+(defn move-to-first-review-live (root)
+  (unwrap-ok (write-items root
+                          (vec (listing-file "next")
+                               (listing-file "items")
+                               (state-item-file "one-live" first-build)
+                               (state-item-file "one-live" second-build)))))
+
+(defn listing-file (listing)
+  (assoc (a-value-file)
+         :name (str listing ".json")
+         :text (rmap-fixture (str "parallel-review/one-live-" listing))))
+
+(defn run-root (root)
+  (let (output (unwrap-ok (run root)))
+    (->review-run :code (exit-code output)
+                  :log (stderr-text output)
+                  :sequence (sequence-text root))))
+
+(defn review-started? (run item)
+  (contains? (as-str (:sequence run))
+             (as-str (str "rmap review start " item " "))))
+
+(deftest starts-every-waiting-review-when-the-pull-requests-share-a-file
+  (let (root (waiting-root "parallel-review-both"))
+    (let (first-pass (run-root root))
+      (do
+        (move-to-first-review-live root)
+        (let (second-pass (run-root root))
+          (do
+            (assert (= (:code first-pass) 0))
+            (assert (review-started? first-pass first-build))
+            (assert (= (:code second-pass) 0))
+            (assert (review-started? second-pass second-build))))))))
+
+(deftest reads-no-changed-files-and-prints-no-overlap-line
+  (let (run (run-root (waiting-root "parallel-review-no-files")))
+    (assert (not (contains? (as-str (:sequence run)) "/files")))
+    (assert (not (contains? (as-str (:log run)) "overlap")))))
