@@ -1,5 +1,5 @@
 (module
-  "Starts a controller run: reads the factory, checks the agents and the manager, and opens the run on its roadmap.")
+  "Makes one attempt to start a controller run: reads the factory, checks the agents and the manager, and opens the run on its roadmap.")
 
 (use controller/agents check-agents)
 (use controller/factory factory-config read-factory)
@@ -10,7 +10,6 @@
                                 failure-report)
 
 (use controller/item/item-list active-ids read-item-list)
-(use controller/log/item/log-progress empty-progress)
 (use controller/log/log-feed open-log)
 (use controller/manager/manager ensure-manager)
 (use controller/manager/manager-lookup factory-failure-report)
@@ -18,37 +17,35 @@
 (use controller/roadmap-settings apply-roadmap-settings)
 (use controller/rmap/rmap-poll poll-max-active)
 (use controller/rmap/rules ->roadmap-load)
-
-(use controller/run/run-end ->roadmap-scope run-end
-                            stopped-roadmap stopped-run)
-
+(use controller/run/run-end ->roadmap-scope stopped-roadmap)
 (use controller/run/run-opening open-run)
 (use controller/run/run-state run-state)
-(use controller/run/signal read-stop-signal)
 
-(export controller-start start-controller)
-
-(defenum controller-start
-  (opened opened-run)
-  (ended run-end))
+(export attempt-start opened-run)
 
 (defstruct opened-run
   :config factory-config
   :state run-state)
 
+(defstruct start-failure
+  :report failure-report
+  :roadmap stopped-roadmap)
+
 (defstruct roadmap-start
   :active (vec string)
   :max-active (option int))
 
-(defn start-controller (repo settings)
+(defn attempt-start (repo settings)
   (match (read-factory repo)
     ((err failure)
-     (start-end (factory-failure-report repo failure)
-                stopped-roadmap/unknown))
-    ((ok config)
-     (match (prepare-start repo config)
-       ((err report) (start-end report (named-roadmap config)))
-       ((ok _) (start-roadmap repo config settings))))))
+     (err (->start-failure :report (factory-failure-report repo failure)
+                           :roadmap stopped-roadmap/unknown)))
+    ((ok config) (start-with-config repo config settings))))
+
+(defn start-with-config (repo config settings)
+  (match (prepare-start repo config)
+    ((err report) (fail-start report (named-roadmap config)))
+    ((ok _) (start-roadmap repo config settings))))
 
 (defn prepare-start (repo config)
   (let-try (_ (map-err (check-agents repo config)
@@ -60,13 +57,10 @@
 (defn start-roadmap (repo config settings)
   (match (read-roadmap-start repo config)
     ((ok start) (open-controller repo config settings start))
-    ((err failure) (start-end failure (named-roadmap config)))))
+    ((err failure) (fail-start failure (named-roadmap config)))))
 
-(defn start-end (report roadmap)
-  (controller-start/ended (stopped-run (read-stop-signal)
-                                       report
-                                       (empty-progress)
-                                       roadmap)))
+(defn fail-start (report roadmap)
+  (err (->start-failure :report report :roadmap roadmap)))
 
 (defn named-roadmap (config)
   (stopped-roadmap/named (clone (:roadmap config))))
@@ -91,7 +85,7 @@
        (ref factory-config)
        (ref controller-settings)
        roadmap-start)
-    controller-start))
+    (result opened-run start-failure)))
 
 (defn open-controller (repo config settings start)
   (let (scope (->roadmap-scope :roadmap (clone (:roadmap config))
@@ -101,15 +95,14 @@
                      (:roadmap config)
                      (:active start))
       ((err failure)
-       (start-end (report-to-manager config failure)
-                  (stopped-roadmap/scoped scope)))
+       (fail-start (report-to-manager config failure)
+                   (stopped-roadmap/scoped scope)))
       ((ok progress)
-       (controller-start/opened
-         (->opened-run :config (clone config)
-                       :state (open-run config settings
-                                        (start-load start)
-                                        progress
-                                        scope)))))))
+       (ok (->opened-run :config (clone config)
+                         :state (open-run config settings
+                                          (start-load start)
+                                          progress
+                                          scope)))))))
 
 (defn start-load (start)
   (->roadmap-load :active (len (:active start))

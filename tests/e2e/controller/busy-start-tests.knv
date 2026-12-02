@@ -1,0 +1,93 @@
+(use support/factories/rmap-items ready-list->json)
+
+(use support/factories/rmap-next item-entry next-action-of
+                                 next-list->json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes)
+
+(def busy-list-error
+  "tests/fixtures/rmap/error/item-list-busy-error.json")
+
+(def missing-roadmap-error
+  "tests/fixtures/rmap/error/roadmap-not-found-error.json")
+
+(def busy-exit 3)
+
+(def refused-exit 1)
+
+(def busy-hint
+  "another rmap command holds the ledger, so rerun when it ends")
+
+(def item-list-call "rmap item list")
+
+(def stop-line-list-calls 1)
+
+(defn setup (name error-fixture list-exit failing-calls)
+  (let (root (str "target/knave/controller-tests/" name))
+    (let-try (error (read-text error-fixture)
+              _ (prepare-repo (as-str root))
+              _ (write-fakes (as-str root)
+                             (assoc (default-settings (wait-next)
+                                                      (ready-list->json (vec)))
+                                    :stop-after 1
+                                    :list-exit list-exit
+                                    :list-fail-to failing-calls
+                                    :list-error (str (trim (as-str error))))))
+      (ok root))))
+
+(defn wait-next ()
+  (next-list->json (vec (item-entry "rm-0001" "build"
+                                    (next-action-of "wait" "controller")))))
+
+(defn run (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll") (str "0"))))
+
+(defn list-call-count (root)
+  (count-of (as-str (unwrap-ok (read-text (as-str (str root "/list-calls")))))
+            item-list-call))
+
+(type count-of
+  (fn ((ref str) (ref str)) int))
+
+(defn count-of (text part)
+  (dec (len (collect (split text part)))))
+
+(deftest starts-again-when-a-busy-ledger-clears
+  (let (root (unwrap-ok (setup "busy-start-once" busy-list-error busy-exit 1))
+        output (unwrap-ok (run root))
+        text (stderr-text output))
+    (assert (= (count-of (as-str text) "retrying") 1))
+    (assert (contains? text "database is locked"))
+    (assert (contains?
+              text
+              "starts again after one poll interval (busy start 1 of 3)"))
+    (assert (not (contains? text busy-hint)))
+    (assert (contains? text "poll limit"))))
+
+(deftest stops-after-three-busy-starts-in-a-row
+  (let (root (unwrap-ok (setup "busy-start-three" busy-list-error busy-exit 3))
+        output (unwrap-ok (run root))
+        text (stderr-text output))
+    (assert (= (exit-code output) 1))
+    (assert (= (count-of (as-str text) "retrying") 2))
+    (assert (contains? text "busy start 2 of 3"))
+    (assert (not (contains? text "busy start 3 of 3")))
+    (assert (contains? text busy-hint))
+    (assert (= (list-call-count root) (+ 3 stop-line-list-calls)))))
+
+(deftest stops-at-once-for-another-rmap-error-at-start
+  (let (root (unwrap-ok
+               (setup "refused-start" missing-roadmap-error refused-exit 1))
+        output (unwrap-ok (run root))
+        text (stderr-text output))
+    (assert (= (exit-code output) 1))
+    (assert (not (contains? text "retrying")))
+    (assert (= (list-call-count root) (+ 1 stop-line-list-calls)))))
