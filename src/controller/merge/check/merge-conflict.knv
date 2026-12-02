@@ -1,0 +1,122 @@
+(module
+  "Updates a pull request branch that conflicts with its base, or sends the build back to its worker when the update fails.")
+
+(use controller/failure/failure controller-error)
+
+(use controller/worker/hand-back ->hand-back-request
+                                 send-build-back)
+
+(use controller/merge/merge-commands record-head-command
+                                     update-branch-command)
+
+(use controller/merge/merge-retry execute-github)
+(use controller/merge/check/merge-state read-merge-state)
+(use controller/merge/check/merge-state-record merge-state)
+
+(use controller/merge/check/merge-target conflict-resolution
+                                         hand-back-reason
+                                         ledger-change-failure
+                                         merge-settings
+                                         merge-target
+                                         run-merge-step)
+
+(use controller/process command-detail successful?)
+(use controller/runner/runner runner)
+(use controller/merge/refresh/update-refusal refused-update-text)
+
+(export read-moved-head resolve-conflict send-refused-back)
+
+(def head-reads 5)
+
+(defstruct branch-conflict
+  :base string
+  :failure update-failure)
+
+(defenum update-failure
+  (refused int string)
+  stalled)
+
+(type resolve-conflict
+  (fn ((ref str)
+       runner
+       (ref merge-settings)
+       (ref string)
+       (ref merge-target)
+       (ref merge-state))
+    (result conflict-resolution controller-error)))
+
+(defn resolve-conflict (repo runner settings item target state)
+  (let (command (update-branch-command (:pull-request target))
+        outcome (execute-github repo command
+                                (:retry-delay-seconds settings)))
+    (if (successful? outcome)
+      (record-updated-head repo runner settings item target state)
+      (send-refused-back repo runner item target state outcome))))
+
+(defn send-refused-back (repo runner item target state outcome)
+  (send-conflict-back repo runner item target
+                      (->branch-conflict :base (clone (:base state))
+                                         :failure (update-failure/refused
+                                                    (:code outcome)
+                                                    (command-detail outcome)))))
+
+(defn read-moved-head (repo settings item target read)
+  (let-try (state (read-merge-state repo settings item target))
+    (if (= (:head state) (:head target))
+      (wait-for-head repo settings item target read)
+      (ok (some state)))))
+
+(defn record-updated-head (repo runner settings item target state)
+  (let-try (moved (read-moved-head repo settings item target 1))
+    (match moved
+      ((some moved)
+       (map-ok (run-merge-step repo item
+                               (record-head-command item (:head moved))
+                               ledger-change-failure)
+               (fn (_) conflict-resolution/updated)))
+      (none (send-conflict-back repo runner item target
+                                (->branch-conflict
+                                  :base (clone (:base state))
+                                  :failure update-failure/stalled))))))
+
+(defn wait-for-head (repo settings item target read)
+  (if (>= read head-reads)
+    (ok none)
+    (do
+      (sleep (seconds (:retry-delay-seconds settings)))
+      (read-moved-head repo settings item target (inc read)))))
+
+(type send-conflict-back
+  (fn ((ref str)
+       runner
+       (ref string)
+       (ref merge-target)
+       branch-conflict)
+    (result conflict-resolution controller-error)))
+
+(defn send-conflict-back (repo runner item target conflict)
+  (map-ok (send-build-back repo runner item target
+                           (->hand-back-request
+                             :reason (hand-back-reason/conflict (clone (:base conflict)))
+                             :message (rebase-message item target conflict)))
+          (fn (back) (conflict-resolution/handed-back back))))
+
+(defn rebase-message (item target conflict)
+  (str "rebase: " item ": PR "
+       (:pull-request target)
+       " has merge conflicts and "
+       (update-failure->text (:failure conflict)
+                             (:pull-request target))
+       ". Rebase the pull request branch on "
+       (:base conflict)
+       ", push it, and record"
+       " a fixed report with the new head. A fresh review is needed"
+       " at the new head."))
+
+(defn update-failure->text (failure pull-request)
+  (match failure
+    ((refused code detail)
+     (refused-update-text pull-request code detail))
+    (stalled (str "its head did not move in " head-reads
+                  " reads after `gh pr update-branch "
+                  pull-request "`"))))

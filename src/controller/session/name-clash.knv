@@ -1,0 +1,130 @@
+(module
+  "Clears the way for a new worker session whose name the runner already lists: deletes the old session of the same item when it holds no work, and otherwise tells the manager once and keeps it.")
+
+(use controller/cleanup/cleanup ->planned-delete
+                                delete-outcome
+                                delete-session read-ledger)
+
+(use controller/cleanup/cleanup-route cleanup-route
+                                      tell-manager)
+
+(use controller/cleanup/cleanup-notice cleanup-error->reason)
+(use controller/cleanup/cleanup-plan recorded-for?)
+(use controller/worker/dispatch-step name-clash)
+(use controller/runner/runner ->delete-request delete-force)
+
+(use controller/session/session-watch repo-sessions
+                                      session-view)
+
+(export ->start-guard clear-session-name start-guard)
+
+(defstruct start-guard
+  :cleanup cleanup-route
+  :listing (option session-view)
+  :refused (vec string)
+  :told-failed (vec string))
+
+(defstruct clashing-start
+  :item string
+  :session string
+  :worktree (option string))
+
+(defenum clearing
+  (deleting delete-outcome)
+  unrecorded
+  (unreadable string))
+
+(type clear-session-name
+  (fn ((ref start-guard) (ref str) (ref str))
+    name-clash))
+
+(defn clear-session-name (guard item session)
+  (match (listed-session guard session)
+    (none name-clash/start)
+    ((some worktree)
+     (clash-with-listed guard
+                        (->clashing-start :item (str item)
+                                          :session (str session)
+                                          :worktree worktree)))))
+
+(defn listed-session (guard session)
+  (then-some (clone (:listing guard))
+    (fn (view)
+      (map-some (find (repo-sessions (ref view))
+                  (fn (listed)
+                    (= (as-str (:name listed)) session)))
+                (fn (listed) (clone (:worktree listed)))))))
+
+(defn clash-with-listed (guard clash)
+  (if (refused-before? guard clash)
+    name-clash/held
+    (settle-clearing guard clash (clear-session guard clash))))
+
+(defn refused-before? (guard clash)
+  (any? (iter (:refused guard))
+    (fn (session)
+      (= session (:session clash)))))
+
+(type settle-clearing
+  (fn ((ref start-guard) (ref clashing-start) clearing)
+    name-clash))
+
+(defn settle-clearing (guard clash attempt)
+  (match attempt
+    ((deleting outcome) (settle-delete guard clash outcome))
+    (unrecorded (keep-session guard clash
+                              (str "rmap recorded no session of that name for the item")))
+    ((unreadable _) name-clash/waiting)))
+
+(type settle-delete
+  (fn ((ref start-guard)
+       (ref clashing-start)
+       (ref delete-outcome))
+    name-clash))
+
+(defn settle-delete (guard clash outcome)
+  (match outcome
+    (deleted (name-clash/cleared (clone (:session clash))))
+    (stopped name-clash/stopped)
+    ((refused reason) (keep-session guard clash (clone reason)))))
+
+(type keep-session
+  (fn ((ref start-guard) (ref clashing-start) string)
+    name-clash))
+
+(defn keep-session (guard clash reason)
+  (do
+    (tell-manager (:cleanup guard) (kept-message clash reason))
+    (name-clash/kept (clone (:session clash)))))
+
+(type clear-session
+  (fn ((ref start-guard) (ref clashing-start))
+    clearing))
+
+(defn clear-session (guard clash)
+  (match (read-ledger (:cleanup guard))
+    ((ok ledger) (clear-recorded guard clash ledger))
+    ((err failure)
+     (clearing/unreadable (cleanup-error->reason failure)))))
+
+(defn clear-recorded (guard clash ledger)
+  (if (recorded-for? (ref ledger)
+                     (as-str (:session clash))
+                     (as-str (:item clash)))
+    (clearing/deleting (delete-session (:cleanup guard)
+                                       (ref (planned-delete-of clash))))
+    clearing/unrecorded))
+
+(defn planned-delete-of (clash)
+  (->planned-delete :request (->delete-request :session (clone (:session clash))
+                                               :force delete-force/unforced)
+                    :worktree (clone (:worktree clash))))
+
+(defn kept-message (clash reason)
+  (str "kogworks controller could not start session `"
+       (:session clash)
+       "` for item `"
+       (:item clash)
+       "`: the runner already lists a session of that name, and "
+       reason
+       "; it keeps the session and leaves the item as it is."))

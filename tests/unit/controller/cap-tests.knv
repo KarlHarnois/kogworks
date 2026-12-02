@@ -1,0 +1,286 @@
+(use support/factories/rmap-next item-entry next-action-of
+                                 next-list->json)
+
+(use support/factories/rmap-items ready-list->json)
+
+(use support/fixtures/apply-fixture export-document
+                                    prepare-real-repo
+                                    real-rmap
+                                    require-real-rmap
+                                    roadmap-max-active)
+
+(use controller/cap ->roadmap-cap ->roadmap-settings
+                    design-review-gate settings-command
+                    settings-from-document)
+
+(use controller/failure/failure factory-error)
+(use factory/types design-round-limit)
+(use controller/rmap/fields field-error)
+
+(use controller/rmap/json json json-array json-field
+                          json-text parse-json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         max-active-call-count
+                                         max-active-command
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         stored-max-active
+                                         write-fakes
+                                         write-script
+                                         write-text)
+
+(def real-factory
+  (str "{\"schema\":0,\"name\":\"cap\","
+       "\"roadmap\":\"real-roadmap\",\"max_active\":3,"
+       "\"merge\":\"gh-direct\",\"runner\":\"ringleader\",\"roles\":{\"manager\":{\"agent\":\"fake-manager-agent\",\"session\":\"fake-manager\",\"brief\":\".kogworks/briefs/manager.md\"},"
+       "\"worker\":{\"agent\":\"fake-agent\","
+       "\"brief\":\".kogworks/briefs/worker.md\"},"
+       "\"reviewer\":{\"agent\":\"fake-reviewer-agent\","
+       "\"brief\":\".kogworks/briefs/reviewer.md\"},"
+       "\"design_reviewer\":{\"agent\":\"fake-reviewer-agent\","
+       "\"brief\":\".kogworks/briefs/reviewer.md\",\"max_rounds\":2}}}"))
+
+(defn wait-next ()
+  (next-list->json (vec (item-entry "rm-0001" "build"
+                                    (next-action-of "wait" "controller")))))
+
+(defn no-ready ()
+  (ready-list->json (vec)))
+
+(defn design-factory (design-reviewer-json)
+  (str "{\"schema\":0,\"name\":\"cap\","
+       "\"roadmap\":\"fake-roadmap\",\"max_active\":3,"
+       "\"merge\":\"gh-direct\",\"runner\":\"ringleader\",\"roles\":{"
+       "\"manager\":{\"agent\":\"fake-manager-agent\",\"session\":\"fake-manager\","
+       "\"brief\":\".kogworks/briefs/manager.md\"},"
+       "\"worker\":{\"agent\":\"fake-agent\","
+       "\"brief\":\".kogworks/briefs/worker.md\"},"
+       "\"reviewer\":{\"agent\":\"fake-reviewer-agent\","
+       "\"brief\":\".kogworks/briefs/reviewer.md\"}"
+       design-reviewer-json "}}"))
+
+(defn settings-label (text)
+  (clone (:label (settings-command (ref (unwrap-ok (settings-of text)))))))
+
+(defn settings-of (text)
+  (settings-from-document (ref (unwrap-ok (parse-json (as-str text))))))
+
+(defn roadmap-field (document name key)
+  (-> (json-field document "roadmaps")
+      (then-some json-array)
+      (then-some (fn (roadmaps)
+                   (map-some (find (iter roadmaps)
+                               (fn (found)
+                                 (= (-> (json-field found "name")
+                                        (then-some json-text))
+                                    (some (str name)))))
+                             clone)))
+      (then-some (fn (found)
+                   (json-field (ref found) key)))))
+
+(defn factory-with (max-active-text)
+  (str "{\"schema\":0,\"name\":\"cap\","
+       "\"roadmap\":\"fake-roadmap\",\"max_active\":"
+       max-active-text ","
+       "\"merge\":\"gh-direct\",\"runner\":\"ringleader\",\"roles\":{\"manager\":{\"agent\":\"fake-manager-agent\",\"session\":\"fake-manager\",\"brief\":\".kogworks/briefs/manager.md\"},"
+       "\"worker\":{\"agent\":\"fake-agent\","
+       "\"brief\":\".kogworks/briefs/worker.md\"},"
+       "\"reviewer\":{\"agent\":\"fake-reviewer-agent\","
+       "\"brief\":\".kogworks/briefs/reviewer.md\"}}}"))
+
+(defn active-epic-items ()
+  (-> (unwrap-ok (slurp "tests/fixtures/status/item-list-epic.json"))
+      as-str
+      (split "\"status\":\"open\"")
+      collect
+      (join "\"status\":\"dispatched\"")))
+
+(defn setup (name settings)
+  (let (root (str "target/knave/controller-tests/" name))
+    (match (prepare-repo (as-str root))
+      ((err reason) (err reason))
+      ((ok _)
+       (match (write-fakes (as-str root) settings)
+         ((err reason) (err reason))
+         ((ok _) (ok root)))))))
+
+(defn run (root args)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  args))
+
+(defn write-factory (root text)
+  (write-text (as-str (str root "/repo/.kogworks/factory.json"))
+              (as-str text)))
+
+(defn write-fake-ringleader (root)
+  (write-script (str root "/bin/ringleader")
+                (str "#!/bin/sh\n"
+                     "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
+                     "case \"$1 $2\" in\n"
+                     "  \"repo list\")\n"
+                     "    printf '{\"result\":{\"repos\":[{\"name\":\"real\",\"path\":\"%s\"}]}}' "
+                     "\"$(cd \"$root/repo\" && pwd -P)\" ;;\n"
+                     "  \"list --json\") printf '{\"result\":{\"sessions\":[{\"name\":\"fake-manager\",\"state\":\"waiting\"}]}}' ;;\n"
+                     "  *) printf '%s' '{\"result\":{\"agents\":"
+                     "[{\"name\":\"fake-agent\"},"
+                     "{\"name\":\"fake-reviewer-agent\"},"
+                     "{\"name\":\"fake-manager-agent\"}]}}' ;;\n"
+                     "esac\n")))
+
+(defn sequence-text (root)
+  (match (read-text (as-str (str root "/sequence")))
+    ((ok text) text)
+    ((err _) (str))))
+
+(deftest sets-the-cap-once-before-the-first-pass
+  (let (root (unwrap-ok (setup "cap-once"
+                               (assoc (default-settings (wait-next) (no-ready))
+                                      :stop-after 3))))
+    (let (output (unwrap-ok (run root
+                                 (vec (str "--poll") (str "0")))))
+      (assert (= (exit-code output) 1))
+      (assert (= (max-active-command (as-str root))
+                 (some (str "rmap roadmap set fake-roadmap --max-active 1 --design-review off"))))
+      (assert (= (stored-max-active (as-str root))
+                 (some (str "1"))))
+      (assert (= (max-active-call-count (as-str root)) 1))
+      (assert (starts-with? (sequence-text (as-str root))
+                            "rmap next --roadmap fake-roadmap --json")))))
+
+(deftest prints-the-active-count-against-the-cap
+  (let (root (unwrap-ok (setup "cap-active-count"
+                               (assoc (default-settings (wait-next) (no-ready))
+                                      :stop-after 1))))
+    (let (output (unwrap-ok (run root
+                                 (vec (str "--poll") (str "0"))))
+          stderr (stderr-text output))
+      (assert (contains? (as-str stderr)
+                         "manager fake-manager · 0/1 active\n"))
+      (assert (contains? (as-str stderr) "1 failed · 0/1 active\n")))))
+
+(deftest leaves-an-active-epic-out-of-the-active-count
+  (let (root (unwrap-ok (setup "cap-active-epic"
+                               (assoc (default-settings (wait-next) (no-ready))
+                                      :items-json (active-epic-items)
+                                      :stop-after 1))))
+    (let (output (unwrap-ok (run root
+                                 (vec (str "--poll") (str "0"))))
+          stderr (stderr-text output))
+      (assert (contains? (as-str stderr)
+                         "manager fake-manager · 1/1 active\n")))))
+
+(deftest rejects-a-fractional-max-active
+  (let (root (unwrap-ok (setup "cap-fractional"
+                               (default-settings (wait-next) (no-ready)))))
+    (unwrap-ok (write-factory (as-str root)
+                              (factory-with (str "1.5"))))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "max_active"))
+      (assert (contains? (stderr-text output) "not a whole number"))
+      (assert (= (max-active-call-count (as-str root)) 0))
+      (assert (not (contains? (sequence-text (as-str root))
+                              "rmap next --roadmap")))
+      (assert (not (contains? (sequence-text (as-str root))
+                              "ringleader new"))))))
+
+(deftest rejects-a-text-max-active
+  (let (root (unwrap-ok (setup "cap-text"
+                               (default-settings (wait-next) (no-ready)))))
+    (unwrap-ok (write-factory (as-str root)
+                              (factory-with (str "\"3\""))))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "max_active"))
+      (assert (contains? (stderr-text output) "not a number"))
+      (assert (= (max-active-call-count (as-str root)) 0)))))
+
+(deftest rejects-a-missing-max-active
+  (let (root (unwrap-ok (setup "cap-missing"
+                               (default-settings (wait-next) (no-ready)))))
+    (unwrap-ok (write-factory (as-str root)
+                              (str "{\"schema\":0,\"name\":\"cap\","
+                                   "\"roadmap\":\"fake-roadmap\","
+                                   "\"merge\":\"gh-direct\",\"runner\":\"ringleader\",\"roles\":{\"manager\":{\"agent\":\"fake-manager-agent\",\"session\":\"fake-manager\",\"brief\":\".kogworks/briefs/manager.md\"},"
+                                   "\"worker\":{\"agent\":\"fake-agent\","
+                                   "\"brief\":\".kogworks/briefs/worker.md\"},"
+                                   "\"reviewer\":{\"agent\":\"fake-reviewer-agent\","
+                                   "\"brief\":\".kogworks/briefs/reviewer.md\"}}}")))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "max_active"))
+      (assert (contains? (stderr-text output) "is missing"))
+      (assert (= (max-active-call-count (as-str root)) 0)))))
+
+(deftest stops-when-the-cap-set-fails
+  (let (root (unwrap-ok (setup "cap-set-fails"
+                               (assoc (default-settings (wait-next) (no-ready))
+                                      :max-active-exit 5
+                                      :max-active-error (str "capacity must be at least 1")))))
+    (unwrap-ok (write-factory (as-str root)
+                              (factory-with (str "3"))))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 1))
+      (assert (contains? (stderr-text output) "rmap roadmap set failed"))
+      (assert (contains? (stderr-text output) "exit 5"))
+      (assert (contains? (stderr-text output)
+                         "rmap roadmap set fake-roadmap --max-active 3 --design-review off"))
+      (assert (= (max-active-call-count (as-str root)) 1))
+      (assert (= (stored-max-active (as-str root)) none))
+      (assert (not (contains? (sequence-text (as-str root))
+                              "rmap next --roadmap"))))))
+
+(deftest stores-the-cap-in-a-real-scratch-ledger
+  (match (unwrap-ok (require-real-rmap))
+    (skipped-in-generated-workflow (println "rmap is not on PATH in the Knave workflow; skipping the real ledger check"))
+    (present (let (root (str "target/knave/controller-tests/cap-real"))
+               (unwrap-ok (prepare-real-repo (as-str root)
+                                             (as-str real-factory)
+                                             "real-roadmap"))
+               (unwrap-ok (write-fake-ringleader (as-str root)))
+               (let (output (unwrap-ok (run root (vec (str "--once")))))
+                 (assert (= (exit-code output) 0))
+                 (let (document (unwrap-ok (export-document (as-str root))))
+                   (assert (= (roadmap-max-active document "real-roadmap")
+                              (some (str "3"))))
+                   (assert (= (roadmap-field (ref document)
+                                             "real-roadmap"
+                                             "design_review")
+                              (some (json/text (str "required")))))
+                   (assert (= (roadmap-field (ref document)
+                                             "real-roadmap"
+                                             "max_design_rounds")
+                              (some (json/number (str "2")))))))))))
+
+(deftest turns-the-design-review-off-without-a-design-reviewer
+  (assert (= (settings-label (design-factory (str)))
+             (str "rmap roadmap set fake-roadmap --max-active 3 --design-review off"))))
+
+(deftest requires-the-design-review-with-the-max-rounds-of-the-design-reviewer
+  (assert (= (settings-label (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
+                                                  "\"brief\":\"b\",\"max_rounds\":3}")))
+             (str "rmap roadmap set fake-roadmap --max-active 3 --design-review required --max-design-rounds 3"))))
+
+(deftest clears-the-design-round-limit-without-max-rounds
+  (assert (= (settings-label (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
+                                                  "\"brief\":\"b\"}")))
+             (str "rmap roadmap set fake-roadmap --max-active 3 --design-review required --no-max-design-rounds"))))
+
+(deftest reads-the-design-review-settings-of-the-factory
+  (assert (= (settings-of (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
+                                               "\"brief\":\"b\",\"max_rounds\":4}")))
+             (ok (->roadmap-settings :cap (->roadmap-cap :roadmap (str "fake-roadmap")
+                                                         :max-active 3)
+                                     :design-review (design-review-gate/required
+                                                      (design-round-limit/limited
+                                                        4)))))))
+
+(deftest rejects-max-rounds-that-are-not-a-number
+  (assert (= (settings-of (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
+                                               "\"brief\":\"b\",\"max_rounds\":\"3\"}")))
+             (err (factory-error/field (field-error/non-number-field (str "roles.design_reviewer.max_rounds")))))))

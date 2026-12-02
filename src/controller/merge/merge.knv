@@ -1,0 +1,123 @@
+(module
+  "Starts the merge of an approved pull request: runs the preflight and moves the item to merging.")
+
+(use controller/failure/failure controller-error
+                                merge-error)
+
+(use controller/item/item-list item-status)
+
+(use controller/merge/merge-commands advance-command
+                                     repo-view-command
+                                     required-checks-command)
+
+(use controller/merge/check/merge-checks send-checks-back)
+(use controller/merge/check/merge-conflict resolve-conflict)
+
+(use controller/merge/check/merge-state check-merge-target
+                                        read-merge-state)
+
+(use controller/merge/check/merge-state-record conflicting?
+                                               failed-checks)
+
+(use controller/merge/merge-retry execute-github)
+
+(use controller/merge/check/merge-target ->merge-settings
+                                         ledger-change-failure
+                                         merge-command-failure
+                                         merge-outcome
+                                         merge-settings
+                                         merge-target
+                                         read-merge-target
+                                         run-merge-step)
+
+(use controller/process successful?)
+
+(export ->merge-settings ->started-merge merge-settings
+        start-merge started-merge)
+
+(defstruct started-merge
+  :outcome merge-outcome
+  :target merge-target)
+
+(defn start-merge (repo runner settings item)
+  (let-try (target (read-merge-target repo item)
+            _ (check-merge-target item target))
+    (map-ok (start-checked-merge repo runner settings item target)
+      (fn (outcome)
+        (->started-merge :outcome outcome :target (clone target))))))
+
+(defn start-checked-merge (repo runner settings item target)
+  (match (:item-status target)
+    (merging (ok merge-outcome/waiting))
+    (_ (first-merge repo runner settings item target))))
+
+(defn first-merge (repo runner settings item target)
+  (let-try (_ (preflight repo settings item)
+            state (read-merge-state repo settings item target))
+    (if (conflicting? state)
+      (map-ok (resolve-conflict repo runner settings item target state)
+        (fn (back) (merge-outcome/conflicted back)))
+      (move-unless-checks-failed repo runner item target state))))
+
+(defn move-unless-checks-failed (repo runner item target state)
+  (if (empty? (failed-checks state))
+    (move-to-merging repo item)
+    (map-ok (send-checks-back repo runner item target state)
+      (fn (back) (merge-outcome/checks-failed back)))))
+
+(defn move-to-merging (repo item)
+  (map-ok (advance-item repo item)
+    (fn (_) merge-outcome/started)))
+
+(defn preflight (repo settings item)
+  (let-try (slug (repo-slug repo settings item))
+    (required-status-checked repo settings item slug)))
+
+(defn repo-slug (repo settings item)
+  (let (command (repo-view-command))
+    (let (outcome (execute-github repo command
+                                  (:retry-delay-seconds settings)))
+      (if (successful? outcome)
+        (slug-from-text item (trim (:stdout outcome)))
+        (err (merge-command-failure item command outcome))))))
+
+(defn slug-from-text (item text)
+  (if (empty? text)
+    (err (settings-refused-error (clone item)
+                                 (str "the repository slug is empty")))
+    (ok (str text))))
+
+(defn required-status-checked (repo settings item slug)
+  (let (command (required-checks-command slug))
+    (let (outcome (execute-github repo command
+                                  (:retry-delay-seconds settings)))
+      (if (successful? outcome)
+        (checked-required-count item command
+                                (trim (:stdout outcome)))
+        (err (merge-command-failure item command outcome))))))
+
+(defn checked-required-count (item command text)
+  (match (the (result int parse-int-error) (parse text))
+    ((ok count) (positive-required-count item command count))
+    ((err _)
+     (err (settings-refused-error (clone item)
+                                  (str "`"
+                                       (:label command)
+                                       "` printed `" text
+                                       "`, not a count"))))))
+
+(defn positive-required-count (item command count)
+  (if (> count 0)
+    (ok (do))
+    (err (settings-refused-error (clone item)
+                                 (str "`"
+                                      (:label command)
+                                      "` reports no required status check")))))
+
+(defn advance-item (repo item)
+  (run-merge-step repo item
+                  (advance-command item)
+                  ledger-change-failure))
+
+(defn settings-refused-error (item detail)
+  (controller-error/merge-failed (merge-error/settings-refused item detail)))

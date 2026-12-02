@@ -1,0 +1,125 @@
+(module
+  "Folds lifecycle events into the log lines they show and the progress they leave.")
+
+(use controller/log/item/change-line event-line)
+(use controller/event/fixing-rounds fixing-round-for)
+(use controller/log/item/judgment-line judgment-line)
+
+(use controller/event/item-event event-item-id item-event
+                                 timed-event)
+
+(use controller/log/item/log-progress advance-progress
+                                      log-progress)
+
+(use controller/log/item/line-detail with-detail)
+(use controller/log/log item-line)
+(use controller/log/log-lines log-item)
+(use controller/event/events lifecycle-change)
+(use controller/review/open-reviews review-session-of)
+(use controller/review/review-outcomes last-review-of)
+
+(use controller/item/running running-entry
+                             running-status-of-item)
+
+(export replay-of report-events)
+
+(defstruct event-report
+  :lines (vec item-line)
+  :progress log-progress)
+
+(defstruct replay
+  :lines (vec item-line)
+  :running (vec running-entry))
+
+(type report-events
+  (fn (log-progress (ref (vec item-event))
+                    (ref str))
+    event-report))
+
+(defn report-events (progress events time)
+  (loop (index 0
+         report (->event-report :lines (vec) :progress progress))
+    (if (>= index (len events))
+      report
+      (recur (inc index)
+             (report-event report time (at events index))))))
+
+(type replay-of
+  (fn (log-progress (ref (vec timed-event)))
+    replay))
+
+(defn replay-of (progress events)
+  (let (report (replay-report progress events))
+    (->replay :lines (latest-lines (:lines report))
+              :running (clone (:running (:progress report))))))
+
+(type replay-report
+  (fn (log-progress (ref (vec timed-event)))
+    event-report))
+
+(defn replay-report (progress events)
+  (loop (index 0
+         report (->event-report :lines (vec) :progress progress))
+    (if (>= index (len events))
+      report
+      (recur (inc index)
+             (report-timed-event report (at events index))))))
+
+(type report-timed-event
+  (fn (event-report (ref timed-event)) event-report))
+
+(defn report-timed-event (report timed)
+  (report-event report
+                (as-str (:time timed))
+                (:event timed)))
+
+(type latest-lines
+  (fn ((ref (vec item-line)))
+    (vec item-line)))
+
+(defn latest-lines (lines)
+  (collect (map (filter (range 0 (len lines))
+                  (fn (index) (latest-line? lines index)))
+                (fn (index) (clone (at lines index))))))
+
+(defn latest-line? (lines index)
+  (not (any? (range (inc index) (len lines))
+         (fn (later)
+           (= (:id (at lines later))
+              (:id (at lines index)))))))
+
+(type report-event
+  (fn (event-report (ref str) (ref item-event))
+    event-report))
+
+(defn report-event (report time event)
+  (let (progress (:progress report)
+        line (progress-line time progress (:change event) (:item event)))
+    (->event-report :lines (add-line (clone (:lines report))
+                                     (with-detail line event))
+                    :progress (advance-progress (clone progress) event))))
+
+(type progress-line
+  (fn ((ref str)
+       (ref log-progress)
+       (ref lifecycle-change)
+       (ref log-item))
+    (option item-line)))
+
+(defn progress-line (time progress change log-item)
+  (let (item (event-item-id change))
+    (match change
+      ((judged judgment)
+       (some (judgment-line time judgment log-item
+                            (running-status-of-item (:running progress)
+                                                    (as-str item)))))
+      (_ (event-line time
+                     (last-review-of (:reviews progress) item)
+                     (fixing-round-for (:fixing-counts progress) change)
+                     (review-session-of (:open-reviews progress) item)
+                     change log-item)))))
+
+(defn add-line (lines line)
+  (match line
+    (none lines)
+    ((some found) (do (push! lines found) lines))))

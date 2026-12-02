@@ -1,0 +1,89 @@
+(module
+  "Holds the pull request, approved head, item state and recorded notices that a merge acts on, read from rmap item show.")
+
+(use controller/rmap/fields required-array required-bool
+                            required-number required-object
+                            required-text)
+
+(use controller/item/item-status item-status
+                                 text->item-status)
+
+(use controller/rmap/json json-field json-text)
+(use controller/merge/check/merge-approval merge-approval)
+
+(use controller/item/notice-kind notice-kind
+                                 text->notice-kind)
+
+(export ->merge-target document->merge-target merge-target)
+
+(defstruct merge-target
+  :id string
+  :pull-request string
+  :head string
+  :item-status item-status
+  :approval merge-approval
+  :title string
+  :kind string
+  :branch (option string)
+  :session (option string)
+  :notice-kinds (vec notice-kind))
+
+(defn document->merge-target (document)
+  (let-try (record (required-object document "item" "item")
+            status (required-text record "status" "item.status")
+            id (required-text record "id" "item.id")
+            title (required-text record "title" "item.title")
+            kind (required-text record "kind" "item.kind")
+            pull (required-object document "pull_request" "pull_request")
+            pr (required-number pull "number" "pull_request.number")
+            approved (required-bool pull "approved" "pull_request.approved")
+            approval (required-object pull "approval" "pull_request.approval")
+            head (required-text approval "head" "pull_request.approval.head")
+            notice-kinds (notice-kinds-of document))
+    (ok (->merge-target :id id
+                        :pull-request pr
+                        :head head
+                        :item-status (text->item-status status)
+                        :approval (bool->approval approved)
+                        :title title
+                        :kind kind
+                        :branch (session-field record "branch")
+                        :session (session-field record "name")
+                        :notice-kinds notice-kinds))))
+
+(defn notice-kinds-of (document)
+  (match (json-field document "notices")
+    (none (ok (vec)))
+    ((some _) (listed-notice-kinds document))))
+
+(defn listed-notice-kinds (document)
+  (let-try (notices (required-array document "notices" "notices"))
+    (collect-notice-kinds notices)))
+
+(defn collect-notice-kinds (notices)
+  (loop (index 0
+         kinds (vec))
+    (if (>= index (len notices))
+      (ok kinds)
+      (match (required-text (at notices index) "kind" "notices[].kind")
+        ((ok kind)
+         (recur (inc index)
+                (with-kind! kinds (text->notice-kind kind))))
+        ((err failure) (err failure))))))
+
+(defn with-kind! (kinds kind)
+  (do (push! kinds kind) kinds))
+
+(defn session-field (item key)
+  (match (json-field item "session")
+    (none none)
+    ((some session) (optional-field-text session key))))
+
+(defn optional-field-text (value key)
+  (match (json-field value key)
+    (none none)
+    ((some found) (json-text found))))
+
+(defn bool->approval (approved)
+  (if approved
+    merge-approval/approved merge-approval/not-approved))

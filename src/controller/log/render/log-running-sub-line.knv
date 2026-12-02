@@ -1,0 +1,142 @@
+(module
+  "Renders the running sub-line, which sets the item id in bold and the tail after the dot in gray.")
+
+(use controller/log/log-model log-settings)
+(use controller/log/render/log-palette text-style)
+(use controller/log/render/log-styled-text styled)
+
+(use controller/log/render/log-sub-line-tree continuation-prefix
+                                             first-line-prefix
+                                             value-limit)
+
+(use controller/log/render/log-sub-line running-sub-line-value)
+
+(use controller/log/render/log-width push-line! strip-prefix
+                                     wrap-value)
+
+(export render-running-sub-line)
+
+(def tail-separator "·")
+
+(defstruct text-span
+  :style text-style
+  :text string)
+
+(defstruct running-split
+  :before string
+  :after string)
+
+(defstruct running-row
+  :text string
+  :position line-position
+  :span-state span-state)
+
+(defenum line-position
+  first-line
+  continuation-line)
+
+(defenum span-state
+  head
+  tail)
+
+(defn render-running-sub-line (settings place item)
+  (let (values (wrap-value (value-limit settings place)
+                           (running-sub-line-value item)))
+    (render-running-lines settings place item values)))
+
+(defn render-running-lines (settings place item values)
+  (loop (index 0
+         state span-state/head
+         lines (vec))
+    (if (>= index (len values))
+      lines
+      (let (row (->running-row :text (clone (at values index))
+                               :position (position-at index)
+                               :span-state state))
+        (recur (inc index)
+               (next-span-state state (as-str (:text row)))
+               (push-line! lines (running-line settings place item row)))))))
+
+(defn position-at (index)
+  (if (= index 0)
+    line-position/first-line
+    line-position/continuation-line))
+
+(defn next-span-state (state text)
+  (match state
+    (head (span-state-of text))
+    (tail span-state/tail)))
+
+(defn span-state-of (text)
+  (if (tail-line? text) span-state/tail span-state/head))
+
+(defn running-line (settings place item row)
+  (str (row-prefix settings place (:position row))
+       (spans-text settings (running-line-spans item row))))
+
+(defn row-prefix (settings place position)
+  (match position
+    (first-line (first-line-prefix settings place "running"))
+    (continuation-line (continuation-prefix settings place))))
+
+(defn running-line-spans (item row)
+  (match (:span-state row)
+    (head (head-line-spans item
+                           (as-str (:text row))
+                           (:position row)))
+    (tail (vec (secondary-span (as-str (:text row)))))))
+
+(defn head-line-spans (item text position)
+  (match (tail-split text)
+    (none (head-spans item text position))
+    ((some halves)
+     (append-spans! (head-spans item (as-str (:before halves)) position)
+                    (vec (secondary-span (str tail-separator
+                                              (:after halves))))))))
+
+(defn head-spans (item text position)
+  (match position
+    (first-line (vec (->text-span :style text-style/bold
+                                  :text (clone (:id item)))
+                     (->text-span :style text-style/plain
+                                  :text (strip-prefix text
+                                                      (as-str (:id item))))))
+    (continuation-line (vec (->text-span :style text-style/plain
+                                         :text (str text))))))
+
+(defn tail-line? (value) (contains? value tail-separator))
+
+(defn tail-split (value)
+  (let (halves (collect (map (split value tail-separator)
+                          (fn (part) (str part)))))
+    (if (= (len halves) 2)
+      (some (->running-split :before (clone (at halves 0))
+                             :after (clone (at halves 1))))
+      none)))
+
+(defn secondary-span (text)
+  (->text-span :style text-style/secondary :text (str text)))
+
+(type spans-text
+  (fn ((ref log-settings)
+       (iterator (ref text-span)))
+    string))
+
+(defn spans-text (settings spans)
+  (join (collect (map spans
+                   (fn (span)
+                     (styled settings
+                             (:style span)
+                             (as-str (:text span))))))
+        ""))
+
+(defn append-spans! (left right)
+  (loop (index 0
+         spans left)
+    (if (>= index (len right))
+      spans
+      (recur (inc index)
+             (push-span! spans (clone (at right index)))))))
+
+(defn push-span! (spans span)
+  (do (push! spans span) spans))
