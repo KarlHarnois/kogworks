@@ -24,6 +24,7 @@
 (use controller/merge/merge-settings merge-settings)
 (use controller/merge/check/merge-target-record merge-target)
 (use controller/merge/merge-command-run run-rmap-merge-step)
+(use controller/rmap/program/rmap-access rmap-access)
 
 (export read-moved-head resolve-conflict send-refused-back)
 
@@ -40,7 +41,8 @@
   stalled)
 
 (type resolve-conflict
-  (fn ((ref str)
+  (fn ((ref rmap-access)
+       (ref str)
        runner
        (ref merge-settings)
        (ref string)
@@ -48,19 +50,21 @@
        (ref merge-state))
     (result conflict-resolution controller-error)))
 
-(defn resolve-conflict (repo runner settings item target state)
+(defn resolve-conflict (rmap repo runner settings item target state)
   (let (command (update-branch-command (:pull-request target))
         outcome (execute-github repo command))
     (cond
       ((successful? outcome)
-       (record-updated-head repo runner settings item target state))
+       (record-updated-head rmap repo runner settings item
+                            target state))
       ((transient-outcome? outcome)
        (after-change "merge"
                      (err (github-failure item command outcome))))
-      (else (send-refused-back repo runner item target state outcome)))))
+      (else (send-refused-back rmap repo runner item target
+                               state outcome)))))
 
-(defn send-refused-back (repo runner item target state outcome)
-  (send-conflict-back repo runner item target
+(defn send-refused-back (rmap repo runner item target state outcome)
+  (send-conflict-back rmap repo runner item target
                       (->branch-conflict :base (clone (:base state))
                                          :failure (update-failure/refused
                                                     (:code outcome)
@@ -72,15 +76,15 @@
       (wait-for-head repo settings item target read)
       (ok (some state)))))
 
-(defn record-updated-head (repo runner settings item target state)
+(defn record-updated-head (rmap repo runner settings item target state)
   (let-try (moved (after-change "merge"
                                 (read-moved-head repo settings item target 1)))
     (match moved
       ((some moved)
-       (map-ok (run-rmap-merge-step repo item
+       (map-ok (run-rmap-merge-step rmap repo item
                                     (record-head-command item (:head moved)))
                (fn (_) conflict-resolution/updated)))
-      (none (send-conflict-back repo runner item target
+      (none (send-conflict-back rmap repo runner item target
                                 (->branch-conflict
                                   :base (clone (:base state))
                                   :failure update-failure/stalled))))))
@@ -93,15 +97,16 @@
       (read-moved-head repo settings item target (inc read)))))
 
 (type send-conflict-back
-  (fn ((ref str)
+  (fn ((ref rmap-access)
+       (ref str)
        runner
        (ref string)
        (ref merge-target)
        branch-conflict)
     (result conflict-resolution controller-error)))
 
-(defn send-conflict-back (repo runner item target conflict)
-  (map-ok (send-build-back repo runner item target
+(defn send-conflict-back (rmap repo runner item target conflict)
+  (map-ok (send-build-back rmap repo runner item target
                            (->hand-back-request
                              :reason (hand-back-reason/conflict (clone (:base conflict)))
                              :message (rebase-message item target conflict)))
