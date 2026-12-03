@@ -3,46 +3,28 @@
 
 (use controller/manager/delivery delivery delivery-id
                                  delivery-message
-                                 notify-command
-                                 read-command)
+                                 notify-command)
 
-(use controller/rmap/json json-field json-text parse-json)
-(use controller/log/line/sub-line sub-line)
-(use controller/log/log-mark last-line later-line)
+(use controller/manager/delivery-outcome delivery-outcome
+                                         delivery-sub-lines
+                                         recorded-outcome)
+
+(use controller/manager/delivery-pass ->delivered
+                                      deliver-in-order
+                                      delivered)
+
+(use controller/log/log-mark last-line)
 (use controller/log/item/item-printer print-delivery)
-
-(use controller/process command-detail execute outcome
-                        successful?)
-
+(use controller/process execute outcome successful?)
 (use controller/runner/runner ->send-request runner)
 (use controller/runner/adapter/runner-command send-command-for)
 
 (export ->delivery-route deliver-notices delivery-route)
 
-(def no-longer-listed-code "delivery-not-listed")
-
 (defstruct delivery-route
   :repo string
   :runner runner
   :remote (option string))
-
-(defstruct delivery-pass
-  :run delivery-run
-  :last-line last-line)
-
-(defstruct delivered
-  :outcome delivery-outcome
-  :last-line last-line)
-
-(defenum delivery-run
-  sending
-  halted)
-
-(defenum delivery-outcome
-  recorded
-  already-read
-  unsent
-  (unrecorded string))
 
 (type deliver-notices
   (fn ((ref delivery-route)
@@ -50,25 +32,8 @@
     last-line))
 
 (defn deliver-notices (route deliveries)
-  (:last-line (reduce deliveries
-                      (->delivery-pass :run delivery-run/sending
-                                       :last-line last-line/silent)
-                      (fn (pass delivery) (next-pass route pass delivery)))))
-
-(defn next-pass (route pass delivery)
-  (match (:run pass)
-    (sending (pass-after pass (deliver route delivery)))
-    (halted pass)))
-
-(defn pass-after (pass delivered)
-  (->delivery-pass :run (run-after (:outcome delivered))
-                   :last-line (later-line (clone (:last-line pass))
-                                          (clone (:last-line delivered)))))
-
-(defn run-after (outcome)
-  (match outcome
-    (unsent delivery-run/halted)
-    (_ delivery-run/sending)))
+  (deliver-in-order deliveries
+    (fn (delivery) (deliver route delivery))))
 
 (type deliver
   (fn ((ref delivery-route) (ref delivery))
@@ -103,37 +68,9 @@
     delivery-outcome))
 
 (defn record-notice (route delivery)
-  (let (command (notify-command delivery)
-        outcome (execute (as-str (:repo route)) command))
-    (recorded-outcome command outcome)))
-
-(defn recorded-outcome (command outcome)
-  (cond
-    ((successful? outcome) delivery-outcome/recorded)
-    ((no-longer-listed? outcome) delivery-outcome/already-read)
-    (else (delivery-outcome/unrecorded (failure-text command outcome)))))
-
-(defn no-longer-listed? (outcome)
-  (= (refusal-code (:stdout outcome))
-     (some (str no-longer-listed-code))))
-
-(defn refusal-code (text)
-  (match (parse-json (as-str text))
-    ((ok document) (error-code document))
-    ((err _) none)))
-
-(defn error-code (document)
-  (-> (json-field document "error")
-      (then-some (fn (error) (json-field error "code")))
-      (then-some json-text)))
-
-(defn failure-text (command outcome)
-  (str "`"
-       (:label command)
-       "` exited "
-       (:code outcome)
-       ": "
-       (command-detail outcome)))
+  (let (command (notify-command delivery))
+    (recorded-outcome command
+                      (execute (as-str (:repo route)) command))))
 
 (type print-outcome
   (fn ((ref delivery-route)
@@ -146,21 +83,4 @@
                   (delivery-id delivery)
                   (unwrap-or (clone (:title delivery))
                              (str))
-                  (outcome-sub-lines delivery outcome)))
-
-(type outcome-sub-lines
-  (fn ((ref delivery) (ref delivery-outcome))
-    (vec sub-line)))
-
-(defn outcome-sub-lines (delivery outcome)
-  (let (read (sub-line/next (read-command delivery))
-        manager (clone (:manager delivery)))
-    (match outcome
-      (recorded (vec read (sub-line/manager manager)))
-      (already-read (vec read (sub-line/manager manager)))
-      (unsent (vec read
-                   (sub-line/error (str "message to " manager " failed"))))
-      ((unrecorded failure)
-       (vec read
-            (sub-line/manager manager)
-            (sub-line/error (clone failure)))))))
+                  (delivery-sub-lines delivery outcome)))
