@@ -47,6 +47,10 @@
           lockFile = ./Cargo.lock;
         };
 
+        cliVersion =
+          builtins.head (builtins.match ''.*:version "([^"]+)".*''
+            (builtins.readFile ./src/cli.knv));
+
         versionSuffix =
           if self ? shortRev then "-g${self.shortRev}"
           else if self ? dirtyShortRev then "-g${self.dirtyShortRev}"
@@ -54,9 +58,13 @@
 
         kogworks = pkgs.stdenv.mkDerivation {
           pname = "kogworks";
-          version = "0.1.0${versionSuffix}";
+          version = "${cliVersion}${versionSuffix}";
           src = ./.;
           nativeBuildInputs = [ knave pkgs.cargo pkgs.rustc pkgs.rustfmt ];
+          postPatch = ''
+            substituteInPlace src/cli.knv \
+              --replace-fail ':version "${cliVersion}"' ':version "${cliVersion}${versionSuffix}"'
+          '';
           buildPhase = ''
             export HOME=$TMPDIR
             export CARGO_HOME=$TMPDIR/cargo

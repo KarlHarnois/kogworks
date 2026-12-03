@@ -24,6 +24,24 @@
     "knaveCommandantRevision = \"811d6dc4558cfdabd10d895e26d3087df1ad03e5\";\n"
     "ledelintRevision = \"67d735e0d9c632fc04508b53d4c42dcd1102e95b\";\n"))
 
+(def cli-path "src/cli.knv")
+
+(def cli-version-marker ":version \"")
+
+(def flake-package-version-line
+  "version = \"${cliVersion}${versionSuffix}\";")
+
+(def flake-cli-version-read
+  "builtins.readFile ./src/cli.knv")
+
+(def drifted-flake-text
+  (str "cliVersion = builtins.match \"\" (builtins.readFile ./src/cli.knv);\n"
+       "version = \"0.2.0${versionSuffix}\";\n"))
+
+(def following-flake-text
+  (str "cliVersion = builtins.match \"\" (builtins.readFile ./src/cli.knv);\n"
+       "version = \"${cliVersion}${versionSuffix}\";\n"))
+
 (defn library-revisions-match? (project-text flake-text)
   (= (sorted-values-after flake-text flake-revision-marker)
      (sorted-values-after project-text project-revision-marker)))
@@ -42,6 +60,23 @@
 
 (defn quoted-value (segment)
   (str (deref (at (collect (split segment "\"")) 0))))
+
+(defn package-version-follows-cli? (cli-text flake-text)
+  (let (versions (quoted-values-after cli-text cli-version-marker))
+    (and (= (len versions) 1)
+         (contains? flake-text flake-cli-version-read)
+         (contains? flake-text flake-package-version-line)
+         (not (contains? flake-text
+                         (as-str (str "\"" (at versions 0))))))))
+
+(defn semantic-version? (version)
+  (let (parts (collect (split (as-str version) ".")))
+    (and (= (len parts) 3)
+         (every? parts
+           (fn (part)
+             (match (parse part)
+               ((ok number) (>= (the int number) 0))
+               ((err _) false)))))))
 
 (deftest flake-knave-version-matches-project
   (let (project (unwrap-ok (slurp project-path))
@@ -62,3 +97,19 @@
   (assert (not (library-revisions-match? reordered-project-text
                                          (str matching-flake-text
                                               "extraRevision = \"unexpected\";\n")))))
+
+(deftest defcli-version-is-a-semantic-version
+  (let (cli (unwrap-ok (slurp cli-path))
+        versions (quoted-values-after cli cli-version-marker))
+    (assert (= (len versions) 1))
+    (assert (semantic-version? (at versions 0)))))
+
+(deftest flake-package-version-follows-the-defcli-version
+  (let (cli (unwrap-ok (slurp cli-path))
+        flake (unwrap-ok (slurp flake-path)))
+    (assert (package-version-follows-cli? cli flake))))
+
+(deftest flake-package-version-differs-when-the-flake-repeats-a-version
+  (let (cli (str "(defcli sample \"Sample\"\n  :version \"0.2.0\")\n"))
+    (assert (package-version-follows-cli? cli following-flake-text))
+    (assert (not (package-version-follows-cli? cli drifted-flake-text)))))
