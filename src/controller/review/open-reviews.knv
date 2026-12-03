@@ -3,96 +3,76 @@
 
 (use controller/event/lifecycle-change lifecycle-change)
 
-(export open-review review-baselines review-session
-        review-session-of track-review)
+(use controller/item/item-progress item-progress
+                                   update-item-progress)
 
-(defstruct open-review
-  :item string
-  :session string)
+(export review-session review-session-of track-review)
 
 (defenum review-session
   active
   inactive)
 
-(defn review-baselines (entries)
-  (loop (index 0
-         open (vec))
-    (if (>= index (len entries))
-      open
-      (recur (inc index)
-             (track-review open
-                           (:item (at entries index))
-                           (:change (at entries index)))))))
-
-(type review-session-of
-  (fn ((ref (vec open-review)) (ref string))
-    review-session))
-
-(defn review-session-of (open item)
-  (if (any? open
-        (fn (found) (= (:item found) item)))
-    review-session/active review-session/inactive))
+(defn review-session-of (record)
+  (if (empty? (:review-sessions record))
+    review-session/inactive review-session/active))
 
 (type track-review
-  (fn ((ref (vec open-review))
-       (ref string)
+  (fn ((ref (vec item-progress))
+       (ref str)
        (ref lifecycle-change))
-    (vec open-review)))
+    (vec item-progress)))
 
-(defn track-review (open item change)
+(defn track-review (items item change)
   (match change
     ((review-started session _)
-     (add-open-review open item session))
-    ((reviewed _ _) (remove-first-review open item))
-    ((abandoned session) (remove-review-session open session))
-    ((closed _) (remove-item-reviews open item))
-    (_ (clone open))))
+     (add-open-review items item session))
+    ((reviewed _ _)
+     (update-item-progress items item end-first-review))
+    ((abandoned session) (without-session items session))
+    ((closed _)
+     (update-item-progress items item end-every-review))
+    (_ (clone items))))
 
-(type add-open-review
-  (fn ((ref (vec open-review))
-       (ref string)
-       (ref string))
-    (vec open-review)))
+(defn add-open-review (items item session)
+  (let (kept (without-session items session))
+    (update-item-progress (ref kept) item
+      (fn (record) (with-open-session record session)))))
 
-(defn add-open-review (open item session)
-  (let (kept (remove-review-session open session))
+(type with-open-session
+  (fn (item-progress (ref string)) item-progress))
+
+(defn with-open-session (record session)
+  (let (sessions (clone (:review-sessions record)))
     (do
-      (push! kept
-             (->open-review :item (clone item) :session (clone session)))
-      kept)))
+      (push! sessions (clone session))
+      (assoc record :review-sessions sessions))))
 
-(type remove-first-review
-  (fn ((ref (vec open-review)) (ref string))
-    (vec open-review)))
+(type end-first-review (fn (item-progress) item-progress))
 
-(defn remove-first-review (open item)
-  (let (kept (clone open))
-    (match (first-review-index open item)
-      ((some index) (do (remove-at! kept index) kept))
-      (none kept))))
+(defn end-first-review (record)
+  (let (sessions (clone (:review-sessions record)))
+    (if (empty? sessions)
+      record
+      (do
+        (remove-at! sessions 0)
+        (assoc record :review-sessions sessions)))))
 
-(defn first-review-index (open item)
-  (loop (index 0)
-    (cond
-      ((>= index (len open)) none)
-      ((= (:item (at open index)) item) (some index))
-      (else (recur (inc index))))))
+(type end-every-review (fn (item-progress) item-progress))
 
-(type remove-review-session
-  (fn ((ref (vec open-review)) (ref string))
-    (vec open-review)))
+(defn end-every-review (record)
+  (assoc record :review-sessions (vec)))
 
-(defn remove-review-session (open session)
-  (collect (map (filter open
-                  (fn (found)
-                    (not= (:session found) session)))
-                (fn (found) (clone found)))))
+(type without-session
+  (fn ((ref (vec item-progress)) (ref string))
+    (vec item-progress)))
 
-(type remove-item-reviews
-  (fn ((ref (vec open-review)) (ref string))
-    (vec open-review)))
+(defn without-session (items session)
+  (collect (map items
+             (fn (record)
+               (assoc (clone record)
+                      :review-sessions (other-sessions record session))))))
 
-(defn remove-item-reviews (open item)
-  (collect (map (filter open
-                  (fn (found) (not= (:item found) item)))
+(defn other-sessions (record session)
+  (collect (map (filter (:review-sessions record)
+                  (fn (found) (not= found session)))
                 (fn (found) (clone found)))))

@@ -1,24 +1,41 @@
 (use support/factories/log-items a-log-item
                                  a-roadmap-progress
-                                 a-running-entry
-                                 an-item-event)
+                                 a-running-state
+                                 an-item-event
+                                 an-item-progress)
 
 (use support/factories/log-lines a-pr-summary
                                  a-running-item)
+
+(use support/factories/rmap-events added-change
+                                   an-event-document
+                                   rmap-value)
 
 (use controller/event/lifecycle-change closed-status
                                        lifecycle-change)
 
 (use controller/log/item/log-progress advance-progress
-                                      running-items-at)
+                                      item-record
+                                      logged-progress
+                                      running-items-at
+                                      running-status-at
+                                      with-running-from)
 
 (use controller/item/running-status running-status)
 (use controller/merge/check/merge-approval merge-approval)
 (use controller/review/review-evidence review-evidence-read)
 (use controller/item/item-kind item-kind)
 
-(defn a-progress-running (running)
-  (assoc (a-roadmap-progress) :running running))
+(use support/event-log parse-events roadmap-created
+                       status-event)
+
+(defn a-progress-of (items)
+  (assoc (a-roadmap-progress) :items items))
+
+(defn running-record (id status)
+  (assoc (an-item-progress)
+         :id (str id)
+         :running (some (assoc (a-running-state) :status status :since none))))
 
 (defn item-event-of (change item)
   (assoc (an-item-event)
@@ -49,67 +66,135 @@
                                     :branch (str "build-rm-0001")
                                     :head (some (str "abcdef0"))))))
 
+(defn review-started (id item session)
+  (assoc (an-event-document)
+         :roadmap-id (str "rm-fake")
+         :id id
+         :type (str "review-started")
+         :item-id (some (str item))
+         :changes (vec (added-change "session"
+                                     (rmap-value/text (str session))))))
+
+(defn baseline-log ()
+  (unwrap-ok
+    (parse-events
+      (vec (roadmap-created "rm-fake" 1 "fake-roadmap")
+           (status-event "rm-fake" 2 "item-advanced"
+                         "rm-0001" "in_review" "fixing")
+           (status-event "rm-other" 3 "item-advanced"
+                         "rm-0002" "in_review" "fixing")
+           (status-event "rm-fake" 4 "item-advanced"
+                         "rm-0001" "in_review" "fixing")
+           (review-started 5 "rm-0001" "review-rm-0001")
+           (status-event "rm-fake" 6 "item-claimed"
+                         "rm-0003" "open" "dispatched")))))
+
+(deftest the-start-counts-the-fixing-moves-of-each-item-in-the-whole-log
+  (let (progress (logged-progress (ref (baseline-log))
+                                  (str "rm-fake")))
+    (assert (= (:fixing-count (item-record (ref progress)
+                                           (ref (str "rm-0001"))))
+               2))
+    (assert (= (:fixing-count (item-record (ref progress)
+                                           (ref (str "rm-0002"))))
+               1))))
+
+(deftest the-start-keeps-the-review-sessions-still-open
+  (let (progress (logged-progress (ref (baseline-log))
+                                  (str "rm-fake")))
+    (assert (= (:review-sessions (item-record (ref progress)
+                                              (ref (str "rm-0001"))))
+               (vec (str "review-rm-0001"))))))
+
+(deftest the-start-runs-no-item-and-counts-no-close
+  (let (progress (logged-progress (ref (baseline-log))
+                                  (str "rm-fake")))
+    (assert (empty? (running-items-at (ref progress) 0)))
+    (assert (= (:merged progress) 0))))
+
 (deftest a-merged-close-counts-once-and-clears-the-running-item
-  (let (running (vec (assoc (a-running-entry)
-                            :id (str "rm-0001")
-                            :status running-status/merging
-                            :since none))
-        next (advance-progress (a-progress-running running)
-                               (item-event-of
-                                 (lifecycle-change/closed closed-status/merged)
-                                 (build-item merge-approval/not-approved))))
+  (let (next (advance-progress (a-progress-of (vec (running-record
+                                                     "rm-0001"
+                                                     running-status/merging)))
+                               (ref (item-event-of (lifecycle-change/closed
+                                                     closed-status/merged)
+                                                   (build-item merge-approval/not-approved)))))
     (assert (= (:merged next) 1))
     (assert (= (:accepted next) 0))
-    (assert (empty? (:running next)))))
+    (assert (empty? (running-items-at (ref next) 0)))))
 
 (deftest an-accepted-close-counts-once-and-clears-the-running-item
-  (let (running (vec (assoc (a-running-entry)
-                            :id (str "rm-0002")
-                            :status running-status/reported
-                            :since none))
-        next (advance-progress (a-progress-running running)
-                               (item-event-of (lifecycle-change/closed
-                                                closed-status/accepted)
-                                              (assoc (build-item merge-approval/not-approved)
-                                                     :id (str "rm-0002")))))
+  (let (next (advance-progress
+               (a-progress-of (vec (running-record "rm-0002"
+                                                   running-status/reported)))
+               (ref (item-event-of
+                      (lifecycle-change/closed closed-status/accepted)
+                      (assoc (build-item merge-approval/not-approved)
+                             :id (str "rm-0002"))))))
     (assert (= (:merged next) 0))
     (assert (= (:accepted next) 1))
-    (assert (empty? (:running next)))))
+    (assert (empty? (running-items-at (ref next) 0)))))
 
-(deftest the-running-list-follows-the-lifecycle-change
+(deftest the-running-status-follows-the-lifecycle-change
   (let (item (assoc (build-item merge-approval/approved)
                     :kind item-kind/research)
-        claimed (advance-progress (a-progress-running (vec))
-                                  (item-event-of lifecycle-change/claimed
-                                                 (clone item)))
+        claimed (advance-progress (a-progress-of (vec))
+                                  (ref (item-event-of lifecycle-change/claimed
+                                                      (clone item))))
         reviewing (advance-progress (clone claimed)
-                                    (item-event-of (lifecycle-change/review-started
-                                                     (str "review-rm-0001")
-                                                     none)
-                                                   (clone item))))
-    (assert (= (:running claimed)
-               (vec (assoc (a-running-entry)
+                                    (ref (item-event-of (lifecycle-change/review-started
+                                                          (str "review-rm-0001")
+                                                          none)
+                                                        (clone item)))))
+    (assert (= (running-status-at (ref claimed)
+                                  (ref (str "rm-0001")))
+               (some running-status/researching)))
+    (assert (= (running-status-at (ref reviewing)
+                                  (ref (str "rm-0001")))
+               (some running-status/verifying)))))
+
+(deftest an-item-that-runs-again-lists-after-the-items-already-running
+  (let (progress (a-progress-of
+                   (vec (assoc (an-item-progress) :id (str "rm-0001"))
+                        (running-record "rm-0002" running-status/building)))
+        next (advance-progress progress (ref (claimed-at 0))))
+    (assert (= (running-items-at (ref next) 0)
+               (vec (assoc (a-running-item)
+                           :id (str "rm-0002")
+                           :status running-status/building
+                           :minutes 0)
+                    (assoc (a-running-item)
                            :id (str "rm-0001")
-                           :status running-status/researching
-                           :since none))))
-    (assert (= (:running reviewing)
-               (vec (assoc (a-running-entry)
-                           :id (str "rm-0001")
-                           :status running-status/verifying
-                           :since none))))))
+                           :status running-status/building
+                           :minutes 0))))))
 
 (deftest a-running-item-shows-the-whole-minutes-since-its-status-began
-  (let (claimed (advance-progress (a-progress-running (vec))
-                                  (claimed-at 1000)))
-    (assert (= (running-items-at claimed (+ 1000 (* 12 60) 59))
+  (let (claimed (advance-progress (a-progress-of (vec))
+                                  (ref (claimed-at 1000))))
+    (assert (= (running-items-at (ref claimed)
+                                 (+ 1000 (* 12 60) 59))
                (vec (assoc (a-running-item)
                            :id (str "rm-0001")
                            :status running-status/building
                            :minutes 12))))))
 
 (deftest a-running-item-with-no-event-time-shows-zero-minutes
-  (let (claimed (advance-progress (a-progress-running (vec))
-                                  (item-event-of lifecycle-change/claimed
-                                                 (build-item merge-approval/not-approved))))
-    (assert (= (:minutes (at (running-items-at claimed 5000) 0))
+  (let (claimed (advance-progress (a-progress-of (vec))
+                                  (ref (item-event-of lifecycle-change/claimed
+                                                      (build-item merge-approval/not-approved)))))
+    (assert (= (:minutes (at (running-items-at (ref claimed) 5000) 0))
                0))))
+
+(deftest the-start-takes-the-running-items-of-the-replay
+  (let (logged (a-progress-of (vec (assoc (an-item-progress)
+                                          :id (str "rm-0001")
+                                          :fixing-count 2)))
+        replayed (a-progress-of (vec (running-record "rm-0001"
+                                                     running-status/fixing)))
+        joined (with-running-from logged (ref replayed)))
+    (assert (= (running-status-at (ref joined)
+                                  (ref (str "rm-0001")))
+               (some running-status/fixing)))
+    (assert (= (:fixing-count (item-record (ref joined)
+                                           (ref (str "rm-0001"))))
+               2))))
