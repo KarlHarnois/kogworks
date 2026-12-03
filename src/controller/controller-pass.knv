@@ -4,10 +4,13 @@
 (use controller/pass/action-progress after-held
                                      items-output)
 
-(use controller/pass/action-route pass-route)
+(use controller/pass/context/action-route pass-route)
 (use controller/session/checked-sessions checked-sessions)
-(use controller/controller-settings controller-settings)
-(use factory/factory-config factory-config)
+
+(use controller/pass/context/pass-context ->pass-context
+                                          pass-context)
+
+(use controller/pass/context/run-context run-context)
 (use controller/factory read-factory)
 
 (use controller/failure/failure-settling halted-on
@@ -39,53 +42,51 @@
 
 (export run-pass)
 
-(defn run-pass (repo settings state)
-  (match (read-factory (:files settings) repo)
-    ((err failure)
-     (err (->halted-pass :halt (failure-halt (factory-failure-report
-                                               (:files settings)
-                                               repo failure)
-                                             (state-carry state))
-                         :state (clone state))))
-    ((ok config) (run-pass-steps repo config settings state))))
+(type run-pass
+  (fn ((ref run-context) (ref run-state))
+    (result passed halted-pass)))
+
+(defn run-pass (context state)
+  (let (files (:files (:settings context))
+        repo (:repo context))
+    (match (read-factory files (as-str repo))
+      ((err failure)
+       (err (->halted-pass
+              :halt (failure-halt
+                      (factory-failure-report files (as-str repo) failure)
+                      (state-carry state))
+              :state (clone state))))
+      ((ok config)
+       (run-pass-steps (ref (->pass-context :repo (clone repo)
+                                            :config config
+                                            :settings (clone (:settings
+                                                               context))))
+                       state)))))
 
 (type run-pass-steps
-  (fn ((ref str)
-       (ref factory-config)
-       (ref controller-settings)
-       (ref run-state))
+  (fn ((ref pass-context) (ref run-state))
     (result passed halted-pass)))
 
-(defn run-pass-steps (repo config settings state)
-  (let-try (merged (halted-on
-                     repo config settings state
-                     (merge-step repo config settings (state-carry state))))
+(defn run-pass-steps (context state)
+  (let-try (merged (halted-on context state
+                              (merge-step context (state-carry state))))
     (let (carry (sent-back-carry (clone (:watch state))
                                  (ref (:sent-back merged))))
-      (let-try (merge-state (settle-failures repo config
-                                             settings state
+      (let-try (merge-state (settle-failures context state
                                              (clone (:failures merged))
                                              (clone carry)))
-        (run-pass-after-merges repo config settings
-                               merge-state merged carry)))))
+        (run-pass-after-merges context merge-state merged carry)))))
 
 (type run-pass-after-merges
-  (fn ((ref str)
-       (ref factory-config)
-       (ref controller-settings)
-       run-state
-       (ref merge-pass)
-       pass-carry)
+  (fn ((ref pass-context) run-state (ref merge-pass) pass-carry)
     (result passed halted-pass)))
 
-(defn run-pass-after-merges (repo config settings state merged carry)
-  (let-try (progress (halted-on repo config settings
-                                (ref state)
-                                (steps-after-merges
-                                  repo config settings
-                                  (ref state)
-                                  merged carry))
-            next (settle-failures repo config settings
+(defn run-pass-after-merges (context state merged carry)
+  (let-try (progress (halted-on
+                       context
+                       (ref state)
+                       (steps-after-merges context (ref state) merged carry))
+            next (settle-failures context
                                   (ref state)
                                   (waiting->failures (:held-failures progress))
                                   (->pass-carry :watch (clone (:watch progress))
@@ -94,49 +95,45 @@
     (ok (->passed :progress progress :state next))))
 
 (type steps-after-merges
-  (fn ((ref str)
-       (ref factory-config)
-       (ref controller-settings)
+  (fn ((ref pass-context)
        (ref run-state)
        (ref merge-pass)
        pass-carry)
     (result pass-progress pass-break)))
 
-(defn steps-after-merges (repo config settings state merged carry)
-  (let-try (polled (checked-step config
-                                 (poll-next (:rmap settings) repo config)
-                                 carry)
-            lines (lines-unless-refused polled (:refused merged) (ref carry))
-            checked (checked-step config
-                                  (watch-sessions
-                                    repo config settings
-                                    (:watch state)
-                                    (ref lines))
-                                  carry))
-    (steps-after-sessions repo config settings lines merged
-                          (assoc carry :watch (clone (:watch checked)))
-                          checked)))
+(defn steps-after-merges (context state merged carry)
+  (let (config (:config context))
+    (let-try (polled (checked-step config
+                                   (poll-next (:rmap (:settings context))
+                                              (as-str (:repo context))
+                                              config)
+                                   carry)
+              lines (lines-unless-refused polled (:refused merged) (ref carry))
+              checked (checked-step
+                        config
+                        (watch-sessions context (:watch state) (ref lines))
+                        carry))
+      (steps-after-sessions context lines merged
+                            (assoc carry :watch (clone (:watch checked)))
+                            checked))))
 
 (type steps-after-sessions
-  (fn ((ref str)
-       (ref factory-config)
-       (ref controller-settings)
+  (fn ((ref pass-context)
        (ref (vec next-line))
        (ref merge-pass)
        pass-carry checked-sessions)
     (result pass-progress pass-break)))
 
-(defn steps-after-sessions (repo config settings lines merged carry checked)
+(defn steps-after-sessions (context lines merged carry checked)
   (let (earlier (items-output (clone (:items carry))))
-    (let-try (notice-line (map-err
-                            (send-pass-notices repo config settings lines)
+    (let-try (notice-line (map-err (send-pass-notices context lines)
                             (fn (report)
                               (pass-break/stopped (report->stop report)
                                                   (clone carry))))
-              actions (map-err (take-pass-actions
-                                 (pass-route repo config settings (ref checked))
-                                 lines
-                                 (clone (:skip-ids merged)))
+              actions (map-err (take-pass-actions (pass-route context
+                                                              (ref checked))
+                                                  lines
+                                                  (clone (:skip-ids merged)))
                                (fn (stop)
                                  (pass-break/stopped stop (clone carry)))))
       (ok (pass-progress-of (after-held (ref earlier) actions)

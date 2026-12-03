@@ -1,8 +1,9 @@
 (module
   "Sends the notices that a controller pass owes: item notices and unknown controller actions to the manager, and due deliveries.")
 
-(use controller/controller-settings controller-settings)
-(use factory/factory-config factory-config)
+(use controller/pass/context/pass-context pass-context
+                                          pass-remote)
+
 (use controller/failure/failure-report failure-report)
 (use controller/rmap/next-line next-line)
 
@@ -28,69 +29,60 @@
 (export send-pass-notices)
 
 (type send-pass-notices
-  (fn ((ref str)
-       (ref factory-config)
-       (ref controller-settings)
+  (fn ((ref pass-context)
        (ref (vec next-line)))
     (result last-line failure-report)))
 
-(defn send-pass-notices (repo config settings lines)
-  (let-try (now (map-err (read-clock)
-                  (fn (failure) (report-to-manager config failure)))
-            sent (map-err (send-notices
-                            (ref (notice-route-of repo config settings now))
-                            lines)
-                          (fn (failure) (report-to-manager config failure))))
-    (ok (-> sent
-            (later-line (deliver-due-notices repo config settings lines now))
-            (later-line (notify-unknown repo config settings lines))))))
+(defn send-pass-notices (context lines)
+  (let (config (:config context))
+    (let-try (now (map-err (read-clock)
+                    (fn (failure) (report-to-manager config failure)))
+              sent (map-err (send-notices (ref (notice-route-of context now))
+                                          lines)
+                            (fn (failure) (report-to-manager config failure))))
+      (ok (-> sent
+              (later-line (deliver-due-notices context lines now))
+              (later-line (notify-unknown context lines)))))))
 
 (type deliver-due-notices
-  (fn ((ref str)
-       (ref factory-config)
-       (ref controller-settings)
+  (fn ((ref pass-context)
        (ref (vec next-line))
        int)
     last-line))
 
-(defn deliver-due-notices (repo config settings lines now)
-  (deliver-notices
-    (->delivery-route :repo (str repo)
-                      :rmap (clone (:rmap settings))
-                      :runner (:runner config)
-                      :remote (clone (:remote (:merge-wait settings))))
-    (due-deliveries lines
-                    (->delivery-clock :now now
-                                      :stall (:stall-seconds settings)))))
+(defn deliver-due-notices (context lines now)
+  (deliver-notices (->delivery-route :repo (clone (:repo context))
+                                     :rmap (clone (:rmap (:settings context)))
+                                     :runner (:runner (:config context))
+                                     :remote (pass-remote context))
+                   (due-deliveries lines
+                                   (->delivery-clock :now now
+                                                     :stall (:stall-seconds (:settings
+                                                                              context))))))
 
 (type notify-unknown
-  (fn ((ref str)
-       (ref factory-config)
-       (ref controller-settings)
+  (fn ((ref pass-context)
        (ref (vec next-line)))
     last-line))
 
-(defn notify-unknown (repo config settings lines)
+(defn notify-unknown (context lines)
   (notify-unknown-actions (->unknown-action-route
-                            :repo (str repo)
-                            :rmap (clone (:rmap settings))
-                            :manager (clone (:manager config))
-                            :runner (:runner config)
-                            :remote (clone (:remote (:merge-wait settings))))
+                            :repo (clone (:repo context))
+                            :rmap (clone (:rmap (:settings context)))
+                            :manager (clone (:manager (:config context)))
+                            :runner (:runner (:config context))
+                            :remote (pass-remote context))
                           (unknown-actions lines)))
 
 (type notice-route-of
-  (fn ((ref str)
-       (ref factory-config)
-       (ref controller-settings)
-       int)
-    notice-route))
+  (fn ((ref pass-context) int) notice-route))
 
-(defn notice-route-of (repo config settings now)
-  (->notice-route :repo (str repo)
-                  :rmap (clone (:rmap settings))
-                  :manager (clone (:manager config))
-                  :runner (:runner config)
-                  :remote (clone (:remote (:merge-wait settings)))
+(defn notice-route-of (context now)
+  (->notice-route :repo (clone (:repo context))
+                  :rmap (clone (:rmap (:settings context)))
+                  :manager (clone (:manager (:config context)))
+                  :runner (:runner (:config context))
+                  :remote (pass-remote context)
                   :clock (->notice-clock :now now
-                                         :stall (:stall-seconds settings))))
+                                         :stall (:stall-seconds (:settings
+                                                                  context)))))
