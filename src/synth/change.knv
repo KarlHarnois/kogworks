@@ -1,11 +1,15 @@
 (module
   "Decides what a synth run changes in factory.json and reports it.")
 
-(use synth/factory-settings setting-names setting-value
-                            text->settings)
+(use synth/factory-settings setting-value text->settings)
 
-(export ->synth-report synth-change synth-report
+(export ->synth-report factory-json-change synth-report
         synth-report->text writes-file?)
+
+(def chain
+  (rust "{0}.into_iter().chain({1}).collect()"
+    (fn ((vec setting-change) (vec setting-change))
+      (vec setting-change))))
 
 (defstruct synth-report
   :path string
@@ -16,12 +20,12 @@
   unchanged
   (changed (vec setting-change)))
 
-(defstruct setting-change
-  :name string
-  :old (option string)
-  :new (option string))
+(defenum setting-change
+  (added string string)
+  (removed string string)
+  (modified string string string))
 
-(defn synth-change (old-text new-text)
+(defn factory-json-change (old-text new-text)
   (match old-text
     (none synth-change/created)
     ((some old) (existing-file-change old new-text))))
@@ -30,15 +34,11 @@
   (match change (unchanged false) (_ true)))
 
 (defn synth-report->text (report)
-  (join (synth-change->report-lines (as-str (:path report))
-                                    (:change report))
-        "\n"))
-
-(defn synth-change->report-lines (path change)
-  (match change
-    (created (vec (str "created " path)))
-    (unchanged (vec (str path " is up to date")))
-    ((changed changes) (changed-lines path changes))))
+  (let (path (:path report))
+    (match (:change report)
+      (created (str "created " path))
+      (unchanged (str path " is up to date"))
+      ((changed changes) (changed-text (as-str path) changes)))))
 
 (defn existing-file-change (old-text new-text)
   (if (= (as-str old-text) (as-str new-text))
@@ -47,33 +47,45 @@
                                            (text->settings new-text)))))
 
 (defn setting-changes (old-settings new-settings)
-  (let (changes (vec))
-    (for-each (iter (setting-names old-settings new-settings))
-      (fn (name)
-        (let (old (setting-value old-settings name)
-              new (setting-value new-settings name))
-          (if (= old new)
-            (do)
-            (push! changes
-                   (->setting-change :name (clone name) :old old :new new))))))
-    changes))
+  (chain (written-changes old-settings new-settings)
+         (removed-changes old-settings new-settings)))
 
-(defn changed-lines (path changes)
-  (let (lines (vec (str "wrote " path)))
-    (for-each (iter changes)
-      (fn (change)
-        (push! lines (setting-change->line change))))
-    lines))
+(defn written-changes (old-settings new-settings)
+  (-> (iter new-settings)
+      (filter (fn (setting)
+                (not= (setting-value old-settings (:name setting))
+                      (some (clone (:value setting))))))
+      (map (fn (setting) (written-change old-settings setting)))
+      collect))
+
+(defn written-change (old-settings setting)
+  (let (name (clone (:name setting))
+        new (clone (:value setting)))
+    (match (setting-value old-settings name)
+      (none (setting-change/added name new))
+      ((some old) (setting-change/modified name old new)))))
+
+(defn removed-changes (old-settings new-settings)
+  (-> (iter old-settings)
+      (filter (fn (setting)
+                (none? (setting-value new-settings (:name setting)))))
+      (map (fn (setting)
+             (setting-change/removed (clone (:name setting))
+                                     (clone (:value setting)))))
+      collect))
+
+(defn changed-text (path changes)
+  (-> (iter changes)
+      (map (fn (change)
+             (str "\n  " (setting-change->line change))))
+      collect
+      (join "")
+      (prefixed-by (str "wrote " path))))
+
+(defn prefixed-by (text prefix) (str prefix text))
 
 (defn setting-change->line (change)
-  (str "  "
-       (:name change)
-       ": "
-       (shown-value (:old change))
-       " -> "
-       (shown-value (:new change))))
-
-(defn shown-value (value)
-  (match value
-    ((some text) (clone text))
-    (none (str "(none)"))))
+  (match change
+    ((added name new) (str name ": (none) -> " new))
+    ((removed name old) (str name ": " old " -> (none)"))
+    ((modified name old new) (str name ": " old " -> " new))))
