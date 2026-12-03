@@ -1,13 +1,24 @@
-(use controller/log/render/log-item-line render-item)
+(use support/factories/log-lines a-log-settings
+                                 an-item-line)
+
+(use support/fixtures/log-fixture bdc-building
+                                  changes-118-item
+                                  settings-118 settings-256
+                                  settings-80
+                                  settings-truecolor)
+
 (use controller/log/line/item-track stage-state track)
 (use controller/log/line/sub-line sub-line)
 (use controller/log/log-settings output-target)
+(use controller/log/render/log-item-line render-item)
+(use controller/log/render/style/color-mode color-mode)
 (use controller/log/render/log-status log-status)
 (use controller/review/review-kind review-kind)
-(use controller/log/render/log-palette color-mode)
+(use controller/failure/logged-failure failure-effect)
 
-(use support/factories/log-lines a-log-settings
-                                 an-item-line)
+(defenum span-step
+  invalid
+  (opened int))
 
 (defn settings ()
   (assoc (a-log-settings)
@@ -26,6 +37,76 @@
          :status log-status/building
          :title (str "Build the thing")
          :sub-lines (vec)))
+
+(defn balanced-spans? (text)
+  (let (parts (collect (split (as-str text) "\u{1b}[")))
+    (loop (index 1
+           depth 0)
+      (if (>= index (len parts))
+        (= depth 0)
+        (match (span-step (at parts index) depth)
+          (invalid false)
+          ((opened next-depth) (recur (inc index) next-depth)))))))
+
+(defn same-lines? (actual expected)
+  (= (join actual "\n") (join expected "\n")))
+
+(defn span-step (part depth)
+  (if (starts-with? part "0m")
+    (reset-step depth)
+    (open-step depth)))
+
+(defn open-step (depth)
+  (if (= depth 0)
+    (span-step/opened (inc depth))
+    span-step/invalid))
+
+(defn reset-step (depth)
+  (if (= depth 0)
+    span-step/invalid
+    (span-step/opened (dec depth))))
+
+(defn link-settings ()
+  (assoc (a-log-settings)
+         :colors color-mode/truecolor
+         :width (some 118)
+         :target output-target/terminal
+         :remote (some (str "https://github.com/KarlHarnois/kogworks"))))
+
+(defn merge-failure-line (merge-stage effect)
+  (assoc (an-item-line)
+         :time (str "14:23:02")
+         :id (str "rm-35cb")
+         :track (track/build-track stage-state/done
+                                   stage-state/done
+                                   merge-stage)
+         :status (log-status/refused effect)
+         :title (str "Add kogworks check")
+         :sub-lines (vec)))
+
+(defn first-rendered-line (line)
+  (unwrap-or (map-some (first (render-item (settings-truecolor) line))
+                       clone)
+             (str)))
+
+(defn raise-decide-waiting ()
+  (assoc (an-item-line)
+         :time (str "05:38:40")
+         :id (str "rm-4ea7")
+         :track (track/raise-decide-track stage-state/active
+                                          stage-state/waiting)
+         :status log-status/waiting
+         :title (str "Nitpicks never block a review")
+         :sub-lines (vec)))
+
+(defn rendered-at-width (width item)
+  (join (render-item (assoc (a-log-settings)
+                            :colors color-mode/no-color
+                            :width (some width)
+                            :target output-target/terminal
+                            :remote none)
+                     item)
+        "\n"))
 
 (deftest lines-up-the-time-id-track-status-and-title
   (assert (= (render-item (settings) (item))
@@ -63,3 +144,199 @@
                                                            stage-state/waiting)
                                  :status (log-status/reviewing (some review-kind/behavior))))
              (vec (str "14:00:00  rm-0001  build ✓ review ▸ merge ○  reviewing behavior  Build the thing")))))
+
+(deftest resets-every-truecolor-span
+  (let (text (join (render-item (settings-truecolor) (changes-118-item))
+                   "\n"))
+    (assert (contains? text "\u{1b}[38;2;224;176;92m"))
+    (assert (contains? text "\u{1b}[38;2;91;208;138m"))
+    (assert (contains? text "\u{1b}[0m"))
+    (assert (balanced-spans? text))))
+
+(deftest resets-every-256-color-span
+  (let (text (join (render-item (settings-256) (changes-118-item))
+                   "\n"))
+    (assert (contains? text "\u{1b}[38;5;"))
+    (assert (contains? text "\u{1b}[0m"))
+    (assert (balanced-spans? text))))
+
+(deftest cleans-a-title
+  (let (item (assoc (an-item-line)
+                    :time (str "14:02:12")
+                    :id (str "rm-8bdc")
+                    :track (track/build-track stage-state/active
+                                              stage-state/waiting
+                                              stage-state/waiting)
+                    :status log-status/building
+                    :title (str "a\nb\tc\u{7}d")
+                    :sub-lines (vec)))
+    (assert (same-lines? (render-item (settings-118) item)
+                         (vec (str "14:02:12  rm-8bdc  build ▸ review ○ merge ○"
+                                   "  building            a b cd"))))))
+
+(deftest measures-a-title-in-display-columns
+  (let (title (join (collect (map (range 0 40) (fn (_) (str "界"))))
+                    "")
+        cut (join (collect (map (range 0 26) (fn (_) (str "界"))))
+                  "")
+        item (assoc (an-item-line)
+                    :time (str "14:02:12")
+                    :id (str "rm-8bdc")
+                    :track (track/build-track stage-state/active
+                                              stage-state/waiting
+                                              stage-state/waiting)
+                    :status log-status/building
+                    :title title
+                    :sub-lines (vec)))
+    (assert (same-lines? (render-item (settings-118) item)
+                         (vec (str "14:02:12  rm-8bdc  build ▸ review ○ merge ○"
+                                   "  building            "
+                                   cut "…"))))))
+
+(deftest links-a-merged-pull-request-when-color-is-on
+  (let (item (assoc (an-item-line)
+                    :time (str "14:18:40")
+                    :id (str "rm-8bdc")
+                    :track (track/build-track stage-state/done
+                                              stage-state/done
+                                              stage-state/done)
+                    :status (log-status/merged (some 33))
+                    :title (str "A title")
+                    :sub-lines (vec))
+        text (join (render-item (link-settings) item) "\n"))
+    (assert (contains? (as-str text)
+                       (as-str (str "\u{1b}]8;;https://github.com/KarlHarnois/kogworks/pull/33"
+                                    "\u{1b}\\"))))
+    (assert (contains? (as-str text)
+                       (as-str (str "\u{1b}]8;;\u{1b}\\"))))))
+
+(deftest leaves-a-merged-pull-request-plain-without-color
+  (let (item (assoc (an-item-line)
+                    :time (str "14:18:40")
+                    :id (str "rm-8bdc")
+                    :track (track/build-track stage-state/done
+                                              stage-state/done
+                                              stage-state/done)
+                    :status (log-status/merged (some 33))
+                    :title (str "A title")
+                    :sub-lines (vec))
+        text (join (render-item (settings-118) item) "\n"))
+    (assert (not (contains? (as-str text)
+                            (as-str (str "\u{1b}]8;;")))))
+    (assert (contains? (as-str text)
+                       (as-str (str "merged #33"))))))
+
+(deftest prints-merged-without-a-number-when-no-pull-request-is-known
+  (let (item (assoc (an-item-line)
+                    :time (str "14:18:40")
+                    :id (str "rm-8bdc")
+                    :track (track/build-track stage-state/done
+                                              stage-state/done
+                                              stage-state/done)
+                    :status (log-status/merged none)
+                    :title (str "A title")
+                    :sub-lines (vec))
+        text (join (render-item (settings-118) item) "\n"))
+    (assert (contains? (as-str text)
+                       (as-str (str "merged              A title"))))
+    (assert (not (contains? (as-str text)
+                            (as-str (str "#")))))))
+
+(deftest switches-to-glyph-track-below-110-columns
+  (let (item (bdc-building)
+        narrow (assoc (a-log-settings)
+                      :colors color-mode/no-color
+                      :width (some 109)
+                      :target output-target/terminal
+                      :remote none)
+        wide (assoc (a-log-settings)
+                    :colors color-mode/no-color
+                    :width (some 110)
+                    :target output-target/terminal
+                    :remote none))
+    (assert (contains? (as-str (join (render-item narrow item) "\n"))
+                       (as-str (str "▸○○"))))
+    (assert (not (contains? (as-str (join (render-item narrow item) "\n"))
+                            (as-str (str "build ▸")))))
+    (assert (contains? (as-str (join (render-item wide (bdc-building)) "\n"))
+                       (as-str (str "build ▸"))))))
+
+(deftest pads-the-raise-decide-track-to-the-track-column
+  (assert (= (rendered-at-width 118 (raise-decide-waiting))
+             (str "05:38:40  rm-4ea7  raise ▸ decide ○          waiting             "
+                  "Nitpicks never block a review"))))
+
+(deftest shows-two-glyphs-of-the-raise-decide-track-below-110-columns
+  (assert (= (rendered-at-width 109 (raise-decide-waiting))
+             (str "05:38:40  rm-4ea7  ▸○   waiting             "
+                  "Nitpicks never block a review"))))
+
+(deftest cuts-an-emoji-presentation-title-at-80-columns
+  (let (marks (str "a"
+                   (join (collect (map (range 0 30) (fn (_) (str "❤️"))))
+                         ""))
+        cut (str "a"
+                 (join (collect (map (range 0 17) (fn (_) (str "❤️"))))
+                       ""))
+        item (assoc (an-item-line)
+                    :time (str "14:02:12")
+                    :id (str "rm-8bdc")
+                    :track (track/build-track stage-state/active
+                                              stage-state/waiting
+                                              stage-state/waiting)
+                    :status log-status/building
+                    :title marks
+                    :sub-lines (vec)))
+    (assert (same-lines? (render-item (settings-80) item)
+                         (vec (str
+                                "14:02:12  rm-8bdc  ▸○○  building            "
+                                cut "…"))))))
+
+(deftest keeps-an-emoji-modifier-sequence-title
+  (let (title (join (collect (map (range 0 15) (fn (_) (str "👍🏽"))))
+                    "")
+        item (assoc (an-item-line)
+                    :time (str "14:02:12")
+                    :id (str "rm-8bdc")
+                    :track (track/build-track stage-state/active
+                                              stage-state/waiting
+                                              stage-state/waiting)
+                    :status log-status/building
+                    :title (clone title)
+                    :sub-lines (vec)))
+    (assert (same-lines? (render-item (settings-80) item)
+                         (vec (str
+                                "14:02:12  rm-8bdc  ▸○○  building            "
+                                title))))))
+
+(deftest renders-an-empty-sub-line-value
+  (let (item (assoc (an-item-line)
+                    :time (str "14:02:12")
+                    :id (str "rm-8bdc")
+                    :track (track/build-track stage-state/done
+                                              stage-state/sent-back
+                                              stage-state/waiting)
+                    :status (log-status/changes review-kind/behavior)
+                    :title (str "Empty note")
+                    :sub-lines (vec (sub-line/criterion 2 (str)))))
+    (assert (same-lines? (render-item (settings-118) item)
+                         (vec (str "14:02:12  rm-8bdc  build ✓ review ↺ merge ○"
+                                   "  changes (behavior)  Empty note")
+                              (str "          ╰─ criterion 2  "))))))
+
+(deftest colors-a-merge-failure-by-whether-it-stops-the-controller
+  (let (outcome "\u{1b}[38;2;224;176;92m"
+        bold-failure "\u{1b}[1;38;2;242;95;92m"
+        kept (first-rendered-line (merge-failure-line
+                                    stage-state/sent-back
+                                    failure-effect/keep-running))
+        stopped (first-rendered-line (merge-failure-line stage-state/failed
+                                                         failure-effect/stop)))
+    (assert (contains? (as-str kept)
+                       (as-str (str outcome "↺"))))
+    (assert (contains? (as-str kept)
+                       (as-str (str outcome "refused"))))
+    (assert (contains? (as-str stopped)
+                       (as-str (str "✗"))))
+    (assert (contains? (as-str stopped)
+                       (as-str (str bold-failure "refused"))))))

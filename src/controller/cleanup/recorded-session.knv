@@ -1,0 +1,86 @@
+(module
+  "Reads one session that rmap recorded: its name, its item, its kind, and whether it is live or when it ended.")
+
+(use controller/rmap/json json)
+
+(use controller/rmap/fields field-error field-error->message
+                            required-text)
+
+(use controller/rmap/optional-fields optional-text-option)
+(use controller/rmap/timestamp timestamp-seconds)
+
+(export joined-standing parse-recorded-session
+        recorded-session session-error
+        session-error->message session-kind
+        session-standing)
+
+(defstruct recorded-session
+  :name string
+  :item string
+  :kind session-kind
+  :standing session-standing)
+
+(defenum session-kind
+  work
+  review)
+
+(defenum session-standing
+  live
+  (ended int))
+
+(defenum session-error
+  (missing-field field-error)
+  (unreadable-time string string))
+
+(type parse-recorded-session
+  (fn ((ref json) (ref str))
+    (result recorded-session session-error)))
+
+(defn parse-recorded-session (session record)
+  (let-try (name (required-text session "name"
+                                (as-str (field-path record "name")))
+            item (required-text session "item_id"
+                                (as-str (field-path record "item_id")))
+            kind (required-text session "kind"
+                                (as-str (field-path record "kind")))
+            standing (standing-of session record))
+    (ok (->recorded-session :name name
+                            :item item
+                            :kind (text->session-kind (as-str kind))
+                            :standing standing))))
+
+(defn joined-standing (standing other)
+  (match standing
+    (live session-standing/live)
+    ((ended at) (later-standing at other))))
+
+(defn session-error->message (failure)
+  (match failure
+    ((missing-field cause) (field-error->message cause))
+    ((unreadable-time path text)
+     (str "`" path "` is not an RFC 3339 time: `" text "`"))))
+
+(type standing-of
+  (fn ((ref json) (ref str))
+    (result session-standing session-error)))
+
+(defn standing-of (session record)
+  (match (optional-text-option session "ended_at")
+    ((some text)
+     (map-ok (time-seconds (field-path record "ended_at") text)
+       (fn (at) (session-standing/ended at))))
+    (none (ok session-standing/live))))
+
+(defn time-seconds (path text)
+  (ok-or (timestamp-seconds (as-str text))
+         (session-error/unreadable-time path (clone text))))
+
+(defn field-path (record field) (str record "." field))
+
+(defn text->session-kind (text)
+  (if (= text "review") session-kind/review session-kind/work))
+
+(defn later-standing (at other)
+  (match other
+    (live session-standing/live)
+    ((ended end) (session-standing/ended (max at end)))))

@@ -1,13 +1,20 @@
-(use controller/log/line/stop-line active-reading)
-(use controller/log/log-settings output-target)
-(use controller/log/render/log-palette color-mode)
-(use controller/log/log-run-bounds render-start render-stop)
-(use controller/item/running-status running-status)
-
 (use support/factories/log-lines a-log-settings
                                  a-roadmap-load
                                  a-running-item a-start-line
                                  a-stop-line a-stop-load)
+
+(use support/fixtures/log-fixture settings-118
+                                  settings-truecolor)
+
+(use controller/item/running-status running-status)
+(use controller/log/line/stop-line active-reading)
+(use controller/log/log-run-bounds render-start render-stop)
+(use controller/log/log-settings output-target)
+(use controller/log/render/style/color-mode color-mode)
+
+(defenum span-step
+  invalid
+  (opened int))
 
 (defn settings ()
   (assoc (a-log-settings)
@@ -33,6 +40,60 @@
                       :active active-reading/unread
                       :max-active none)
          :rerun (str "kogworks controller")))
+
+(defn balanced-spans? (text)
+  (let (parts (collect (split (as-str text) "\u{1b}[")))
+    (loop (index 1
+           depth 0)
+      (if (>= index (len parts))
+        (= depth 0)
+        (match (span-step (at parts index) depth)
+          (invalid false)
+          ((opened next-depth) (recur (inc index) next-depth)))))))
+
+(defn span-step (part depth)
+  (if (starts-with? part "0m")
+    (reset-step depth)
+    (open-step depth)))
+
+(defn open-step (depth)
+  (if (= depth 0)
+    (span-step/opened (inc depth))
+    span-step/invalid))
+
+(defn reset-step (depth)
+  (if (= depth 0)
+    span-step/invalid
+    (span-step/opened (dec depth))))
+
+(defn start-line-with (manager active max-active)
+  (assoc (a-start-line)
+         :time (str "14:02:11")
+         :roadmap (str "factory-mvp")
+         :manager manager
+         :load (assoc (a-roadmap-load)
+                      :active active
+                      :max-active max-active)))
+
+(defn stop-line-with (max-active)
+  (assoc (a-stop-line)
+         :time (str "14:23:02")
+         :merged 0
+         :accepted 0
+         :failed 1
+         :running (vec)
+         :load (assoc (a-stop-load)
+                      :active active-reading/unread
+                      :max-active max-active)
+         :rerun (str "kogworks controller")))
+
+(defn stop-summary (line)
+  (str (first-line (render-stop (settings-118) line))))
+
+(defn first-line (lines)
+  (match (first lines)
+    ((some line) (str line))
+    (none (str))))
 
 (deftest starts-without-a-manager
   (assert (= (render-start (settings) (start))
@@ -66,3 +127,65 @@
              (vec (str "15:00:00  ■ controller stopped  1 merged · 2 accepted · 0 failed · 1/2 active")
                   (str "          ├─ running  rm-0001 building 1m · its session keeps running")
                   (str "          ╰─ rerun    kogworks controller")))))
+
+(deftest compares-the-start-line-with-a-manager
+  (let (line (start-line-with (some (str "kw-manager"))
+                              3
+                              (some 6))
+        plain (join (render-start (settings-118) line) "\n")
+        colored (join (render-start (settings-truecolor) line) "\n"))
+    (assert (= plain
+               (str "14:02:11  ● controller started  factory-mvp"
+                    " · manager kw-manager · 3/6 active")))
+    (assert (not (contains? plain "\u{1b}")))
+    (assert (contains? colored
+                       (as-str (str
+                                 "\u{1b}[38;2;122;127;135m14:02:11\u{1b}[0m"))))
+    (assert (contains? colored
+                       (as-str (str "\u{1b}[38;2;91;208;138m●\u{1b}[0m"))))
+    (assert (contains? colored
+                       (as-str (str "\u{1b}[1mcontroller started\u{1b}[0m"))))
+    (assert (contains? colored
+                       (as-str (str
+                                 "\u{1b}[38;2;122;127;135mmanager\u{1b}[0m"))))
+    (assert (contains? colored
+                       (as-str (str "\u{1b}[38;2;122;127;135m·\u{1b}[0m"))))
+    (assert (balanced-spans? colored))))
+
+(deftest compares-the-start-line-with-no-manager
+  (let (line (start-line-with none 3 (some 6))
+        plain (join (render-start (settings-118) line) "\n")
+        colored (join (render-start (settings-truecolor) line) "\n"))
+    (assert (= plain
+               (str "14:02:11  ● controller started  factory-mvp"
+                    " · no manager · 3/6 active")))
+    (assert (contains? colored
+                       (as-str (str "\u{1b}[38;2;224;176;92mno manager\u{1b}[0m"))))
+    (assert (balanced-spans? colored))))
+
+(deftest compares-the-start-line-with-no-active-items
+  (let (line (start-line-with (some (str "kw-manager"))
+                              0
+                              (some 6))
+        plain (join (render-start (settings-118) line) "\n")
+        colored (join (render-start (settings-truecolor) line) "\n"))
+    (assert (= plain
+               (str "14:02:11  ● controller started  factory-mvp"
+                    " · manager kw-manager · 0/6 active")))
+    (assert (contains? colored "0/6 active"))
+    (assert (balanced-spans? colored))))
+
+(deftest compares-the-start-line-with-no-max-active
+  (let (line (start-line-with (some (str "kw-manager")) 3 none))
+    (assert (= (join (render-start (settings-118) line) "\n")
+               (str "14:02:11  ● controller started  factory-mvp"
+                    " · manager kw-manager · 3 active")))))
+
+(deftest compares-the-stop-line-with-an-unread-active-count
+  (assert (= (stop-summary (stop-line-with (some 6)))
+             (str "14:23:02  ■ controller stopped  0 merged · 0 accepted"
+                  " · 1 failed · ?/6 active"))))
+
+(deftest compares-the-stop-line-with-an-unread-active-count-and-no-max
+  (assert (contains? (stop-summary (stop-line-with none))
+                     "1 failed · ? active")))

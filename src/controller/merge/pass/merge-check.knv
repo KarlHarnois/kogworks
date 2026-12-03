@@ -1,0 +1,106 @@
+(module
+  "Checks every merging build once per pass, merges at most one ready pull request and closes each merged item.")
+
+(use factory/factory-config factory-config)
+(use controller/failure/failure controller-error)
+
+(use controller/item/item-list listed-item merging-ids
+                               read-item-list skip-ids)
+
+(use controller/merge/pass/build-turn ->merge-turn
+                                      item-check merge-turn)
+
+(use controller/merge/check/merge-state check-merge-target
+                                        read-merge-state)
+
+(use controller/merge/check/merge-target read-merge-target)
+(use controller/merge/merge-settings merge-settings)
+(use controller/merge/timeout/merge-clock merge-clock)
+(use controller/merge/merging-build check-merging-build)
+
+(use controller/merge/pass/merge-pass finished-pass
+                                      merge-pass)
+
+(use controller/merge/pass/merge-tally empty-tally
+                                       merge-tally
+                                       settled-ids
+                                       with-checked)
+
+(use controller/merge/refresh/merge-refresh refresh-builds
+                                            refresh-candidate-ids
+                                            refresh-outcome)
+
+(use controller/outage/outage-failure before-change)
+
+(use controller/merge/merge-stop merge-stop
+                                 stop-before-merges)
+
+(export check-merges)
+
+(type check-merges
+  (fn ((ref str)
+       (ref factory-config)
+       (ref merge-settings)
+       merge-clock)
+    (result merge-pass merge-stop)))
+
+(defn check-merges (repo config settings clock)
+  (let-try (items (map-err (read-merging-list repo (:roadmap config))
+                           stop-before-merges))
+    (let (tally (check-merging-ids repo config settings
+                                   (merging-ids items)
+                                   clock))
+      (finished-pass (skip-ids items)
+                     (ref tally)
+                     (refresh-after-merge repo config settings items tally)))))
+
+(type refresh-after-merge
+  (fn ((ref str)
+       (ref factory-config)
+       (ref merge-settings)
+       (ref (vec listed-item))
+       (ref merge-tally))
+    (vec refresh-outcome)))
+
+(defn refresh-after-merge (repo config settings items tally)
+  (if (empty? (:merged tally))
+    (vec)
+    (refresh-builds repo config settings
+                    (refresh-candidate-ids items (settled-ids tally)))))
+
+(defn read-merging-list (repo roadmap)
+  (map-err (read-item-list repo roadmap)
+    (fn (failure) (controller-error/item-list-failed failure))))
+
+(type check-merging-ids
+  (fn ((ref str)
+       (ref factory-config)
+       (ref merge-settings)
+       (ref (vec string))
+       merge-clock)
+    merge-tally))
+
+(defn check-merging-ids (repo config settings ids clock)
+  (reduce ids (empty-tally)
+    (fn (tally item)
+      (with-checked tally item
+                    (check-merging-item
+                      repo config settings item
+                      (->merge-turn :clock clock :budget (:budget tally)))))))
+
+(type check-merging-item
+  (fn ((ref str)
+       (ref factory-config)
+       (ref merge-settings)
+       (ref string)
+       merge-turn)
+    (result item-check controller-error)))
+
+(defn check-merging-item (repo config settings item turn)
+  (let-try (target (read-merge-target repo item)
+            _ (check-merge-target item target)
+            state (before-change "merge" (read-merge-state repo item target)))
+    (check-merging-build repo config settings item
+                         (ref target)
+                         (ref state)
+                         turn)))

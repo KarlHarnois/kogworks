@@ -1,13 +1,22 @@
-(use controller/log/line/sub-line sub-line)
 (use controller/log/log-send notice-wait send-outcome)
-(use controller/log/log-settings output-target)
-(use controller/log/render/log-palette color-mode)
 
 (use controller/log/render/log-sub-lines render-entry
                                          render-sub-lines)
 
-(use support/factories/log-lines a-log-settings
-                                 a-pr-summary)
+(use support/factories/log-lines a-log-settings a-pr-summary
+                                 a-running-item)
+
+(use support/fixtures/log-fixture settings-118
+                                  settings-stream)
+
+(use controller/item/running-status running-status)
+(use controller/log/line/sub-line sub-line)
+(use controller/log/log-settings output-target)
+(use controller/log/render/style/color-mode color-mode)
+
+(defenum span-step
+  invalid
+  (opened int))
 
 (defn stream-settings ()
   (assoc (settings) :width none :target output-target/stream))
@@ -22,6 +31,48 @@
 (defn letters (count)
   (join (collect (map (range 0 count) (fn (_) (str "x"))))
         ""))
+
+(defn words-of (lines)
+  (-> (as-str (join lines " "))
+      (split " ")
+      (filter (fn (word) (not (empty? word))))
+      collect
+      (join " ")))
+
+(defn balanced-spans? (text)
+  (let (parts (collect (split (as-str text) "\u{1b}[")))
+    (loop (index 1
+           depth 0)
+      (if (>= index (len parts))
+        (= depth 0)
+        (match (span-step (at parts index) depth)
+          (invalid false)
+          ((opened next-depth) (recur (inc index) next-depth)))))))
+
+(defn same-lines? (actual expected)
+  (= (join actual "\n") (join expected "\n")))
+
+(defn span-step (part depth)
+  (if (starts-with? part "0m")
+    (reset-step depth)
+    (open-step depth)))
+
+(defn open-step (depth)
+  (if (= depth 0)
+    (span-step/opened (inc depth))
+    span-step/invalid))
+
+(defn reset-step (depth)
+  (if (= depth 0)
+    span-step/invalid
+    (span-step/opened (dec depth))))
+
+(defn link-settings ()
+  (assoc (a-log-settings)
+         :colors color-mode/truecolor
+         :width (some 118)
+         :target output-target/terminal
+         :remote (some (str "https://github.com/KarlHarnois/kogworks"))))
 
 (deftest puts-the-header-above-its-sub-lines
   (assert (= (render-entry (str "header")
@@ -75,3 +126,121 @@
              (vec (str "          rm-0001  ╰─ manager  review · message to kw failed: "
                        (letters 137)
                        "…")))))
+
+(deftest pads-a-block-of-one-sub-line-with-two-spaces
+  (assert (= (render-sub-lines (settings-118)
+                               "rm-b33c"
+                               (vec (sub-line/manager (str "kw-manager"))))
+             (vec (str "          ╰─ manager  message sent to kw-manager")))))
+
+(deftest pads-a-block-of-one-sub-line-with-two-spaces-on-a-stream
+  (assert (= (render-sub-lines (settings-stream)
+                               "rm-b33c"
+                               (vec (sub-line/manager (str "kw-manager"))))
+             (vec (str "          rm-b33c  ╰─ manager  message sent to kw-manager")))))
+
+(deftest pads-each-label-to-the-longest-label-of-its-block
+  (assert (= (render-sub-lines (settings-118)
+                               "rm-35cb"
+                               (vec (sub-line/error (str "PR 34 head moved"))
+                                    (sub-line/cleanup (str "rmap session end build-rm-35cb"))
+                                    (sub-line/next (str "rerun"))))
+             (vec (str "          ├─ error    PR 34 head moved")
+                  (str "          ├─ cleanup  rmap session end build-rm-35cb")
+                  (str "          ╰─ next     rerun")))))
+
+(deftest wraps-a-value-under-the-value-column-of-its-block
+  (let (settings (assoc (a-log-settings)
+                        :colors color-mode/no-color
+                        :width (some 60)
+                        :target output-target/terminal
+                        :remote none))
+    (assert (= (render-sub-lines settings "rm-9a01"
+                                 (vec (sub-line/error (str "PR 35 did not merge within 3600 seconds and the auto-merge stays armed"))
+                                      (sub-line/next (str "rerun"))))
+               (vec (str "          ├─ error  PR 35 did not merge within 3600 seconds")
+                    (str "          │         and the auto-merge stays armed")
+                    (str "          ╰─ next   rerun"))))))
+
+(deftest never-cuts-a-command-in-a-short-label-block
+  (let (settings (assoc (a-log-settings)
+                        :colors color-mode/no-color
+                        :width (some 60)
+                        :target output-target/terminal
+                        :remote none)
+        command (str "ringleader new --name review-rm-77c0-a81f0c2 --repo . --agent claude --prompt <filled brief>")
+        lines (render-sub-lines settings "rm-77c0"
+                                (vec (sub-line/exit 1 (clone command)))))
+    (assert (= (words-of lines) (str "╰─ exit 1 " command)))))
+
+(deftest links-a-pull-request-sub-line-when-color-is-on
+  (let (sub-lines (vec (sub-line/pr (assoc (a-pr-summary)
+                                           :number 35
+                                           :branch (str "build-rm-0001")
+                                           :head none)))
+        text (join (render-sub-lines (link-settings) "rm-0001" sub-lines)
+                   "\n"))
+    (assert (contains? (as-str text)
+                       (as-str (str "\u{1b}]8;;https://github.com/KarlHarnois/kogworks/pull/35"
+                                    "\u{1b}\\"))))
+    (assert (contains? (as-str text)
+                       (as-str (str "build-rm-0001"))))))
+
+(deftest links-a-wrapped-pull-request-sub-line-when-color-is-on
+  (let (settings (assoc (a-log-settings)
+                        :colors color-mode/truecolor
+                        :width (some 40)
+                        :target output-target/terminal
+                        :remote (some (str "https://github.com/KarlHarnois/kogworks")))
+        sub-lines (vec (sub-line/pr (assoc (a-pr-summary)
+                                           :number 12
+                                           :branch (str "build-rm-0009")
+                                           :head (some (str "abcdef0")))))
+        lines (render-sub-lines settings "rm-0009" sub-lines)
+        text (join lines "\n"))
+    (assert (> (len lines) 1))
+    (assert (contains? (as-str text)
+                       (as-str (str "\u{1b}]8;;https://github.com/KarlHarnois/kogworks/pull/12"
+                                    "\u{1b}\\"))))
+    (assert (contains? (as-str text)
+                       (as-str (str "#12"))))))
+
+(deftest colors-the-owner-on-a-forced-color-stream
+  (let (settings (assoc (a-log-settings)
+                        :colors color-mode/truecolor
+                        :width none
+                        :target output-target/stream
+                        :remote none)
+        sub-lines (vec (sub-line/manager (str "kw-manager")))
+        line (join (render-sub-lines settings "rm-35cb" sub-lines) "\n"))
+    (assert (contains? line
+                       (as-str (str "\u{1b}[38;2;122;127;135mrm-35cb\u{1b}[0m  "))))
+    (assert (balanced-spans? line))))
+
+(deftest colors-a-wrapped-running-sub-line
+  (let (reset "\u{1b}[0m"
+        secondary "\u{1b}[38;2;122;127;135m"
+        bold "\u{1b}[1m"
+        settings (assoc (a-log-settings)
+                        :colors color-mode/truecolor
+                        :width (some 43)
+                        :target output-target/terminal
+                        :remote none)
+        item (assoc (a-running-item)
+                    :id (str "rm-9a01")
+                    :status running-status/building
+                    :minutes 4)
+        lines (render-sub-lines settings "rm-9a01"
+                                (vec (sub-line/running item)))
+        indent "            "
+        wrapped (str indent secondary "its session keeps" reset)
+        last (str indent secondary "running" reset))
+    (assert (same-lines?
+              lines
+              (vec (str "          " secondary "╰─ " reset
+                        secondary "running" reset "  " bold
+                        "rm-9a01" reset " building 4m "
+                        secondary "·" reset)
+                   (str "          " wrapped)
+                   (str "          " last))))
+    (assert (balanced-spans? (join lines "\n")))))
