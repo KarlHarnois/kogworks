@@ -24,9 +24,18 @@ The worktree is already at the pull request head.
 5. Review the design with the `reviewing-prs` skill.
 6. Check that command-line work uses `knave-commandant`.
 7. Read the prior dismissals on the head with `rmap pr show {{item}}`.
-8. Record one criterion verdict for each acceptance criterion.
+8. Verify each acceptance criterion against the code and a command.
+9. Record one criterion verdict for each acceptance criterion.
 
 ## Criterion verdicts
+
+**Verify every acceptance criterion yourself against the code and a command before the behavior approve.** Read the code that delivers the criterion. Run a command, such as a test or the built program, that shows whether the criterion holds.
+
+**NEVER rely on the worker's claim that a criterion holds.**
+
+**Record `rmap item verify` for every acceptance criterion in this review session before the behavior approve.**
+
+**Verdicts from other sessions do not count.** A criterion with no verdict from `{{session}}` on `{{head}}` has no verdict in this review.
 
 **Record one verdict for each acceptance criterion.** Use `rmap item verify` with `--met` or `--failed`. Run:
 
