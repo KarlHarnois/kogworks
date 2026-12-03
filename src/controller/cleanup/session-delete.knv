@@ -4,24 +4,23 @@
 (use controller/cleanup/cleanup-notice cleanup-refusal)
 (use controller/cleanup/cleanup-route cleanup-route)
 
-(use controller/cleanup/planned-delete forced
-                                       planned-delete)
+(use controller/cleanup/delete-step delete-outcome
+                                    delete-step
+                                    outcome-of-refusal
+                                    step-after-check
+                                    step-after-reply)
 
-(use controller/process command execute)
-(use controller/runner/runner delete-result runner-request)
+(use controller/cleanup/planned-delete planned-delete)
+(use controller/process execute)
+(use controller/runner/runner runner-request)
 (use controller/runner/adapter/runner-command command-for)
 (use controller/runner/adapter/runner-error-message runner-error->message)
 (use controller/runner/adapter/session-deletion delete-result-of)
-(use controller/run/signal stop-pending?)
+(use controller/run/signal read-stop-signal stop-pending?)
 (use controller/session/worktree/worktree read-worktree)
 (use controller/session/worktree/check check-of keep-reason)
 
-(export delete-outcome delete-session)
-
-(defenum delete-outcome
-  deleted
-  (refused cleanup-refusal)
-  stopped)
+(export delete-session)
 
 (type delete-session
   (fn ((ref cleanup-route) (ref planned-delete))
@@ -30,34 +29,38 @@
 (defn delete-session (route plan)
   (if (stop-pending?)
     delete-outcome/stopped
-    (delete-listed-session route plan)))
+    (take-step route plan (first-step route plan))))
 
-(defn delete-listed-session (route plan)
+(type first-step
+  (fn ((ref cleanup-route) (ref planned-delete))
+    delete-step))
+
+(defn first-step (route plan)
   (match (command-for (:runner route)
                       (runner-request/delete-session (clone (:request plan))))
-    ((ok command) (run-delete route plan command))
+    ((ok command)
+     (step-after-reply (delete-result-of (:request plan)
+                                         (execute (as-str (:repo route))
+                                                  command))))
     ((err failure)
-     (refuse (cleanup-refusal/other (runner-error->message failure))))))
+     (delete-step/refuse (cleanup-refusal/other (runner-error->message
+                                                  failure))))))
 
-(type run-delete
-  (fn ((ref cleanup-route) (ref planned-delete) command)
+(type take-step
+  (fn ((ref cleanup-route) (ref planned-delete) delete-step)
     delete-outcome))
 
-(defn run-delete (route plan command)
-  (match (delete-result-of (:request plan)
-                           (execute (as-str (:repo route)) command))
-    (deleted delete-outcome/deleted)
-    (held-for-work (delete-unless-work route plan))
-    ((failed reply)
-     (refuse (cleanup-refusal/runner-refused reply)))))
+(defn take-step (route plan step)
+  (match step
+    (done delete-outcome/deleted)
+    (check-worktree (take-step route plan (checked-step route plan)))
+    ((force forced-plan)
+     (delete-session route (ref forced-plan)))
+    ((refuse refusal)
+     (outcome-of-refusal (read-stop-signal) refusal))))
 
-(defn delete-unless-work (route plan)
-  (match (keep-reason (check-of (read-worktree (as-str (:repo route))
-                                               (clone (:worktree plan)))))
-    (none (delete-session route (forced plan)))
-    ((some reason) (refuse (cleanup-refusal/other reason)))))
-
-(defn refuse (detail)
-  (if (stop-pending?)
-    delete-outcome/stopped
-    (delete-outcome/refused detail)))
+(defn checked-step (route plan)
+  (step-after-check plan
+                    (keep-reason (check-of (read-worktree (as-str (:repo route))
+                                                          (clone (:worktree
+                                                                   plan)))))))
