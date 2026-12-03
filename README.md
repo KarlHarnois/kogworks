@@ -32,26 +32,27 @@ A repository describes its factory in `.kogworks/factory.knv`:
                           :max-rounds 3)))
 ```
 
-Run `kogworks synth` to evaluate the factory and write the resolved settings to `.kogworks/factory.json`.
+Run `kog synth` to evaluate the factory and write the resolved settings to `.kogworks/factory.json`.
 
-Run `kogworks controller` from the repository root to start the controller loop.
+Run `kog controller` from the repository root to start the controller loop.
 
 ## Usage
 
 ```text
 Run a software factory from a roadmap
 
-Usage: kogworks [OPTIONS] <COMMAND>
+Usage: kog [OPTIONS] <COMMAND>
 
 Commands:
-  controller  Run the factory loop for a repository
-  synth       Write factory.json from factory.knv and print what changed
-  check       Check factory.knv and factory.json
-  apply       Set the roadmap's max active from the factory
-  status      Print the roadmap's progress on one screen
-  brief       Print the brief of a session
-  help        Print the help of a command
+  controller     Run the factory loop for a repository
+  synth          Write factory.json from factory.knv and print what changed
+  check          Check factory.knv and factory.json
+  apply          Set the roadmap's max active from the factory
+  status         Print the roadmap's progress on one screen
+  brief          Print the brief of a session
+  help           Print the help of a command
 
 Options:
-  -h, --help  Print help
+  -h, --help     Print help
+  -V, --version  Print version
 ```
