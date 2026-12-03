@@ -92,7 +92,7 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 
 **Fix each blocking finding, then run every command of the gate again.** Then push and report. NEVER start a second self-review, even after the fixes.
 
-**NEVER run a self-review in a fix round, or for a research or design item.** A fix round is the work that a fix list from the controller starts.
+**NEVER run a self-review in a fix round, or for a research or design item.** A fix round is the work that the controller's fix prompt starts. The controller clears your context before it sends the fix prompt, so the fix prompt and rmap hold everything the round needs.
 
 <!-- /build -->
 ## Finish
@@ -157,6 +157,12 @@ rmap report add {{item}} --session {{session}} --kind done --file -
 The status word is `DONE`, `DONE_WITH_CONCERNS`, `BLOCKED`, or `NEEDS_CONTEXT`.
 
 **Write the body to standard input.**
+
+**End each done or fixed report with a `## Handoff` line and a handoff section under it.** The controller puts the latest handoff section in the fix prompt of the next fix round. List in the section:
+
+- each design choice you made and why
+- each approach you ruled out
+- each gate or test quirk you found
 
 ## Status
 
