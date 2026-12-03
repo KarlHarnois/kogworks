@@ -1,142 +1,112 @@
 (module
-  "Folds lifecycle events into the controller's progress: fixing rounds, closes, reviews and running items.")
-
-(use controller/event/fixing-rounds fixing-baselines
-                                    item-count)
+  "Folds lifecycle events into the controller's progress: the merged and accepted closes, and one record per item.")
 
 (use controller/event/lifecycle-change closed-status
                                        lifecycle-change)
 
+(use controller/event/item-event item-event)
+(use controller/event/log/event-entry event-entry)
+(use controller/event/log/event-id event-id)
 (use controller/event/log/event-log event-log latest-id)
-(use controller/event/fixing-rounds count-fixing)
-(use controller/event/item-event event-item-id item-event)
 
-(use controller/review/open-reviews open-review
-                                    review-baselines
-                                    review-session
-                                    review-session-of
-                                    track-review)
+(use controller/item/item-lifecycle advance-items
+                                    baseline-items)
 
-(use controller/review/review-outcomes item-review
-                                       record-review)
+(use controller/item/item-progress item-progress
+                                   item-progress-of)
 
-(use controller/item/running ->running-entry remove-running
-                             running-entry running-items
-                             set-running)
-
-(use controller/item/running-transition running-status-of)
+(use controller/item/running running-item-at)
+(use controller/item/running-status running-status)
+(use controller/log/line/running-item running-item)
 
 (export ->log-progress advance-progress empty-progress
-        log-progress logged-progress roadmap-progress
-        running-items-at)
+        item-record log-progress logged-progress
+        running-items-at running-status-at)
 
 (defstruct log-progress
-  :event-id int
+  :event-id (option event-id)
   :roadmap-id (option string)
-  :fixing-counts (vec item-count)
   :merged int
   :accepted int
-  :running (vec running-entry)
-  :reviews (vec item-review)
-  :open-reviews (vec open-review))
+  :items (vec item-progress))
 
 (defn empty-progress () (roadmap-progress none))
 
-(defn roadmap-progress (roadmap-id)
-  (starting-progress 0 roadmap-id (vec) (vec)))
-
 (type logged-progress
-  (fn ((ref event-log) string) log-progress))
+  (fn ((ref event-log)
+       string
+       (ref (vec event-entry)))
+    log-progress))
 
-(defn logged-progress (log roadmap-id)
+(defn logged-progress (log roadmap-id entries)
   (starting-progress (latest-id log)
                      (some roadmap-id)
-                     (fixing-baselines (:entries log))
-                     (review-baselines (:entries log))))
+                     (reduce entries (vec) baseline-items)))
 
 (type advance-progress
   (fn (log-progress (ref item-event)) log-progress))
 
 (defn advance-progress (progress event)
-  (let (change (:change event)
-        session (review-session-of (:open-reviews progress)
-                                   (event-item-id change)))
-    (-> progress
-        (advance-fixing change)
-        (advance-review change)
-        (advance-close change)
-        (advance-running event session)
-        (advance-review-session change))))
+  (let (counted (count-close progress (:change event))
+        items (advance-items (clone (:items counted)) event))
+    (assoc counted :items items)))
+
+(type running-status-at
+  (fn ((ref log-progress) (ref string))
+    (option running-status)))
+
+(defn running-status-at (progress item)
+  (let (record (item-record progress item))
+    (map-some (clone (:running record))
+      (fn (state) (:status state)))))
+
+(type item-record
+  (fn ((ref log-progress) (ref string))
+    item-progress))
+
+(defn item-record (progress item)
+  (item-progress-of (:items progress) item))
+
+(type running-items-at
+  (fn ((ref log-progress) int)
+    (vec running-item)))
 
 (defn running-items-at (progress now)
-  (running-items (:running progress) now))
+  (let (runs (reduce (:items progress) (vec)
+               (fn (runs record) (with-run runs record now))))
+    (do
+      (sort-by! runs
+        (fn (run) (clone (first run))))
+      (collect (map runs
+                 (fn (run) (clone (second run))))))))
 
-(defn starting-progress (event-id roadmap-id fixing-counts open-reviews)
+(defn roadmap-progress (roadmap-id)
+  (starting-progress none roadmap-id (vec)))
+
+(defn starting-progress (event-id roadmap-id items)
   (->log-progress :event-id event-id
                   :roadmap-id roadmap-id
-                  :fixing-counts fixing-counts
                   :merged 0
                   :accepted 0
-                  :running (vec)
-                  :reviews (vec)
-                  :open-reviews open-reviews))
+                  :items items))
 
-(type advance-fixing
-  (fn (log-progress (ref lifecycle-change)) log-progress))
-
-(defn advance-fixing (progress change)
-  (assoc progress
-         :fixing-counts (count-fixing (clone (:fixing-counts progress))
-                                      change)))
-
-(type advance-review
-  (fn (log-progress (ref lifecycle-change)) log-progress))
-
-(defn advance-review (progress change)
-  (match change
-    ((reviewed item verdict _mark)
-     (assoc progress
-            :reviews (record-review (clone (:reviews progress)) item verdict)))
-    (_ progress)))
-
-(defn advance-close (progress change)
-  (match change
-    ((closed item status) (close-progress progress item status))
-    (_ progress)))
-
-(type close-progress
-  (fn (log-progress (ref string) (ref closed-status))
-    log-progress))
-
-(defn close-progress (progress item status)
-  (let (counted (count-close progress status))
-    (assoc counted
-           :running (remove-running (:running counted) item))))
+(defn with-run (runs record now)
+  (match (:running record)
+    ((some state)
+     (do
+       (push! runs
+              (pair (clone (:started state))
+                    (running-item-at (:id record) state now)))
+       runs))
+    (none runs)))
 
 (type count-close
-  (fn (log-progress (ref closed-status)) log-progress))
+  (fn (log-progress (ref lifecycle-change)) log-progress))
 
-(defn count-close (progress status)
-  (match status
-    (closed-status/merged (update progress :merged inc))
-    (accepted (update progress :accepted inc))
-    (other progress)))
-
-(type advance-running
-  (fn (log-progress (ref item-event) review-session)
-    log-progress))
-
-(defn advance-running (progress event session)
-  (let (change (:change event))
-    (match (running-status-of change session (:item event))
-      ((some status)
-       (assoc progress
-              :running (set-running (:running progress)
-                                    (->running-entry :id (event-item-id change)
-                                                     :status status
-                                                     :since (:at event)))))
-      (none progress))))
-
-(defn advance-review-session (progress change)
-  (assoc progress
-         :open-reviews (track-review (:open-reviews progress) change)))
+(defn count-close (progress change)
+  (match change
+    ((closed closed-status/merged)
+     (update progress :merged inc))
+    ((closed closed-status/accepted)
+     (update progress :accepted inc))
+    (_ progress)))

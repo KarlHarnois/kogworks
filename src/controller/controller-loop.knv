@@ -16,7 +16,7 @@
                                 pause-before-retry)
 
 (use controller/run/run-end run-end)
-(use controller/controller-settings controller-settings)
+(use controller/pass/context/run-context run-context)
 (use controller/run/run-mode run-mode)
 
 (use controller/outage/outage-memory outage-memory
@@ -35,74 +35,71 @@
   pending
   printed)
 
-(defn run-controller-loop (repo config settings state)
-  (match (run-pass repo settings (ref (at-pass-start state)))
+(defn run-controller-loop (context state)
+  (match (run-pass context (ref (at-pass-start state)))
     ((ok done)
-     (run-after-pass repo config settings
+     (run-after-pass context
                      (clone (:state done))
                      (:progress done)))
     ((err halted)
-     (run-after-halt repo config settings
+     (run-after-halt context
                      (clone (:state halted))
                      (->ended-pass :halt (clone (:halt halted))
                                    :events halt-events/pending)))))
 
-(defn run-after-pass (repo config settings state progress)
-  (match (print-pass-events repo config settings state progress)
+(defn run-after-pass (context state progress)
+  (match (print-pass-events context state progress)
     ((err halt)
-     (run-after-halt repo config settings
+     (run-after-halt context
                      (clone state)
                      (->ended-pass :halt halt :events halt-events/printed)))
     ((ok next-state)
-     (run-unless-signalled repo config settings next-state
+     (run-unless-signalled context next-state
                            (clone (:outcome progress))))))
 
-(defn run-after-halt (repo config settings state stop)
+(defn run-after-halt (context state stop)
   (match (halt-retry (ref (:busy state))
                      (ref (:halt stop)))
     ((some plan)
-     (run-controller-loop repo config settings
+     (run-controller-loop context
                           (pause-before-retry
-                            settings
-                            (printed-before-retry repo settings state stop)
+                            (:settings context)
+                            (printed-before-retry context state stop)
                             plan)))
     (none (halt-end (clone (:halt stop))
-                    (halt-progress repo settings state stop)
+                    (halt-progress context state stop)
                     (:counted-failures state)
                     (scoped-roadmap state)))))
 
 (type printed-before-retry
-  (fn ((ref str)
-       (ref controller-settings)
-       run-state
-       (ref ended-pass))
+  (fn ((ref run-context) run-state (ref ended-pass))
     run-state))
 
-(defn printed-before-retry (repo settings state stop)
-  (let (progress (halt-progress repo settings (ref state) stop))
+(defn printed-before-retry (context state stop)
+  (let (progress (halt-progress context (ref state) stop))
     (assoc state :progress progress)))
 
-(defn halt-progress (repo settings state stop)
+(defn halt-progress (context state stop)
   (match (:events stop)
-    (pending (print-pending-events repo settings state
+    (pending (print-pending-events context state
                                    (halt-items (ref (:halt stop)))))
     (printed (clone (:progress state)))))
 
-(defn run-unless-signalled (repo config settings state outcome)
+(defn run-unless-signalled (context state outcome)
   (match (stop-if-signalled)
     ((err halt)
      (halt-end halt
                (clone (:progress state))
                (:counted-failures state)
                (scoped-roadmap state)))
-    ((ok _)
-     (run-completed-pass repo config settings state outcome))))
+    ((ok _) (run-completed-pass context state outcome))))
 
-(defn run-completed-pass (repo config settings state outcome)
-  (match (:run-mode settings)
+(defn run-completed-pass (context state outcome)
+  (match (:run-mode (:settings context))
     (one-pass (one-pass-end (ref (:outage-memory state))))
-    (polling (run-controller-loop repo config settings
-                                  (pause-after-pass settings outcome state)))))
+    (polling (run-controller-loop
+               context
+               (pause-after-pass (:settings context) outcome state)))))
 
 (type one-pass-end
   (fn ((ref outage-memory)) run-end))
