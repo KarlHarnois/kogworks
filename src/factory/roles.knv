@@ -1,31 +1,21 @@
 (module
   "Defines the roles form of a factory.")
 
-(use code bool-not empty? fail first keyword-name keyword?
-          list list? number-lt number? prepend rest string
-          string-contains? symbol symbol-name symbol?
-          value-eq)
+(use code empty? first list prepend rest string symbol
+          symbol-name)
 
-(use factory/keys after-key key-present? key-value
-                  member-name?)
+(use factory/keys key-present?)
 
-(use factory/types ->manager-session ->role
-                   design-round-limit role-name)
+(use factory/max-rounds-key round-limit-form
+                            round-limit-role?)
 
+(use factory/required-role-key role-value)
+(use factory/role-clause check-role-clause)
+(use factory/session-key manager-role? manager-session-form)
+(use factory/types ->role role-name)
 (use prelude/macros template)
 
 (export roles)
-
-(def role-key-names
-  (list "agent" "session" "brief" "max-rounds"))
-
-(def max-rounds-key "max-rounds")
-
-(def max-rounds-role "design-reviewer")
-
-(def retired-skill-key "skill")
-
-(def session-role-name "manager")
 
 (defmacro roles (clause ...)
   "Builds a vector of roles from role clauses, as in
@@ -55,187 +45,25 @@
                       :brief (str (unquote brief))))))
 
 (defn role-name-form (clause)
-  (cond
-    ((session-role? (first clause))
-     (template ((unquote (role-name-symbol (first clause)))
-                (->manager-session
-                  :name (str (unquote (role-value clause "session")))))))
-    ((round-limit-role? (first clause))
-     (template ((unquote (role-name-symbol (first clause)))
-                (unquote (round-limit-form clause)))))
-    (else (role-name-symbol (first clause)))))
+  (let (role (first clause))
+    (cond
+      ((manager-role? role)
+       (role-name-with role (manager-session-form (rest clause))))
+      ((round-limit-role? role)
+       (role-name-with role (round-limit-form (rest clause))))
+      (else (role-name-symbol role)))))
 
-(defn round-limit-role? (role)
-  (value-eq (symbol-name role) max-rounds-role))
-
-(defn round-limit-form (clause)
-  (let (found (key-value (rest clause) max-rounds-key))
-    (if (empty? found)
-      (template design-round-limit/unlimited)
-      (template (design-round-limit/limited (unquote (first found)))))))
-
-(defn session-role? (role)
-  (value-eq (symbol-name role) session-role-name))
+(defn role-name-with (role payload)
+  (template ((unquote (role-name-symbol role))
+             (unquote payload))))
 
 (defn brief-value (clause)
   (if (key-present? (rest clause) "brief")
     (role-value clause "brief")
     (default-brief (first clause))))
 
-(defn default-brief (name)
-  (string ".kogworks/briefs/" (symbol-name name) ".md"))
+(defn default-brief (role)
+  (string ".kogworks/briefs/" (symbol-name role) ".md"))
 
-(defn role-value (clause key)
-  (let (found (key-value (rest clause) key))
-    (if (empty? found)
-      (missing-role-key (first clause) clause key)
-      (first found))))
-
-(defn check-role-clause (clause)
-  (cond
-    ((bool-not (list? clause)) (malformed-role-clause clause))
-    ((empty? clause) (malformed-role-clause clause))
-    ((bool-not (symbol? (first clause)))
-     (malformed-role-clause clause))
-    (else (check-role-keys (rest clause) (first clause) clause))))
-
-(defn check-role-keys (parts role clause)
-  (cond
-    ((empty? parts) (check-role-complete role clause))
-    ((bool-not (keyword? (first parts)))
-     (malformed-role-clause clause))
-    (else (check-role-key parts role)
-          (check-role-keys (after-key parts) role clause))))
-
-(defn check-role-key (parts role)
-  (let (form (first parts)
-        key (keyword-name form))
-    (check-known-role-key form role key)
-    (check-session-owner form role key)
-    (check-repeated-role-key form role key (after-key parts))
-    (check-role-key-value form role key parts)
-    (check-max-rounds form role key parts)))
-
-(defn check-max-rounds (form role key parts)
-  (cond
-    ((bool-not (value-eq key max-rounds-key)) (do))
-    ((bool-not (value-eq (symbol-name role) max-rounds-role))
-     (misplaced-max-rounds form role))
-    (else (check-max-rounds-value (key-value parts key)))))
-
-(defn misplaced-max-rounds (form role)
-  (fail (string "role `"
-                (symbol-name role)
-                "` does not know `:max-rounds`; only the design-reviewer role takes it")
-    form
-    "remove `:max-rounds`, or move it to the design-reviewer role"))
-
-(defn check-max-rounds-value (found)
-  (if (whole-rounds? (first found))
-    (do)
-    (invalid-max-rounds (first found))))
-
-(defn whole-rounds? (form)
-  (and (number? form)
-       (integer-text? (string form))
-       (bool-not (number-lt form 1))))
-
-(defn integer-text? (text)
-  (bool-not (or (string-contains? text ".")
-                (string-contains? text "e")
-                (string-contains? text "E"))))
-
-(defn invalid-max-rounds (form)
-  (fail (string "role `design-reviewer` needs `:max-rounds` to be a whole number of at least 1, not `"
-                form "`")
-    form
-    "write a whole number of at least 1, or remove `:max-rounds` for no limit"))
-
-(defn check-known-role-key (form role key)
-  (cond
-    ((known-role-key? key) (do))
-    ((value-eq key retired-skill-key)
-     (skill-role-key form role))
-    (else (unknown-role-key form role key))))
-
-(defn known-role-key? (key)
-  (member-name? role-key-names key))
-
-(defn unknown-role-key (form role key)
-  (fail (string "role `"
-                (symbol-name role)
-                "` does not know `:" key
-                "`; write `:agent`, `:session`, `:brief` or, on the design-reviewer role, `:max-rounds`")
-    form
-    (string "remove `:" key "`, or correct its spelling")))
-
-(defn skill-role-key (form role)
-  (fail (string "role `"
-                (symbol-name role)
-                "` does not know `:skill`; the brief names the skills")
-    form
-    "remove `:skill`, and name the skills in the role's brief"))
-
-(defn check-session-owner (form role key)
-  (if (and (value-eq key "session")
-           (bool-not (session-role? role)))
-    (session-outside-manager form role)
-    (do)))
-
-(defn session-outside-manager (form role)
-  (fail (string
-          "role `"
-          (symbol-name role)
-          "` does not take `:session`; only the `manager` role names a session")
-    form
-    (string "remove `:session` from the `"
-            (symbol-name role)
-            "` role")))
-
-(defn check-repeated-role-key (form role key parts)
-  (if (key-present? parts key)
-    (repeated-role-key-failure form role key)
-    (do)))
-
-(defn repeated-role-key-failure (form role key)
-  (fail (string "role `"
-                (symbol-name role)
-                "` writes `:" key "` twice")
-    form
-    (string "keep one `:" key "` in the role clause")))
-
-(defn check-role-key-value (form role key parts)
-  (if (empty? (key-value parts key))
-    (missing-role-value form role key)
-    (do)))
-
-(defn missing-role-value (form role key)
-  (fail (string "role `"
-                (symbol-name role)
-                "` needs a value after `:" key "`")
-    form
-    (string "write `:" key " value` in the role clause")))
-
-(defn check-role-complete (role clause)
-  (check-required-role-key role clause "agent")
-  (if (session-role? role)
-    (check-required-role-key role clause "session")
-    (do)))
-
-(defn check-required-role-key (role clause key)
-  (if (key-present? (rest clause) key)
-    (do)
-    (missing-role-key role clause key)))
-
-(defn missing-role-key (role clause key)
-  (fail (string "role `" (symbol-name role) "` needs `:" key "`")
-    clause
-    (string "write `:" key " value` in the role clause")))
-
-(defn malformed-role-clause (clause)
-  (fail "a role clause is `(name :agent ... :session ... :brief ...)`"
-    clause
-    "write the role name, then `:agent` and `:brief`, each before its value, and `:session` in the manager role; `:brief` may be left out"))
-
-(defn role-name-symbol (name)
-  (symbol (quote role-name) "role-name/" (symbol-name name)))
+(defn role-name-symbol (role)
+  (symbol (quote role-name) "role-name/" (symbol-name role)))

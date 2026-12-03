@@ -1,12 +1,19 @@
 (module
   "Checks a factory file and its committed output.")
 
-(use controller/process ->command execute join-path
-                        read-text-file successful?
-                        text-file?)
+(use controller/process/command ->command)
+(use controller/process/outcome successful?)
+(use controller/process execute read-text-file text-file?)
+(use controller/process/path join-path)
+(use factory-workspace/factory-settings current-factory-settings)
 
-(use synth error->message factory-json factory-module
-           synth-error)
+(use factory-workspace/workspace-failure workspace-failure
+                                         workspace-failure->message)
+
+(use factory-workspace/workspace-layout workspace-text)
+(use factory-workspace/workspace-run in-workspace)
+(use synth factory-json factory-module)
+(use synth/synth-error error->message synth-error)
 
 (export check-and-exit check-error check-error->message
         check-factory)
@@ -15,6 +22,7 @@
 
 (defenum check-error
   (invalid-factory synth-error)
+  (no-workspace workspace-failure)
   (check-failed string)
   (lint-failed string)
   (format-failed string)
@@ -32,6 +40,7 @@
 (defn check-error->message (failure)
   (match failure
     ((invalid-factory cause) (error->message cause))
+    ((no-workspace cause) (workspace-failure->message cause))
     ((check-failed detail)
      (str "`knave check` failed:\n" detail))
     ((lint-failed detail) (str "`knave lint` failed:\n" detail))
@@ -45,40 +54,47 @@
      (str path " is stale; run `kogworks synth " dir "`"))))
 
 (defn check-factory (dir)
-  (let-try (_ (valid-factory (factory-module (as-str dir)))
-            _ (check-module dir)
-            _ (lint-module dir)
-            _ (format-module dir)
-            json (valid-factory (factory-json (as-str dir))))
+  (let-try (settings (ok (current-factory-settings))
+            module-text (valid-factory (factory-module (as-str dir)))
+            _ (checked-module dir (ref settings) module-text)
+            json (valid-factory (factory-json (as-str dir) (ref settings))))
     (compare-factory-json dir json)))
 
 (defn valid-factory (outcome)
   (map-err outcome
     (fn (cause) (check-error/invalid-factory cause))))
 
-(defn check-module (dir)
-  (command-step dir (vec (str "check") (clone factory-file))
-    (fn (detail) (check-error/check-failed detail))))
+(defn checked-module (dir settings module-text)
+  (let (factory-path (join-path (as-str dir) (as-str factory-file)))
+    (match (in-workspace (as-str dir) settings (as-str module-text)
+             (fn (workspace) (module-checks workspace factory-path)))
+      ((ok outcome) outcome)
+      ((err cause) (err (check-error/no-workspace cause))))))
 
-(defn lint-module (dir)
-  (command-step dir (vec (str "lint") (clone factory-file))
-    (fn (detail) (check-error/lint-failed detail))))
+(defn module-checks (workspace factory-path)
+  (let-try (_ (command-step workspace factory-path (vec (str "check"))
+                (fn (detail) (check-error/check-failed detail)))
+            _ (command-step workspace factory-path (vec (str "lint"))
+                (fn (detail) (check-error/lint-failed detail))))
+    (command-step workspace factory-path (vec (str "fmt") (str "--check"))
+      (fn (detail) (check-error/format-failed detail)))))
 
-(defn format-module (dir)
-  (command-step dir
-                (vec (str "fmt")
-                     (str "--check")
-                     (clone factory-file))
-                (fn (detail) (check-error/format-failed detail))))
-
-(defn command-step (dir args fail-with)
-  (let (label (str "knave " (join args " "))
-        outcome (execute
-                  (as-str dir)
-                  (->command :program (str "knave") :args args :label label)))
+(defn command-step (workspace factory-path args fail-with)
+  (let (module-file (str (:module-file workspace))
+        all-args (with-module-file args module-file)
+        label (str "knave " (join all-args " "))
+        outcome (execute (as-str (:root workspace))
+                         (->command :program (str "knave")
+                                    :args all-args
+                                    :label label)))
     (match (successful? outcome)
       (true (ok (do)))
-      (false (err (fail-with (str (command-output outcome))))))))
+      (false (err (fail-with (workspace-text workspace
+                                             (as-str (command-output outcome))
+                                             (as-str factory-path))))))))
+
+(defn with-module-file (args module-file)
+  (let (all-args args) (push! all-args module-file) all-args))
 
 (defn command-output (outcome)
   (str (trim (as-str (str (:stderr outcome) (:stdout outcome))))))
