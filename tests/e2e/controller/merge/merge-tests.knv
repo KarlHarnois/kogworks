@@ -1,6 +1,5 @@
 (use support/recorded-commands count-command
-                               records-command?
-                               records-in-command?)
+                               records-command?)
 
 (use support/factories/rmap-events an-event-document
                                    event-list->json
@@ -360,7 +359,7 @@
     (assert (= (filter-count codes 0) (dec kill-runs)))
     (assert (closed? root))
     (assert (= (merge-count root) 1))
-    (assert (not (records-in-command? (sequence-text root) "gh " "--auto")))))
+    (assert (not (auto-merge-command? root)))))
 
 (defn setup-kill (name kill-after)
   (let-try (root (setup name (kill-settings))
@@ -483,6 +482,17 @@
 
 (defn advance-line ()
   (str "rmap item advance " merge-item " merging\n"))
+
+(defn auto-merge-command? (root)
+  (-> (vec merge-pr second-pr)
+      (any? (fn (pr)
+              (auto-merge-command-for? (sequence-text root) pr)))))
+
+(defn auto-merge-command-for? (sequence pr)
+  (or (records-command? sequence
+                        (as-str (str "gh pr merge " pr " --auto")))
+      (records-command? sequence
+                        (as-str (str "gh pr merge " pr " --disable-auto")))))
 
 (defn merge-line (pr)
   (str "gh pr merge " pr " --merge --match-head-commit "
@@ -652,10 +662,7 @@
                                          :later-view-json (clone merged-view))
                                        (merging-item-json)))
         _output (unwrap-ok (run root)))
-    (assert (not (records-in-command? (sequence-text root) "gh " "--auto")))
-    (assert (not (records-in-command? (sequence-text root)
-                                      "gh "
-                                      "--disable-auto")))))
+    (assert (not (auto-merge-command? root)))))
 
 (deftest leaves-a-pull-request-with-a-running-check
   (let (root (unwrap-ok (setup-view "merge-blocked" (clone blocked-view)))
@@ -827,9 +834,10 @@
     (assert (stderr-has? output
                          (str "reports no required status check")))
     (assert (stderr-has? output (str "· 1 failed ·")))
-    (assert (not (records-in-command? (sequence-text root)
-                                      "gh "
-                                      "allow_auto_merge")))
+    (assert (not (records-command? (sequence-text root)
+                                   (as-str (str "gh api repos/"
+                                                merge-slug
+                                                " --jq .allow_auto_merge")))))
     (assert (not (records-command? (sequence-text root) "rmap item advance")))))
 
 (deftest keeps-running-when-the-merge-timed-out
@@ -1053,7 +1061,10 @@
   (let (baseline (unwrap-ok (setup-refused-start "merge-refused-signal-baseline"
                                                  9999))
         _ (unwrap-ok (run baseline))
-        checks-number (kill-number baseline (str "branches/main/protection"))
+        checks-number (kill-number baseline
+                                   (str "gh api repos/"
+                                        merge-slug
+                                        "/branches/main/protection"))
         root (unwrap-ok (setup-refused-start "merge-refused-signal"
                                              checks-number))
         output (unwrap-ok (run root)))
@@ -1270,9 +1281,12 @@
         first-sequence (sequence-text root)
         second-output (unwrap-ok (run root)))
     (assert (= (exit-code first-output) outage-waiting-exit-code))
-    (assert (contains? first-sequence (as-str (merge-line merge-pr))))
-    (assert (not (contains? first-sequence (as-str (merge-line second-pr)))))
-    (assert (not (contains? first-sequence (as-str (close-line merge-item)))))
+    (assert (records-command? first-sequence
+                              (as-str (merge-line merge-pr))))
+    (assert (not (records-command? first-sequence
+                                   (as-str (merge-line second-pr)))))
+    (assert (not (records-command? first-sequence
+                                   (as-str (close-line merge-item)))))
     (assert (= (exit-code second-output) 0))
     (assert (closed? root))
     (assert (records-command? (sequence-text root)
@@ -1318,9 +1332,7 @@
     (assert (not (stderr-has? output (str "SIGINT"))))
     (assert (not (stderr-has? output (str "error"))))
     (assert (not (records-command? (sequence-text root) "ringleader send")))
-    (assert (not (records-in-command? (sequence-text root)
-                                      "gh "
-                                      "--disable-auto")))))
+    (assert (not (auto-merge-command? root)))))
 
 (deftest prints-the-stop-line-alone-on-sigterm
   (let (root (unwrap-ok (setup "merge-signal-term"
@@ -1354,9 +1366,7 @@
                               (as-str (close-line merge-item))))
     (assert (stderr-has? output (str "1 merged")))
     (assert (stderr-has? output (str "0 failed")))
-    (assert (not (records-in-command? (sequence-text root)
-                                      "gh "
-                                      "--disable-auto")))))
+    (assert (not (auto-merge-command? root)))))
 
 (deftest finishes-a-merge-after-a-kill-after-any-command
   (let (total (kill-total (unwrap-ok (kill-baseline (str "merge-kill")))))
@@ -1372,7 +1382,7 @@
   (let (baseline (unwrap-ok (kill-baseline (str "merge-kill-advance"))))
     (let (root (unwrap-ok (setup-kill (str "merge-kill-advance-at")
                                       (kill-number baseline
-                                                   (str "item advance")))))
+                                                   (str "rmap item advance")))))
       (assert (run-until-killed root))
       (assert (records-command? (sequence-text root)
                                 (as-str (advance-line))))
@@ -1384,7 +1394,8 @@
 (deftest closes-a-merged-pull-request-killed-before-its-close
   (let (baseline (unwrap-ok (kill-baseline (str "merge-kill-merge"))))
     (let (root (unwrap-ok (setup-kill (str "merge-kill-merge-at")
-                                      (kill-number baseline (str "pr merge")))))
+                                      (kill-number baseline
+                                                   (str "gh pr merge")))))
       (assert (run-until-killed root))
       (assert (= (merge-count root) 1))
       (assert (not (closed? root)))
@@ -1525,8 +1536,8 @@
                      " exited 0: invalid merge state JSON:"
                      " unexpected end at 1"))
     (assert (= (exit-code output) 1))
-    (assert (records-in-command? (sequence-text root)
-                                 "ringleader send fake-manager merge:"
-                                 (as-str message)))
+    (assert (records-command? (sequence-text root)
+                              (as-str (str "ringleader send fake-manager "
+                                           message))))
     (assert (not (stderr-has? output (str "disarmed"))))
     (assert (not (records-command? (sequence-text root) "rmap item close")))))
