@@ -1,12 +1,18 @@
 (module
   "Holds a pull request's merge state as GitHub reports it: its state, head, mergeable state, base and checks.")
 
-(use controller/merge/check/merge-readiness merge-readiness)
+(use controller/merge/check/merge-readiness merge-readiness
+                                            text->merge-readiness)
+
+(use controller/rmap/fields field-error->message
+                            required-text)
+
 (use controller/merge/check/latest-checks failed-check-names)
-(use controller/merge/check/pr-checks pr-check)
+(use controller/merge/check/pr-checks pr-check pr-checks)
+(use controller/rmap/json json-error->message parse-json)
 
 (export ->merge-state conflicting? failed-checks merge-state
-        mergeable pr-state)
+        mergeable pr-state text->merge-state)
 
 (defstruct merge-state
   :state pr-state
@@ -30,3 +36,49 @@
 
 (defn failed-checks (state)
   (failed-check-names (:checks state)))
+
+(defn text->merge-state (text)
+  (match (parse-json (as-str text))
+    ((ok document) (document->merge-state document))
+    ((err failure) (err (json-error->message failure)))))
+
+(defn document->merge-state (document)
+  (let-try (state (state-text document "state")
+            head (state-text document "headRefOid")
+            status (state-text document "mergeStateStatus")
+            mergeable-text (state-text document "mergeable")
+            mergeable (mergeable-of mergeable-text)
+            base (state-text document "baseRefName")
+            pr-state (pr-state-of state (text->merge-readiness (as-str status)))
+            checks (pr-checks (ref document)))
+    (ok (->merge-state :state pr-state
+                       :head head
+                       :mergeable mergeable
+                       :base base
+                       :checks checks))))
+
+(defn state-text (document key)
+  (map-err (required-text document key key)
+           field-error->message))
+
+(defn pr-state-of (text readiness)
+  (ok-or (text->pr-state (as-str text) readiness)
+         (str "unknown pull request state `" text "`")))
+
+(defn mergeable-of (text)
+  (ok-or (text->mergeable (as-str text))
+         (str "unknown mergeable state `" text "`")))
+
+(defn text->pr-state (text readiness)
+  (cond
+    ((= text "OPEN") (some (pr-state/open readiness)))
+    ((= text "MERGED") (some pr-state/merged))
+    ((= text "CLOSED") (some pr-state/closed))
+    (else none)))
+
+(defn text->mergeable (text)
+  (cond
+    ((= text "MERGEABLE") (some mergeable/clean))
+    ((= text "CONFLICTING") (some mergeable/conflicting))
+    ((= text "UNKNOWN") (some mergeable/unknown))
+    (else none)))
