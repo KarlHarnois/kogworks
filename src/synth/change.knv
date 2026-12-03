@@ -1,0 +1,105 @@
+(module
+  "Decides what a synth run changes in factory.json and reports it.")
+
+(use controller/rmap/json json-error)
+(use synth/factory-settings setting-value text->settings)
+
+(export ->synth-report factory-json-change synth-report
+        synth-report->text writes-file?)
+
+(def chain
+  (rust "{0}.into_iter().chain({1}).collect()"
+    (fn ((vec setting-change) (vec setting-change))
+      (vec setting-change))))
+
+(defstruct synth-report
+  :path string
+  :change synth-change)
+
+(defenum synth-change
+  created
+  unchanged
+  old-file-not-json
+  (changed (vec setting-change)))
+
+(defenum setting-change
+  (added string string)
+  (removed string string)
+  (modified string string string))
+
+(type factory-json-change
+  (fn ((option string) (ref str))
+    (result synth-change json-error)))
+
+(defn factory-json-change (old-text new-text)
+  (let-try (new-settings (text->settings new-text))
+    (ok (match old-text
+          (none synth-change/created)
+          ((some old)
+           (existing-file-change old new-text new-settings))))))
+
+(defn writes-file? (change)
+  (match change (unchanged false) (_ true)))
+
+(defn synth-report->text (report)
+  (let (path (:path report))
+    (match (:change report)
+      (created (str "created " path))
+      (unchanged (str path " is up to date"))
+      (old-file-not-json (str "wrote " path
+                              "\n  the old file was not JSON, so no changes are listed"))
+      ((changed changes) (changed-text (as-str path) changes)))))
+
+(defn existing-file-change (old-text new-text new-settings)
+  (if (= (as-str old-text) new-text)
+    synth-change/unchanged
+    (old-settings-change (text->settings (as-str old-text))
+                         new-settings)))
+
+(defn old-settings-change (old-settings new-settings)
+  (match old-settings
+    ((ok settings)
+     (synth-change/changed (setting-changes settings new-settings)))
+    ((err _) synth-change/old-file-not-json)))
+
+(defn setting-changes (old-settings new-settings)
+  (chain (written-changes old-settings new-settings)
+         (removed-changes old-settings new-settings)))
+
+(defn written-changes (old-settings new-settings)
+  (-> (iter new-settings)
+      (filter (fn (setting)
+                (not= (setting-value old-settings (:name setting))
+                      (some (clone (:value setting))))))
+      (map (fn (setting) (written-change old-settings setting)))
+      collect))
+
+(defn written-change (old-settings setting)
+  (let (name (clone (:name setting))
+        new (clone (:value setting)))
+    (match (setting-value old-settings name)
+      (none (setting-change/added name new))
+      ((some old) (setting-change/modified name old new)))))
+
+(defn removed-changes (old-settings new-settings)
+  (-> (iter old-settings)
+      (filter (fn (setting)
+                (none? (setting-value new-settings (:name setting)))))
+      (map (fn (setting)
+             (setting-change/removed (clone (:name setting))
+                                     (clone (:value setting)))))
+      collect))
+
+(defn changed-text (path changes)
+  (str "wrote " path
+       (-> (iter changes)
+           (map (fn (change)
+                  (str "\n  " (setting-change->line change))))
+           collect
+           (join ""))))
+
+(defn setting-change->line (change)
+  (match change
+    ((added name new) (str name ": (none) -> " new))
+    ((removed name old) (str name ": " old " -> (none)"))
+    ((modified name old new) (str name ": " old " -> " new))))
