@@ -1,0 +1,73 @@
+(module
+  "Builds the `ringleader delete` request and command, and reads whether the delete removed the session, held it for its work or was refused.")
+
+(use controller/process/command ->command command)
+
+(use controller/process/outcome command-reason outcome
+                                successful?)
+
+(use controller/runner/running-processes listed-process-ids
+                                         process-id)
+
+(export ->delete-request delete-command delete-force
+        delete-refusal delete-request delete-result
+        delete-result-of)
+
+(def held-for-work-exit-code 3)
+
+(defstruct delete-request
+  :session string
+  :force delete-force)
+
+(defenum delete-force
+  forced
+  unforced)
+
+(defenum delete-result
+  deleted
+  held-for-work
+  (failed delete-refusal))
+
+(defenum delete-refusal
+  (processes-run (vec process-id))
+  (other string))
+
+(type delete-command
+  (fn ((ref string) (ref delete-request))
+    command))
+
+(defn delete-command (program request)
+  (let (args (delete-args (clone (:session request))
+                          (:force request)))
+    (->command :program (str program)
+               :args (clone args)
+               :label (str program " " (join args " ")))))
+
+(type delete-result-of
+  (fn ((ref delete-request) (ref outcome))
+    delete-result))
+
+(defn delete-result-of (request outcome)
+  (cond
+    ((successful? outcome) delete-result/deleted)
+    ((held-for-work? request (:code outcome))
+     delete-result/held-for-work)
+    (else (delete-result/failed (reason->delete-refusal (command-reason
+                                                          outcome))))))
+
+(defn delete-args (session force)
+  (match force
+    (delete-force/forced (vec (str "delete") session (str "--force")))
+    (delete-force/unforced (vec (str "delete") session))))
+
+(type held-for-work?
+  (fn ((ref delete-request) int) bool))
+
+(defn held-for-work? (request code)
+  (and (= (:force request) delete-force/unforced)
+       (= code held-for-work-exit-code)))
+
+(defn reason->delete-refusal (reason)
+  (match (listed-process-ids (as-str reason))
+    ((some pids) (delete-refusal/processes-run pids))
+    (none (delete-refusal/other reason))))
