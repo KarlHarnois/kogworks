@@ -1,0 +1,74 @@
+(use support/fixtures/factory-fixture prepare-factory)
+
+(def run-synth
+  (rust "std::process::Command::new(\"./target/knave/kogworks/kogworks\").args([\"synth\", {0}]).output().map_err(|error| error.to_string())"
+    (fn ((ref str))
+      (result process-output string))))
+
+(def exit-code
+  (rust "{0}.status.code().map(i64::from).unwrap_or(-1)"
+    (fn ((ref process-output)) int)))
+
+(def stdout-text
+  (rust "String::from_utf8_lossy({0}.stdout.as_slice()).into_owned()"
+    (fn ((ref process-output)) string)))
+
+(def remove-file
+  (rust "match std::fs::remove_file({0}) {{ Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()), _ => Ok(()) }}"
+    (fn ((ref str)) (result unit string))))
+
+(def set-modified-seconds
+  (rust "std::fs::File::options().write(true).open({0}).and_then(|file| file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs({1} as u64))).map_err(|error| error.to_string())"
+    (fn ((ref str) int)
+      (result unit string))))
+
+(def modified-seconds
+  (rust "std::fs::metadata({0}).and_then(|metadata| metadata.modified()).map(|time| time.duration_since(std::time::UNIX_EPOCH).map(|duration| duration.as_secs() as i64).unwrap_or(-1)).map_err(|error| error.to_string())"
+    (fn ((ref str)) (result int string))))
+
+(deftype process-output (rust "std::process::Output"))
+
+(defn prepared-dir (name max-active)
+  (let (dir (str "target/knave/test-factories/synth-report/" name))
+    (unwrap-ok (prepare-factory dir (sample-factory max-active)))
+    (unwrap-ok (remove-file (as-str (str dir "/factory.json"))))
+    dir))
+
+(defn sample-factory (max-active)
+  (str "(deffactory report-sample\n"
+       "  :roadmap \"report-roadmap\"\n" "  :max-active "
+       max-active "\n" "  :merge gh-direct\n"
+       "  :runner ringleader\n"
+       "  (roles (manager :agent \"opencode\" :session \"m\")\n"
+       "         (worker :agent \"opencode\")))\n"))
+
+(deftest synth-without-factory-json-prints-that-it-created-the-file
+  (let (dir (prepared-dir "created" 6)
+        output (unwrap-ok (run-synth (as-str dir))))
+    (assert (= (exit-code output) 0))
+    (assert (= (stdout-text output)
+               (str "created " dir "/factory.json\n")))))
+
+(deftest synth-of-a-changed-factory-prints-each-changed-setting
+  (let (dir (prepared-dir "changed" 6))
+    (unwrap-ok (run-synth (as-str dir)))
+    (unwrap-ok (prepare-factory (clone dir) (sample-factory 10)))
+    (let (output (unwrap-ok (run-synth (as-str dir))))
+      (assert (= (exit-code output) 0))
+      (assert (= (stdout-text output)
+                 (str "wrote " dir "/factory.json\n"
+                      "  max_active: 6 -> 10\n")))
+      (assert (contains? (unwrap-ok (slurp (as-str (str dir "/factory.json"))))
+                         "\"max_active\": 10")))))
+
+(deftest synth-of-an-unchanged-factory-prints-up-to-date-and-keeps-the-file
+  (let (dir (prepared-dir "unchanged" 6)
+        json-path (str dir "/factory.json"))
+    (unwrap-ok (run-synth (as-str dir)))
+    (unwrap-ok (set-modified-seconds (as-str json-path) 1000))
+    (let (output (unwrap-ok (run-synth (as-str dir))))
+      (assert (= (exit-code output) 0))
+      (assert (= (stdout-text output)
+                 (str dir "/factory.json is up to date\n")))
+      (assert (= (unwrap-ok (modified-seconds (as-str json-path)))
+                 1000)))))
