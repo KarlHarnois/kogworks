@@ -31,6 +31,7 @@
 (use controller/merge/merge-settings merge-settings)
 (use controller/merge/check/merge-target-record merge-target)
 (use controller/merge/check/merge-target read-merge-target)
+(use controller/rmap/program/rmap-access rmap-access)
 
 (export refresh-builds refresh-candidate-ids refresh-outcome
         update-branch)
@@ -47,29 +48,31 @@
                          (not (contains? settled (clone (:id item)))))))
                 (fn (item) (clone (:id item))))))
 
-(defn refresh-builds (repo config settings ids)
+(defn refresh-builds (rmap repo config settings ids)
   (collect (map (iter ids)
-             (fn (item) (refresh-build repo config settings item)))))
+             (fn (item) (refresh-build rmap repo config settings item)))))
 
 (type update-branch
-  (fn ((ref str)
+  (fn ((ref rmap-access)
+       (ref str)
        (ref factory-config)
        (ref merge-settings)
        (ref string)
        (ref merge-target))
     refresh-outcome))
 
-(defn update-branch (repo config settings item target)
+(defn update-branch (rmap repo config settings item target)
   (let (command (update-branch-command (:pull-request target))
         outcome (execute-github repo command))
     (cond
       ((successful? outcome)
-       (record-moved-head repo settings item target))
+       (record-moved-head rmap repo settings item target))
       ((transient-outcome? outcome)
        (refresh-outcome/failed (after-change-failure
                                  "merge"
                                  (github-failure item command outcome))))
-      (else (send-back-if-conflicting repo config item target outcome)))))
+      (else (send-back-if-conflicting rmap repo config item
+                                      target outcome)))))
 
 (defn refreshable-listing? (item)
   (and (= (:kind item) item-kind/build)
@@ -82,21 +85,22 @@
     (_ refresh-rule/never)))
 
 (type refresh-build
-  (fn ((ref str)
+  (fn ((ref rmap-access)
+       (ref str)
        (ref factory-config)
        (ref merge-settings)
        (ref string))
     refresh-outcome))
 
-(defn refresh-build (repo config settings item)
-  (match (read-merge-target repo item)
+(defn refresh-build (rmap repo config settings item)
+  (match (read-merge-target rmap repo item)
     ((ok target)
-     (refresh-target repo config settings item target))
+     (refresh-target rmap repo config settings item target))
     ((err _) refresh-outcome/skipped)))
 
-(defn refresh-target (repo config settings item target)
+(defn refresh-target (rmap repo config settings item target)
   (if (approved-build? target)
-    (skip-outage (update-branch repo config settings item target))
+    (skip-outage (update-branch rmap repo config settings item target))
     refresh-outcome/skipped))
 
 (defn approved-build? (target)
@@ -105,32 +109,33 @@
     (when-approved (= (:approval target) merge-approval/approved))
     (never false)))
 
-(defn record-moved-head (repo settings item target)
+(defn record-moved-head (rmap repo settings item target)
   (match (read-moved-head repo settings item target 1)
-    ((ok (some moved)) (record-head repo item target moved))
+    ((ok (some moved))
+     (record-head rmap repo item target moved))
     ((ok none) refresh-outcome/skipped)
     ((err _) refresh-outcome/skipped)))
 
-(defn record-head (repo item target moved)
-  (match (record-merged-head repo item target moved)
+(defn record-head (rmap repo item target moved)
+  (match (record-merged-head rmap repo item target moved)
     ((ok _) refresh-outcome/refreshed)
     ((err failure) (refresh-outcome/failed failure))))
 
-(defn send-back-if-conflicting (repo config item target outcome)
+(defn send-back-if-conflicting (rmap repo config item target outcome)
   (match (read-merge-state repo item target)
     ((ok state)
-     (send-back-conflicting repo config item target state
-                            outcome))
+     (send-back-conflicting rmap repo config item target
+                            state outcome))
     ((err _) refresh-outcome/skipped)))
 
-(defn send-back-conflicting (repo config item target state outcome)
+(defn send-back-conflicting (rmap repo config item target state outcome)
   (if (conflicting? state)
     (resolution->outcome target
-                         (send-refused-back repo
+                         (send-refused-back rmap repo
                                             (:runner config)
                                             item target
                                             state outcome))
-    (tell-refused-update repo config target
+    (tell-refused-update rmap repo config target
                          (->update-refusal :base (clone (:base state))
                                            :code (:code outcome)
                                            :detail (command-detail outcome)))))
