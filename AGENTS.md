@@ -76,9 +76,7 @@ KOGWORKS_SKIP_CONVERGENCE=1 knave test
 - reads or writes a file
 - reads the clock
 
-**`tasks/effect-modules.txt` lists every module with effects, one module path per line.** When you add a module with effects, add its path to the list. When you remove a listed module, delete its line.
-
-**`knave task check-imports` fails on an import cycle and on a pure module that imports a module with effects.** `tasks/imports-baseline.txt` lists the pure modules that import a module with effects today, one import per line. NEVER add a line to the baseline. When a listed import goes away, delete its line.
+**`knave task check-imports` fails on an import cycle.** No command checks that a pure module imports no module with effects. Review enforces that rule.
 
 ## Controller actions
 
