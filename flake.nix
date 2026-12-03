@@ -71,6 +71,7 @@
             [net]
             offline = true
             CONFIG
+            export KOGWORKS_REV=${self.rev or ""}
             export XDG_CACHE_HOME=$TMPDIR/xdg-cache
             mkdir -p "$XDG_CACHE_HOME/knave/git"
             cp -r "${knaveCommandantSource}" "$XDG_CACHE_HOME/knave/git/${knaveCommandantRevision}"

@@ -1,0 +1,79 @@
+(use support/fixtures/factory-fixture prepare-factory)
+(use support/fixtures/worktree-fixture run-shell)
+
+(def unpublished-rev
+  (str "e2e000000000000000000000000000000000747a"))
+
+(def sample-factory
+  (str "(deffactory plain-sample\n"
+       "  :roadmap \"plain-roadmap\"\n" "  :max-active 1\n"
+       "  :merge gh-direct\n" "  :runner ringleader\n"
+       "  (roles (manager :agent \"a\" :session \"m\")\n"
+       "         (worker :agent \"a\" :brief \"b\")))\n"))
+
+(def temporary-base
+  (rust "std::env::temp_dir().join(format!(\"kogworks-plain-repo-{{}}\", std::process::id())).to_string_lossy().into_owned()"
+    (fn () string)))
+
+(def run-kogworks
+  (rust "std::process::Command::new({0})
+      .args([{1}, \".kogworks\"])
+      .current_dir({2})
+      .env(\"XDG_CACHE_HOME\", {3})
+      .status()
+      .map(|status| status.code().map(i64::from).unwrap_or(-1))
+      .map_err(|error| error.to_string())"
+    (fn ((ref str)
+         (ref str)
+         (ref str)
+         (ref str))
+      (result int string))))
+
+(def git-status
+  (rust "std::process::Command::new(\"git\")
+      .args([\"status\", \"--porcelain\", \"--ignored\"])
+      .current_dir({0})
+      .output()
+      .map(|output| String::from_utf8_lossy(output.stdout.as_slice()).into_owned())
+      .map_err(|error| error.to_string())"
+    (fn ((ref str)) (result string string))))
+
+(def directory-entries
+  (rust "std::fs::read_dir({0}).map(|entries| entries.count() as i64).map_err(|error| error.to_string())"
+    (fn ((ref str)) (result int string))))
+
+(defn prepare-plain-repository (base)
+  (let-try (_ (run-shell "." (as-str (plain-repository-script base))))
+    (prepare-factory (str base "/repo/.kogworks")
+                     sample-factory)))
+
+(defn plain-repository-script (base)
+  (str "rm -rf '" base "'\n" "library='" base
+       "/cache/knave/git/" unpublished-rev "'\n"
+       "mkdir -p \"$library\" '" base "/repo'\n"
+       "cp -r project.knv src \"$library\"\n"
+       "KOGWORKS_REV=" unpublished-rev " knave build -o '"
+       base "/kogworks' >/dev/null\n" "git -C '" base
+       "/repo' init -q\n"))
+
+(defn kogworks-in (base command)
+  (run-kogworks (as-str (str base "/kogworks"))
+                command
+                (as-str (str base "/repo"))
+                (as-str (str base "/cache"))))
+
+(deftest synth-and-check-pass-in-a-repository-without-a-knave-project
+  (let (base (temporary-base))
+    (unwrap-ok (prepare-plain-repository (as-str base)))
+    (let (synth-code (unwrap-ok (kogworks-in (as-str base) "synth"))
+          check-code (unwrap-ok (kogworks-in (as-str base) "check"))
+          repo (str base "/repo"))
+      (assert (= synth-code 0))
+      (assert (= check-code 0))
+      (assert (ok? (slurp (as-str (str repo "/.kogworks/factory.json")))))
+      (assert (= (unwrap-ok (git-status (as-str repo)))
+                 (str "?? .kogworks/\n")))
+      (assert (= (unwrap-ok (directory-entries (as-str (str repo
+                                                            "/.git/kogworks/factory-projects"))))
+                 0))
+      (unwrap-ok (run-shell "." (as-str (str "rm -rf '" base "'\n")))))))
