@@ -1,0 +1,92 @@
+(use controller/design-review/design-findings finding-place)
+(use controller/review/review-kind review-kind)
+(use controller/worker/fix-round/fix-prompt fix-prompt)
+(use controller/worker/fix-round/fix-round parse-fix-round)
+(use controller/worker/fix-round/handoff report-handoff)
+(use controller/design-review/ruling parse-rulings)
+
+(use support/factories/fix-rounds a-failed-criterion
+                                  a-fix-round
+                                  a-head-finding)
+
+(use support/fix-round-fixtures fix-round-document)
+
+(def session (str "build-rm-0001"))
+
+(defn prompt-of (round)
+  (fix-prompt (ref round) (ref session)))
+
+(defn captured-round ()
+  (unwrap-ok (parse-fix-round (ref (str "rm-9da1"))
+                              (ref (fix-round-document "item-first-round.json"))
+                              (unwrap-ok (parse-rulings (ref (fix-round-document
+                                                               "rulings.json"))))
+                              (unwrap-ok (report-handoff (ref (fix-round-document
+                                                                "report-done.json")))))))
+
+(deftest names-the-item-the-brief-and-the-diff
+  (let (prompt (prompt-of (assoc (a-fix-round)
+                                 :item (str "rm-0001")
+                                 :pr (str "7")
+                                 :base (str "main")
+                                 :head (str "abc"))))
+    (assert (contains? prompt "start a fix round on rm-0001"))
+    (assert (contains? prompt "Run `kogworks brief build-rm-0001`"))
+    (assert (contains? prompt "`rmap item show rm-0001`"))
+    (assert (contains? prompt
+                       "`git fetch origin && git diff origin/main...abc`"))
+    (assert (contains?
+              prompt
+              "- Pull request: #7\n- Base: `origin/main`\n- Head: `abc`"))))
+
+(deftest lists-each-failed-criterion-with-its-note
+  (let (prompt (prompt-of (assoc (a-fix-round)
+                                 :failed (vec (assoc (a-failed-criterion)
+                                                     :position 3
+                                                     :text (str "C three")
+                                                     :note (some (str "Missing.")))))))
+    (assert (contains? prompt
+                       "## Failed criteria on the head\n\n- Criterion 3: C three\n  Note: Missing."))))
+
+(deftest numbers-each-blocking-finding-with-its-review-and-place
+  (let (finding (assoc (a-head-finding)
+                       :review review-kind/design
+                       :reviewer (str "design-a"))
+        prompt (prompt-of
+                 (assoc (a-fix-round)
+                        :findings (vec (assoc finding
+                                              :finding (assoc (:finding finding)
+                                                              :text (str "Split it.")
+                                                              :place (finding-place/at-line
+                                                                       (str "src/a.knv")
+                                                                       4)))))))
+    (assert (contains? prompt
+                       "## Blocking findings on the head\n\n1. [design review by `design-a`] `src/a.knv:4`: Split it."))))
+
+(deftest says-so-when-a-section-is-empty
+  (let (prompt (prompt-of (assoc (a-fix-round)
+                                 :failed (vec)
+                                 :findings (vec)
+                                 :rulings (vec)
+                                 :handoff none)))
+    (assert (contains? prompt "No criterion failed on the head."))
+    (assert (contains? prompt "No blocking finding on the head."))
+    (assert (contains? prompt "No ruling on this item."))
+    (assert (contains?
+              prompt
+              "The latest done or fixed report has no handoff section."))))
+
+(deftest builds-the-prompt-from-captured-rmap-output
+  (let (prompt (prompt-of (captured-round)))
+    (assert (contains? prompt "start a fix round on rm-9da1"))
+    (assert (contains? prompt
+                       "- Criterion 2: C two\n  Note: The stats line omits the percent."))
+    (assert (contains? prompt
+                       "1. [behavior review by `review-a`] `src/stats.knv:12`: Divide by zero when the roadmap is empty."))
+    (assert (contains? prompt
+                       "2. [design review by `design-a`] Move the percent math into a pure module."))
+    (assert (contains? prompt
+                       "- `rm-470d`: How should the rename nitpick be triaged? Choice: Fold it into the fix list."))
+    (assert (contains? prompt
+                       "## Handoff from the latest report\n\n- chose A over B because C\n- ruled out D\n- gate quirk E"))
+    (assert (not (contains? prompt "Rename pct to percent.")))))

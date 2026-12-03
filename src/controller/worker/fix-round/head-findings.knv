@@ -1,0 +1,107 @@
+(module
+  "Reads the blocking findings that the reviews of a pull request recorded on its current head.")
+
+(use controller/design-review/design-findings blocking?
+                                              design-finding)
+
+(use controller/design-review/finding-record finding-of
+                                             review-records-error)
+
+(use controller/review/review-kind review-kind
+                                   text->review-kind)
+
+(use controller/rmap/fields required-array required-text)
+(use controller/rmap/json json json-field)
+
+(export ->head-finding head-finding parse-head-findings)
+
+(defstruct head-finding
+  :review review-kind
+  :reviewer string
+  :finding design-finding)
+
+(type parse-head-findings
+  (fn ((ref json) (ref string))
+    (result (vec head-finding) review-records-error)))
+
+(defn parse-head-findings (pull head)
+  (let-try (reviews (required-array pull "reviews" "pull_request.reviews"))
+    (reduce-findings reviews head 0 (vec))))
+
+(defn reduce-findings (reviews head index found)
+  (if (>= index (len reviews))
+    (ok found)
+    (let-try (next (review-findings (at reviews index)
+                                    head
+                                    (str "pull_request.reviews[" index "]")))
+      (reduce-findings reviews head
+                       (inc index)
+                       (appended found next)))))
+
+(type review-findings
+  (fn ((ref json) (ref string) string)
+    (result (vec head-finding) review-records-error)))
+
+(defn review-findings (review head path)
+  (let-try (review-head (required-text review "head"
+                                       (as-str (str path ".head"))))
+    (if (counted-on-head? review review-head head)
+      (blocking-of review path)
+      (ok (vec)))))
+
+(defn counted-on-head? (review review-head head)
+  (and (= (ref review-head) head)
+       (not (dismissed? review))))
+
+(defn dismissed? (review)
+  (match (json-field review "dismissed_at")
+    ((some json/null) false)
+    (none false)
+    (_ true)))
+
+(type blocking-of
+  (fn ((ref json) string)
+    (result (vec head-finding) review-records-error)))
+
+(defn blocking-of (review path)
+  (let-try (kind (kind-of review path)
+            reviewer (required-text review "reviewer"
+                                    (as-str (str path ".reviewer")))
+            entries (required-array review "findings"
+                                    (as-str (str path ".findings")))
+            findings (findings-from entries (str path ".findings") 0 (vec)))
+    (ok (collect (map (filter findings blocking?)
+                   (fn (finding)
+                     (->head-finding :review (clone kind)
+                                     :reviewer (clone reviewer)
+                                     :finding (clone finding))))))))
+
+(type kind-of
+  (fn ((ref json) (ref string))
+    (result review-kind review-records-error)))
+
+(defn kind-of (review path)
+  (let (kind-path (str path ".kind"))
+    (let-try (kind (required-text review "kind" (as-str kind-path)))
+      (match (text->review-kind (as-str kind))
+        ((some found) (ok found))
+        (none (err (review-records-error/unknown-review-kind kind-path
+                                                             kind)))))))
+
+(defn findings-from (entries path index found)
+  (if (>= index (len entries))
+    (ok found)
+    (let-try (next (finding-of (at entries index) (str path "[" index "]")))
+      (findings-from entries path (inc index) (pushed found next)))))
+
+(defn pushed (found next)
+  (do (push! found next) found))
+
+(type appended
+  (fn ((vec head-finding) (vec head-finding))
+    (vec head-finding)))
+
+(defn appended (found next)
+  (reduce next found
+    (fn (all finding)
+      (pushed all (clone finding)))))
