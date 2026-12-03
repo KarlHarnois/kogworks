@@ -14,22 +14,20 @@ nix profile add github:KarlHarnois/kogworks
 
 ## Getting Started
 
-A repository describes its factory in `.kogworks/factory.knv`:
+Run `kog init --agent my-agent` in your repository, here the folder `my-project`, to get this `.kogworks/factory.knv`:
 
 ```clojure
 (use kogworks deffactory)
 
 (deffactory my-project
-  :roadmap "my-roadmap"
-  :max-active 10
+  :roadmap "my-project"
+  :max-active 1
   :merge gh-direct
   :runner ringleader
-  (roles (manager :agent "claude" :session "roadmap-manager")
-         (worker :agent "claude")
-         (reviewer :agent "claude")
-         (design-reviewer :agent "claude-personal"
-                          :brief ".kogworks/briefs/design-reviewer.md"
-                          :max-rounds 3)))
+  (roles (manager :agent "my-agent" :session "my-project-manager")
+         (worker :agent "my-agent")
+         (reviewer :agent "my-agent")
+         (design-reviewer :agent "my-agent" :max-rounds 3)))
 ```
 
 Run `kog synth` to evaluate the factory and write the resolved settings to `.kogworks/factory.json`.
@@ -44,6 +42,7 @@ Run a software factory from a roadmap
 Usage: kog [OPTIONS] <COMMAND>
 
 Commands:
+  init           Set up .kogworks with a default factory and briefs
   controller     Run the factory loop for a repository
   synth          Write factory.json from factory.knv and print what changed
   check          Check factory.knv and factory.json
