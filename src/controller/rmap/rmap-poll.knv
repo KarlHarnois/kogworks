@@ -8,38 +8,40 @@
 (use controller/rmap/fields field-error->message)
 (use controller/rmap/json json-error->message parse-json)
 (use controller/merge/merge-commands next-command)
-(use controller/process/command ->command command)
-(use controller/process/outcome command-detail successful?)
-(use controller/process execute)
-(use controller/failure/rmap-error rmap-error-of)
+(use controller/rmap/program/rmap-program run-rmap)
+(use controller/rmap/program/rmap-failure rmap-failure->action-failure)
 (use controller/rmap/next-line parse-next-response)
 (use controller/rmap/ready-item parse-ready-response)
 (use controller/rmap/roadmap-load roadmap-max-active)
+
+(use controller/rmap/program/rmap-command args->rmap-command
+                                          rmap-command)
 
 (export poll-max-active poll-next poll-ready)
 
 (defn poll-next (repo config)
   (let (command (next-command (:roadmap config)))
-    (let (outcome (execute repo command))
-      (if (successful? outcome)
-        (check-next-output command (:stdout outcome))
-        (err (command-failed (str "next") command outcome))))))
+    (match (run-rmap repo (ref command))
+      ((ok text) (check-next-output command text))
+      ((err failure)
+       (err (command-failed (str "next") (ref failure)))))))
 
 (defn poll-ready (repo config)
   (let (command (ready-command (:roadmap config)))
-    (let (outcome (execute repo command))
-      (if (successful? outcome)
-        (check-ready-output command (:stdout outcome))
-        (err (command-failed (str "ready") command outcome))))))
+    (match (run-rmap repo (ref command))
+      ((ok text) (check-ready-output command text))
+      ((err failure)
+       (err (command-failed (str "ready") (ref failure)))))))
 
 (defn poll-max-active (repo config)
-  (let (command (roadmap-list-command)
-        outcome (execute repo command))
-    (if (successful? outcome)
-      (check-roadmap-list-output command
-                                 (:stdout outcome)
-                                 (:roadmap config))
-      (err (command-failed (str "roadmap list") command outcome)))))
+  (let (command (roadmap-list-command))
+    (match (run-rmap repo (ref command))
+      ((ok text)
+       (check-roadmap-list-output command
+                                  (ref text)
+                                  (:roadmap config)))
+      ((err failure)
+       (err (command-failed (str "roadmap list") (ref failure)))))))
 
 (defn check-next-output (command text)
   (let (document (parse-document (str "next") command text))
@@ -66,7 +68,7 @@
      (err (output-failed (str "ready") command reason)))))
 
 (type check-roadmap-list-output
-  (fn ((ref command)
+  (fn ((ref rmap-command)
        (ref string)
        (ref string))
     (result (option int) controller-error)))
@@ -80,9 +82,7 @@
                        (field-error->message failure))))))
 
 (defn roadmap-list-command ()
-  (->command :program (str "rmap")
-             :args (vec (str "list") (str "--json"))
-             :label (str "rmap list --json")))
+  (args->rmap-command (vec (str "list") (str "--json"))))
 
 (defn parse-document (action command text)
   (match (parse-json (as-str text))
@@ -91,7 +91,7 @@
      (err (output-failed action command (json-error->message failure))))))
 
 (type output-failed
-  (fn (string (ref command) string) controller-error))
+  (fn (string (ref rmap-command) string) controller-error))
 
 (defn output-failed (action command reason)
   (controller-error/command-failed (->action-failure
@@ -103,20 +103,13 @@
                                      :detail (str "invalid JSON: " reason)
                                      :rmap-error none)))
 
-(defn command-failed (action command outcome)
-  (controller-error/command-failed (->action-failure
-                                     :effect command-effect/no-ledger-change
-                                     :action action
-                                     :item none
-                                     :command (clone (:label command))
-                                     :code (:code outcome)
-                                     :detail (command-detail outcome)
-                                     :rmap-error (rmap-error-of outcome))))
+(defn command-failed (action failure)
+  (controller-error/command-failed
+    (rmap-failure->action-failure
+      failure command-effect/no-ledger-change action none)))
 
 (defn ready-command (roadmap)
-  (->command :program (str "rmap")
-             :args (vec (str "ready")
-                        (str "--roadmap")
-                        (clone roadmap)
-                        (str "--json"))
-             :label (str "rmap ready --roadmap " roadmap " --json")))
+  (args->rmap-command (vec (str "ready")
+                           (str "--roadmap")
+                           (clone roadmap)
+                           (str "--json"))))

@@ -13,11 +13,11 @@
 (use controller/failure/failure controller-error
                                 runner-failure)
 
-(use controller/failure/rmap-error rmap-error-of)
-(use controller/process/command ->command)
-(use controller/process/outcome command-detail successful?)
 (use controller/process execute)
+(use controller/process/outcome successful?)
 (use controller/process/path join-path)
+(use controller/rmap/program/rmap-program run-rmap)
+(use controller/rmap/program/rmap-failure rmap-failure->action-failure)
 
 (use controller/runner/adapter/runner-command command-for
                                               runner-program)
@@ -31,6 +31,7 @@
                                 failed-start-detail)
 
 (use controller/session/name/session-name worker-session-name)
+(use controller/rmap/program/rmap-command args->rmap-command)
 
 (export dispatch worker-prompt worker-start-command)
 
@@ -63,26 +64,21 @@
 
 (defn claim-and-start (repo config item session branch prompt)
   (let (claim (claim-command item session branch))
-    (let (outcome (execute repo claim))
-      (if (successful? outcome)
-        (start-session repo config item session prompt)
-        (err (claim-failed (str "dispatch")
-                           (clone (:id item))
-                           claim outcome))))))
+    (match (run-rmap repo (ref claim))
+      ((ok _) (start-session repo config item session prompt))
+      ((err failure)
+       (err (claim-failed (str "dispatch")
+                          (clone (:id item))
+                          (ref failure)))))))
 
 (defn claim-command (item session branch)
-  (->command :program (str "rmap")
-             :args (vec (str "item")
-                        (str "claim")
-                        (clone (:id item))
-                        (str "--session")
-                        (clone session)
-                        (str "--branch")
-                        (clone branch))
-             :label (str "rmap item claim "
-                         (:id item)
-                         " --session " session " --branch "
-                         branch)))
+  (args->rmap-command (vec (str "item")
+                           (str "claim")
+                           (clone (:id item))
+                           (str "--session")
+                           (clone session)
+                           (str "--branch")
+                           (clone branch))))
 
 (defn start-session (repo config item session prompt)
   (let-try (start (start-command repo config session session prompt))
@@ -95,7 +91,7 @@
 
 (defn abandon-and-fail (repo item session start outcome)
   (let (abandon (abandon-command session))
-    (let (end-outcome (execute repo abandon))
+    (let (ended (run-rmap repo (ref abandon)))
       (err (controller-error/start-failed
              (->session-start-failure
                :failure (->action-failure
@@ -104,7 +100,7 @@
                           :item (some (clone item))
                           :command (clone (:label start))
                           :code (:code outcome)
-                          :detail (failed-start-detail outcome end-outcome)
+                          :detail (failed-start-detail outcome ended)
                           :rmap-error none)
                :session (clone session)))))))
 
@@ -120,12 +116,8 @@
                             (runner-request/start request))
                runner-failure))))
 
-(defn claim-failed (action item command outcome)
-  (controller-error/command-failed (->action-failure
-                                     :effect command-effect/ledger-change
-                                     :action action
-                                     :item (some (clone item))
-                                     :command (clone (:label command))
-                                     :code (:code outcome)
-                                     :detail (command-detail outcome)
-                                     :rmap-error (rmap-error-of outcome))))
+(defn claim-failed (action item failure)
+  (controller-error/command-failed
+    (rmap-failure->action-failure
+      failure command-effect/ledger-change action
+      (some item))))
