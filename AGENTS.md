@@ -1,6 +1,6 @@
 # Kogworks
 
-Kogworks is a Knave 0.22.0 project. Read `.agents/skills/writing-knave/SKILL.md` before you write Knave.
+Kogworks is a Knave 0.22.1 project. Read `.agents/skills/writing-knave/SKILL.md` before you write Knave.
 
 ## Factory
 
