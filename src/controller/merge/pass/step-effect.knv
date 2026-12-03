@@ -1,0 +1,81 @@
+(module
+  "Holds what one step of a merging build did, and turns it into the check of the build.")
+
+(use controller/merge/pass/build-turn ->item-check
+                                      build-progress
+                                      item-check)
+
+(use controller/failure/failure controller-error)
+(use controller/failure/merge-error merge-error)
+(use controller/merge/merge-outcome conflict-resolution)
+(use controller/merge/merge-step merge-budget)
+(use controller/merge/run/merge-run-outcome merge-run-outcome)
+(use controller/merge/refresh/refresh-outcome refresh-outcome)
+(use controller/worker/hand-back-record hand-back)
+(use controller/worker/sent-back ->sent-back)
+(use controller/merge/check/merge-target-record merge-target)
+
+(export step-check step-effect)
+
+(defenum step-effect
+  closed
+  (found-closed string)
+  head-recorded
+  (conflict-resolved conflict-resolution)
+  (checks-sent-back hand-back)
+  (merge-ran merge-run-outcome)
+  (branch-updated refresh-outcome)
+  waited)
+
+(type step-check
+  (fn (step-effect (ref merge-target) merge-budget)
+    (result item-check controller-error)))
+
+(defn step-check (effect target budget)
+  (match effect
+    (closed (ok (progress-check build-progress/merged budget)))
+    ((found-closed item) (err (closed-error item target)))
+    (head-recorded (ok (progress-check build-progress/updated budget)))
+    ((conflict-resolved resolution)
+     (ok (conflict-check target resolution budget)))
+    ((checks-sent-back back)
+     (ok (handed-back-check target back budget)))
+    ((merge-ran outcome) (ok (merge-run-check outcome)))
+    ((branch-updated outcome) (refresh-check outcome budget))
+    (waited (ok (progress-check build-progress/waiting budget)))))
+
+(defn conflict-check (target resolution budget)
+  (match resolution
+    (conflict-resolution/updated (progress-check build-progress/waiting budget))
+    ((conflict-resolution/handed-back found)
+     (handed-back-check target found budget))))
+
+(defn handed-back-check (target back budget)
+  (progress-check (build-progress/handed-back
+                    (->sent-back :target (clone target) :hand-back back))
+                  budget))
+
+(defn merge-run-check (outcome)
+  (match outcome
+    (merge-run-outcome/merged (progress-check build-progress/merged
+                                              merge-budget/spent))
+    (merge-run-outcome/requested (progress-check build-progress/waiting
+                                                 merge-budget/spent))
+    (merge-run-outcome/refused (progress-check build-progress/waiting
+                                               merge-budget/available))))
+
+(defn refresh-check (outcome budget)
+  (match outcome
+    (refresh-outcome/refreshed (ok (progress-check build-progress/updated
+                                                   budget)))
+    ((refresh-outcome/sent-back back)
+     (ok (progress-check (build-progress/handed-back back) budget)))
+    ((refresh-outcome/failed failure) (err failure))
+    (_ (ok (progress-check build-progress/waiting budget)))))
+
+(defn progress-check (progress budget)
+  (->item-check :progress progress :budget budget))
+
+(defn closed-error (item target)
+  (let (pull-request (clone (:pull-request target)))
+    (controller-error/merge-failed (merge-error/pr-closed item pull-request))))

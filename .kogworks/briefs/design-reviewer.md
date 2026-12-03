@@ -52,7 +52,7 @@ This review is a repeat design review. The last design-reviewed head is `{{last-
 
 ### Earlier design findings
 
-The controller took this list from `rmap review start`. It holds the blocking findings of the latest design review of each earlier head.
+The controller took this list from `rmap review start`. It holds the blocking findings of the latest design review of each earlier head, and leaves out the findings of a design review the manager dismissed.
 
 {{design-findings}}
 
