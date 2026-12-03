@@ -1,28 +1,21 @@
 (module
   "Defines deffactory, the form a factory file holds.")
 
-(use code bool-not empty? fail first keyword-name keyword?
-          list list? rest string symbol symbol-name symbol?
-          value-eq)
-
-(use controller/runner/runner known-runner-name?
-                              known-runners-text runner)
+(use code empty? fail first keyword? list? rest string
+          symbol symbol-name)
 
 (use factory/json factory->json)
-
-(use factory/keys after-key key-present? key-value
-                  member-name?)
-
+(use factory/keys after-key)
 (use factory/roles roles)
-(use factory/types ->factory merge-method)
+(use factory/roles-form check-roles-form roles-clauses)
+
+(use factory/settings check-setting merge-setting
+                      runner-setting setting)
+
+(use factory/types ->factory)
 (use prelude/macros header-shape template)
 
 (export deffactory)
-
-(def setting-names
-  (list "roadmap" "max-active" "merge" "runner"))
-
-(def retired-limit-key "design-review-limit")
 
 (defmacro deffactory (name parts ...)
   "Defines `factory-value` and `factory-json` from a factory definition, as in
@@ -40,11 +33,9 @@
                              :name (str (unquote (symbol-name name)))
                              :roadmap (str (unquote (setting parts "roadmap")))
                              :max-active (unquote (setting parts "max-active"))
-                             :merge (unquote (checked-merge-symbol
-                                               (setting parts "merge")))
-                             :roles (unquote (roles-form parts))
-                             :runner (unquote (checked-runner-symbol
-                                                (setting parts "runner")))))
+                             :merge (unquote (merge-setting parts))
+                             :roles (roles (splice (roles-clauses parts)))
+                             :runner (unquote (runner-setting parts))))
                 (defn (unquote (symbol name "factory-json")) ()
                   (factory->json (unquote (symbol name "factory-value"))))))))
 
@@ -55,165 +46,14 @@
      (check-setting parts)
      (check-parts (after-key parts)))
     ((list? (first parts))
-     (check-roles-list (first parts) (rest parts))
+     (check-roles-form (first parts) (rest parts))
      (check-parts (rest parts)))
     (else (unknown-atom (first parts)))))
-
-(defn check-setting (parts)
-  (let (key (keyword-name (first parts)))
-    (check-known-setting (first parts) key)
-    (check-repeated-setting (first parts) key (after-key parts))))
-
-(defn check-known-setting (form key)
-  (cond
-    ((known-setting? key) (do))
-    ((value-eq key retired-limit-key) (retired-limit form))
-    ((value-eq key "manager") (moved-manager-setting form))
-    (else (unknown-setting form key))))
-
-(defn retired-limit (form)
-  (fail "deffactory does not know `:design-review-limit`; the design-reviewer role sets `:max-rounds`"
-    form
-    "remove `:design-review-limit`, and write `:max-rounds` in the design-reviewer role"))
-
-(defn moved-manager-setting (form)
-  (fail "deffactory no longer takes `:manager`; the manager role names the manager session with `:session`"
-    form
-    "move the name into the manager role, as `(roles (manager :agent ... :session \"name\") ...)`"))
-
-(defn known-setting? (key) (member-name? setting-names key))
-
-(defn unknown-setting (form key)
-  (fail (string "deffactory does not know `:" key
-                "`; write `:roadmap`, `:max-active`, `:merge` or `:runner`")
-    form
-    (string "remove `:" key "`, or correct its spelling")))
-
-(defn check-repeated-setting (form key parts)
-  (if (key-present? parts key)
-    (repeated-setting form key)
-    (do)))
-
-(defn repeated-setting (form key)
-  (fail (string "deffactory writes `:" key "` twice")
-    form
-    (string "keep one `:" key "` setting")))
-
-(defn check-roles-list (form later-parts)
-  (if (named? form "roles")
-    (do
-      (check-manager-role form)
-      (check-no-later-roles later-parts))
-    (unknown-list form)))
-
-(defn check-manager-role (form)
-  (if (manager-clause-present? (rest form))
-    (do)
-    (missing-manager-role form)))
-
-(defn manager-clause-present? (clauses)
-  (cond
-    ((empty? clauses) false)
-    ((manager-clause? (first clauses)) true)
-    (else (manager-clause-present? (rest clauses)))))
-
-(defn manager-clause? (clause)
-  (and (list? clause) (named? clause "manager")))
-
-(defn missing-manager-role (form)
-  (fail "deffactory needs a `manager` role"
-    form
-    "write `(manager :agent ... :session \"name\")` in the `roles` form"))
-
-(defn check-no-later-roles (parts)
-  (cond
-    ((empty? parts) (do))
-    ((roles-list? (first parts)) (repeated-roles (first parts)))
-    (else (check-no-later-roles (rest parts)))))
-
-(defn roles-list? (part)
-  (and (list? part) (named? part "roles")))
-
-(defn repeated-roles (form)
-  (fail "deffactory writes `roles` twice"
-    form "keep one `(roles ...)` form in the factory"))
-
-(defn unknown-list (form)
-  (fail (unknown-list-message form)
-    form
-    "write `(roles (worker ...) (reviewer ...))` beside the settings"))
-
-(defn unknown-list-message (form)
-  (if (empty? form)
-    "deffactory takes only a `roles` form beside its settings, not an empty list"
-    (string "deffactory takes only a `roles` form beside its settings, not `"
-            (first form)
-            "`")))
 
 (defn unknown-atom (form)
   (fail (string "deffactory takes only a `:key value` setting here, not `"
                 form "`")
     form
     "write a setting as `:key value`, or remove the form"))
-
-(defn setting (parts key)
-  (let (found (key-value parts key))
-    (if (empty? found)
-      (missing-setting parts key)
-      (first found))))
-
-(defn missing-setting (parts key)
-  (fail (string "deffactory needs `:" key "`")
-    parts
-    (string "write `:" key " value` after the factory name")))
-
-(defn roles-form (parts)
-  (cond
-    ((empty? parts) (missing-roles parts))
-    ((keyword? (first parts)) (roles-form (after-key parts)))
-    ((list? (first parts)) (role-vector-form (first parts)))
-    (else (roles-form (rest parts)))))
-
-(defn missing-roles (parts)
-  (fail "deffactory needs a `roles` form"
-    parts
-    "write `(roles (worker ...) (reviewer ...))` after the settings"))
-
-(defn role-vector-form (form)
-  (if (named? form "roles")
-    (template (roles (splice (rest form))))
-    (fail "deffactory needs a `roles` form"
-      form
-      "write `(roles (worker ...) (reviewer ...))` after the settings")))
-
-(defn named? (form word)
-  (and (bool-not (empty? form))
-       (symbol? (first form))
-       (value-eq (symbol-name (first form)) word)))
-
-(defn checked-merge-symbol (merge)
-  (cond
-    ((bool-not (symbol? merge)) (unknown-merge merge))
-    ((value-eq (symbol-name merge) "gh-direct")
-     (symbol (quote merge-method) "merge-method/gh-direct"))
-    (else (unknown-merge merge))))
-
-(defn unknown-merge (merge)
-  (fail (string "deffactory needs `:merge` set to `gh-direct`, not `"
-                merge "`")
-    merge "write `gh-direct` after `:merge`"))
-
-(defn checked-runner-symbol (runner)
-  (cond
-    ((bool-not (symbol? runner)) (unknown-runner runner))
-    ((known-runner-name? (symbol-name runner))
-     (symbol (quote runner) "runner/" (symbol-name runner)))
-    (else (unknown-runner runner))))
-
-(defn unknown-runner (runner)
-  (fail (string "deffactory needs `:runner` set to "
-                known-runners-text)
-    runner
-    (string "write " known-runners-text " after `:runner`")))
 
 (header-shape (deffactory name))
