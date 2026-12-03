@@ -2,7 +2,15 @@
 
 (use controller/design-review/design-findings design-review-findings
                                               finding-kind
-                                              finding-place)
+                                              finding-place
+                                              review-standing)
+
+(use support/factories/rmap-items an-item-show-document
+                                  item-show->json)
+
+(use support/factories/rmap-pull-requests a-finding-document
+                                          a-pull-request-document
+                                          a-review-document)
 
 (use controller/design-review/design-review-records parse-earlier-reviews
                                                     parse-pull-request-reviews)
@@ -24,7 +32,8 @@
 
 (defn review-with-finding (finding)
   (str "{\"earlier_reviews\":[{\"kind\":\"design\",\"reviewer\":\"d\",\"head\":\"h\","
-       "\"findings\":[" finding "]}]}"))
+       "\"dismissed_at\":null,\"findings\":[" finding
+       "]}]}"))
 
 (type reviewers
   (fn ((ref (vec design-review-findings)))
@@ -33,6 +42,29 @@
 (defn reviewers (reviews)
   (collect (map reviews
              (fn (review) (clone (:reviewer review))))))
+
+(type standings
+  (fn ((ref (vec design-review-findings)))
+    (vec review-standing)))
+
+(defn standings (reviews)
+  (collect (map reviews
+             (fn (review) (:standing review)))))
+
+(defn item-show-with-design-review (review)
+  (item-show->json (assoc (an-item-show-document)
+                          :pull-request (some (assoc (a-pull-request-document)
+                                                     :reviews (vec review))))))
+
+(defn design-review-document (dismissed-at)
+  (assoc (a-review-document)
+         :kind (str "design")
+         :verdict (str "changes")
+         :dismissed-at dismissed-at
+         :findings (vec (assoc (a-finding-document)
+                               :kind (str "blocking")
+                               :text (str
+                                       "Split the parser from the printer.")))))
 
 (deftest reads-only-the-design-reviews-of-review-start
   (let (reviews (unwrap-ok (earlier-reviews-of
@@ -70,6 +102,35 @@
   (let (reviews (unwrap-ok (parse-pull-request-reviews (ref (fixture-document "design-review/live-repeat-design-review-item.json")))))
     (assert (= (reviewers (ref reviews))
                (vec (str "design-r-aaaaaaa"))))))
+
+(deftest reads-a-dismissed-design-review-of-an-item-show
+  (let (text (item-show-with-design-review (design-review-document (some (str "2026-11-30T19:30:00.000Z"))))
+        reviews (unwrap-ok (parse-pull-request-reviews
+                             (ref (unwrap-ok (parse-json (as-str text)))))))
+    (assert (= (standings (ref reviews))
+               (vec review-standing/dismissed)))))
+
+(deftest reads-a-design-review-without-dismissal-as-standing
+  (let (text (item-show-with-design-review (design-review-document none))
+        reviews (unwrap-ok (parse-pull-request-reviews
+                             (ref (unwrap-ok (parse-json (as-str text)))))))
+    (assert (= (standings (ref reviews))
+               (vec review-standing/standing)))))
+
+(deftest reads-a-dismissed-design-review-of-review-start
+  (let (reviews (unwrap-ok (earlier-reviews-of "design-review/review-start-dismissed-design.json")))
+    (assert (= (standings (ref reviews))
+               (vec review-standing/dismissed)))))
+
+(deftest reads-a-design-review-of-review-start-as-standing
+  (let (reviews (unwrap-ok (earlier-reviews-of
+                             "design-review/review-start-repeat-design.json")))
+    (assert (= (standings (ref reviews))
+               (vec review-standing/standing)))))
+
+(deftest rejects-a-dismissal-time-that-is-not-text
+  (assert (= (earlier-reviews-in (str "{\"earlier_reviews\":[{\"kind\":\"design\",\"reviewer\":\"d\",\"head\":\"h\",\"dismissed_at\":3,\"findings\":[]}]}"))
+             (err (review-records-error/field (field-error/non-text-field (str "earlier_reviews[0].dismissed_at")))))))
 
 (deftest rejects-review-start-without-earlier-reviews
   (assert (= (earlier-reviews-in (str "{\"earlier_reviews\":{}}"))
