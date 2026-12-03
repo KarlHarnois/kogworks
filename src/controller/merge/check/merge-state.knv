@@ -1,24 +1,15 @@
 (module
   "Reads a pull request's merge state from GitHub.")
 
-(use controller/rmap/fields field-error->message
-                            required-text)
-
-(use controller/rmap/json json-error->message parse-json)
 (use controller/merge/merge-commands merge-state-view-command)
-(use controller/merge/check/merge-readiness text->merge-readiness)
+(use controller/merge/check/merge-state-record text->merge-state)
+(use controller/failure/merge-failure invalid-output)
 (use controller/outage/outage-failure lasting-failure)
 
 (use controller/outage/github-command execute-github
                                       github-failure)
 
-(use controller/merge/check/merge-state-record ->merge-state
-                                               mergeable
-                                               pr-state)
-
-(use controller/merge/check/pr-checks pr-checks)
 (use controller/process successful?)
-(use controller/failure/merge-failure invalid-output)
 
 (export read-merge-state)
 
@@ -26,62 +17,12 @@
   (let (command (merge-state-view-command (:pull-request target))
         outcome (execute-github repo command))
     (if (successful? outcome)
-      (map-err (parse-merge-state item command (:stdout outcome))
-               lasting-failure)
+      (map-err (text->merge-state (:stdout outcome))
+        (fn (reason)
+          (lasting-failure (invalid-merge-state-output item command reason))))
       (err (github-failure item command outcome)))))
-
-(defn parse-merge-state (item command text)
-  (match (parse-json (as-str text))
-    ((ok document)
-     (map-err (merge-state-fields document)
-       (fn (reason)
-         (invalid-merge-state-output item command reason))))
-    ((err failure)
-     (err (invalid-merge-state-output item command
-                                      (json-error->message failure))))))
-
-(defn merge-state-fields (document)
-  (let-try (state (state-text document "state")
-            head (state-text document "headRefOid")
-            status (state-text document "mergeStateStatus")
-            mergeable-text (state-text document "mergeable")
-            mergeable (mergeable-of mergeable-text)
-            base (state-text document "baseRefName")
-            pr-state (pr-state-of state (text->merge-readiness (as-str status)))
-            checks (pr-checks (ref document)))
-    (ok (->merge-state :state pr-state
-                       :head head
-                       :mergeable mergeable
-                       :base base
-                       :checks checks))))
-
-(defn state-text (document key)
-  (map-err (required-text document key key)
-           field-error->message))
-
-(defn pr-state-of (text readiness)
-  (ok-or (text->pr-state (as-str text) readiness)
-         (str "unknown pull request state `" text "`")))
-
-(defn mergeable-of (text)
-  (ok-or (text->mergeable (as-str text))
-         (str "unknown mergeable state `" text "`")))
-
-(defn text->mergeable (text)
-  (cond
-    ((= text "MERGEABLE") (some mergeable/clean))
-    ((= text "CONFLICTING") (some mergeable/conflicting))
-    ((= text "UNKNOWN") (some mergeable/unknown))
-    (else none)))
 
 (defn invalid-merge-state-output (item command reason)
   (invalid-output item command
                   (str "invalid merge state JSON")
                   reason))
-
-(defn text->pr-state (text readiness)
-  (cond
-    ((= text "OPEN") (some (pr-state/open readiness)))
-    ((= text "MERGED") (some pr-state/merged))
-    ((= text "CLOSED") (some pr-state/closed))
-    (else none)))
