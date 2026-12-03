@@ -7,30 +7,35 @@
 (use controller/failure/failure controller-error)
 (use controller/rmap/json json-error->message parse-json)
 (use controller/merge/merge-commands show-command)
-(use controller/failure/rmap-error rmap-error-of)
-(use controller/process/outcome command-detail successful?)
-(use controller/process execute)
+(use controller/rmap/program/rmap-program run-rmap)
+
+(use controller/failure/action-failure ->failed-action
+                                       rmap-failure->action-failure)
+
+(use controller/rmap/program/rmap-command rmap-command->label)
 
 (export read-item)
 
 (defn read-item (repo action item read)
   (let (command (show-command item))
-    (let (outcome (execute repo (clone command)))
-      (if (successful? outcome)
-        (map-err (then-ok (map-err (parse-json (as-str (:stdout outcome)))
-                                   json-error->message)
-                          (fn (document) (read (ref document))))
-                 (fn (reason)
-                   (item-failure action item
-                                 (:label command)
-                                 0
-                                 (str "invalid item JSON: " reason)
-                                 none)))
-        (err (item-failure action item
-                           (:label command)
-                           (:code outcome)
-                           (command-detail outcome)
-                           (rmap-error-of outcome)))))))
+    (match (run-rmap repo (ref command))
+      ((ok text)
+       (map-err (then-ok (map-err (parse-json (as-str text))
+                                  json-error->message)
+                         (fn (document) (read (ref document))))
+                (fn (reason)
+                  (item-failure action item
+                                (rmap-command->label command)
+                                0
+                                (str "invalid item JSON: " reason)
+                                none))))
+      ((err failure)
+       (err (controller-error/command-failed
+              (rmap-failure->action-failure
+                (ref failure)
+                (->failed-action :effect command-effect/no-ledger-change
+                                 :action (str action)
+                                 :item (some (clone item))))))))))
 
 (defn item-failure (action item label code detail rmap-error)
   (controller-error/command-failed (->action-failure
