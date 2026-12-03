@@ -16,12 +16,11 @@
 
 (use controller/item/detail/item-detail item-detail)
 (use controller/review/review-mode review-mode)
+(use controller/review/review start-review)
+(use controller/review/review-detail read-review-detail)
 
-(use controller/review/review show-item
-                              start-review-with-detail
-                              start-review-with-seat)
-
-(use controller/review/reviewer/reviewer-seat design-seat)
+(use controller/review/reviewer/reviewer-seat design-seat
+                                              reviewer-seat)
 
 (use controller/review/review-gate check-review-gate
                                    review-gate)
@@ -35,34 +34,36 @@
                                      held-progress
                                      pass-outcome)
 
-(use controller/review/review-progress review-report
-                                       start-review-report)
+(use controller/review/review-progress review-report)
+(use files/file-access file-access)
 
 (export carry-or-review gated-review-report review-start)
 
 (defenum review-start
   (review item-detail)
-  verify
+  (verify item-detail)
   (design item-detail))
 
 (type carry-or-review
-  (fn ((ref str)
+  (fn ((ref file-access)
+       (ref str)
        (ref factory-config)
        (option manager-contact)
        (ref merge-settings)
        (ref item-action))
     (result action-progress failure-report)))
 
-(defn carry-or-review (repo config manager merge-wait action)
-  (match (show-item repo review-mode/review (:item action))
+(defn carry-or-review (files repo config manager merge-wait action)
+  (match (read-review-detail repo review-mode/review (:item action))
     ((ok detail)
-     (carry-or-review-detail repo config manager merge-wait
-                             action detail))
+     (carry-or-review-detail files repo config manager
+                             merge-wait action detail))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))))
 
 (type gated-review-report
-  (fn ((ref str)
+  (fn ((ref file-access)
+       (ref str)
        (ref factory-config)
        (option manager-contact)
        (ref merge-settings)
@@ -70,19 +71,20 @@
        review-start)
     (result action-progress failure-report)))
 
-(defn gated-review-report (repo config manager merge-wait action start)
+(defn gated-review-report (files repo config manager merge-wait action start)
   (match (check-review-gate repo
                             (:runner config)
                             merge-wait
                             (:item action))
     ((ok gated)
-     (gated-review-progress repo config manager action start
-                            gated))
+     (gated-review-progress files repo config manager action
+                            start gated))
     ((err failure)
      (err (->failure-report :manager manager :error failure)))))
 
 (type carry-or-review-detail
-  (fn ((ref str)
+  (fn ((ref file-access)
+       (ref str)
        (ref factory-config)
        (option manager-contact)
        (ref merge-settings)
@@ -90,17 +92,20 @@
        item-detail)
     (result action-progress failure-report)))
 
-(defn carry-or-review-detail (repo config manager merge-wait action detail)
+(defn carry-or-review-detail (files repo config manager
+                                    merge-wait action
+                                    detail)
   (match (carry-approval repo (:item action) (ref detail))
     (carry-outcome/carried (ok (carried-progress)))
     (carry-outcome/not-carried (gated-review-report
-                                 repo config manager
+                                 files repo config manager
                                  merge-wait action
                                  (review-start/review detail)))))
 
-(defn gated-review-progress (repo config manager action start gated)
+(defn gated-review-progress (files repo config manager action start gated)
   (match (:gate gated)
-    (review-gate/open (start-gated-review repo config manager action start))
+    (review-gate/open
+      (start-gated-review files repo config manager action start))
     ((review-gate/conflicted resolution)
      (ok (conflict-progress (:item action)
                             (:target gated)
@@ -116,26 +121,29 @@
                      :last-line last-line/silent
                      :start-notes (vec)))
 
-(defn start-gated-review (repo config manager action start)
-  (match start
-    ((review-start/review detail)
-     (review-report manager action
-                    (start-review-with-detail repo config
-                                              (:item action)
-                                              review-mode/review
-                                              detail)
-                    review-mode/review))
-    (review-start/verify (start-review-report repo config
-                                              manager action
-                                              review-mode/verify))
-    ((review-start/design detail)
-     (design-start-report repo config manager action detail))))
+(defn start-gated-review (files repo config manager action start)
+  (seat-review-report files repo config manager action
+                      (start-seat config start)
+                      (start-detail start)))
 
-(defn design-start-report (repo config manager action detail)
-  (let (seat (design-seat config))
-    (review-report manager action
-                   (start-review-with-seat repo config
-                                           (:item action)
-                                           (ref seat)
-                                           (ref detail))
-                   (clone (:review-mode seat)))))
+(defn start-seat (config start)
+  (match start
+    ((review-start/review _)
+     (reviewer-seat config review-mode/review))
+    ((review-start/verify _)
+     (reviewer-seat config review-mode/verify))
+    ((review-start/design _) (design-seat config))))
+
+(defn start-detail (start)
+  (match start
+    ((review-start/review detail) detail)
+    ((review-start/verify detail) detail)
+    ((review-start/design detail) detail)))
+
+(defn seat-review-report (files repo config manager action seat detail)
+  (review-report manager action
+                 (start-review files repo config
+                               (:item action)
+                               (ref seat)
+                               (ref detail))
+                 (clone (:review-mode seat))))
