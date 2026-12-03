@@ -1,5 +1,5 @@
 (module
-  "Plans what the controller does with the failures of one pass: which one-build merge failures keep it running under the run's limit, which GitHub outages wait within the network patience and which of them start to retry, and which failure stops it.")
+  "Plans what the controller does with the failures of one pass: which one-build merge failures keep it running under the run's limit, which GitHub outages wait within the network patience and which of them start to retry, which stale actions the manager hears of, and which failure stops it.")
 
 (use controller/failure/failure controller-error)
 (use controller/merge/build-merge-error build-merge-error)
@@ -12,6 +12,10 @@
 
 (use controller/pass/pass-failures pass-failures pass-stop)
 
+(use controller/failure/skip/stale-memory stale-memory
+                                          stale-notice
+                                          watch-stale-actions)
+
 (export ->failure-tally failure-plan failure-tally
         plan-failures stopping-failure)
 
@@ -21,13 +25,16 @@
   :stop-failure (option controller-error)
   :counted int
   :outages outage-memory
-  :retrying (vec outage-retry))
+  :retrying (vec outage-retry)
+  :stale-memory stale-memory
+  :stale-notices (vec stale-notice))
 
 (defstruct failure-tally
   :counted int
   :limit int
   :outages outage-memory
-  :clock outage-clock)
+  :clock outage-clock
+  :stale-memory stale-memory)
 
 (type plan-failures
   (fn ((ref failure-tally) (ref pass-failures))
@@ -36,14 +43,19 @@
 (defn plan-failures (tally failures)
   (let (verdict (watch-outages (:outages tally)
                                (:clock tally)
-                               (:github-outages (:waiting-failures failures))))
+                               (:github-outages (:waiting-failures failures)))
+        stale (watch-stale-actions (:stale-memory tally)
+                                   (:stale-refusals (:waiting-failures
+                                                      failures))))
     (-> (:held (:waiting-failures failures))
         (reduce (->failure-plan :kept (vec)
                                 :later (vec)
                                 :stop-failure none
                                 :counted (:counted tally)
                                 :outages (clone (:remembered verdict))
-                                :retrying (clone (:retrying verdict)))
+                                :retrying (clone (:retrying verdict))
+                                :stale-memory (clone (:remembered stale))
+                                :stale-notices (clone (:notices stale)))
                 (fn (plan cause)
                   (plan-held plan (:limit tally) cause)))
         (with-pass-stop (clone (:stopping failures)))

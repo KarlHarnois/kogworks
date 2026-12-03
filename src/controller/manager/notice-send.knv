@@ -1,0 +1,67 @@
+(module
+  "Sends a notice about an item to the manager session, then records it with rmap item notify, and names the outcome.")
+
+(use controller/manager/notice-outcome notice-outcome)
+
+(use controller/process/outcome command-detail outcome
+                                successful?)
+
+(use controller/process execute)
+
+(use controller/rmap/program/rmap-access rmap-access
+                                         run-rmap)
+
+(use controller/rmap/program/rmap-failure rmap-failure->text)
+(use controller/rmap/notify-command item-notify-command)
+
+(use controller/runner/runner ->send-request runner
+                              send-command-for)
+
+(export ->item-notice item-notice send-item-notice)
+
+(defstruct item-notice
+  :repo string
+  :rmap rmap-access
+  :runner runner
+  :manager string
+  :item string
+  :kind string
+  :message string)
+
+(type send-item-notice
+  (fn ((ref item-notice)) notice-outcome))
+
+(defn send-item-notice (notice)
+  (let (sent (send-message notice))
+    (if (successful? sent)
+      (record-notice notice)
+      (notice-outcome/unsent (send-failure-reason sent)))))
+
+(type send-message
+  (fn ((ref item-notice)) outcome))
+
+(defn send-message (notice)
+  (let (request (->send-request :session (clone (:manager notice))
+                                :message (clone (:message notice))))
+    (execute (as-str (:repo notice))
+             (send-command-for (:runner notice) request))))
+
+(defn send-failure-reason (outcome)
+  (let (detail (command-detail outcome))
+    (if (empty? detail)
+      (str "exit code " (:code outcome))
+      detail)))
+
+(type record-notice
+  (fn ((ref item-notice)) notice-outcome))
+
+(defn record-notice (notice)
+  (let (command (item-notify-command (:item notice)
+                                     (:manager notice)
+                                     (as-str (:kind notice))))
+    (match (run-rmap (:rmap notice)
+                     (as-str (:repo notice))
+                     (ref command))
+      ((ok _) notice-outcome/recorded)
+      ((err failure)
+       (notice-outcome/unrecorded (rmap-failure->text (ref failure)))))))

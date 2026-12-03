@@ -1,0 +1,96 @@
+(use support/factories/failures a-stale-action
+                                a-stale-action-notice
+                                a-stale-refusal
+                                an-action-failure)
+
+(use controller/failure/action-failure command-effect)
+(use controller/failure/failure controller-error)
+(use controller/failure/rmap-error rmap-error)
+(use controller/failure/skip/stale-code stale-code)
+
+(use controller/failure/skip/stale-action stale-action->notice
+                                          stale-action-of
+                                          stale-refusal-in)
+
+(use controller/rmap/action-kind action-kind)
+(use controller/rmap/json parse-json)
+(use controller/rmap/next-line parse-next-response)
+
+(def notified-at-in-fixture 1796267375)
+
+(def dismissed-command
+  "rmap review start rm-fe10 --session design-rm-fe10-0e36d91 --kind design")
+
+(defn dismissed-failure ()
+  (assoc (an-action-failure)
+         :effect command-effect/ledger-change
+         :action (str "review")
+         :item (some (str "rm-fe10"))
+         :command (str dismissed-command)
+         :code 1
+         :rmap-error (some (rmap-error/ledger-moved
+                             stale-code/reviewer-dismissed))))
+
+(defn dismissed-action ()
+  (assoc (a-stale-action)
+         :action (str "review")
+         :item (str "rm-fe10")
+         :command (str dismissed-command)
+         :code stale-code/reviewer-dismissed))
+
+(defn fixture-lines (name)
+  (unwrap-ok (parse-next-response (ref (unwrap-ok (parse-json (as-str (fixture-text
+                                                                        name))))))))
+
+(defn fixture-text (name)
+  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/refusal/dismissed/"
+                                 name)))))
+
+(deftest reads-the-stale-action-of-a-dismissed-reviewer
+  (assert (= (stale-action-of (ref (controller-error/command-failed (dismissed-failure))))
+             (some (dismissed-action)))))
+
+(deftest reads-the-stale-action-notice-that-rmap-next-lists-for-the-item
+  (assert (= (stale-refusal-in (ref (fixture-lines "next-notified.json"))
+                               (ref (dismissed-action)))
+             (some (assoc (a-stale-refusal)
+                          :stale (dismissed-action)
+                          :title (str "Start a review")
+                          :notice (some
+                                    (assoc
+                                      (a-stale-action-notice)
+                                      :kind (action-kind/other (str "stale-action"))
+                                      :count 1
+                                      :notified-at notified-at-in-fixture)))))))
+
+(deftest reads-no-notice-when-rmap-next-lists-none
+  (assert (= (stale-refusal-in (ref (fixture-lines "next-review.json"))
+                               (ref (dismissed-action)))
+             (some (assoc (a-stale-refusal)
+                          :stale (dismissed-action)
+                          :title (str "Start a review")
+                          :notice none)))))
+
+(deftest reads-no-refusal-when-rmap-next-lists-no-line-for-the-item
+  (assert (= (stale-refusal-in (ref (fixture-lines "next-review.json"))
+                               (ref (assoc (dismissed-action)
+                                           :item (str "rm-0002"))))
+             none)))
+
+(deftest reads-no-stale-action-without-an-item
+  (assert (= (stale-action-of (ref (controller-error/command-failed
+                                     (assoc (dismissed-failure) :item none))))
+             none)))
+
+(deftest reads-no-stale-action-from-another-refusal
+  (assert (= (stale-action-of (ref (controller-error/command-failed
+                                     (assoc (dismissed-failure)
+                                            :rmap-error (some (rmap-error/refused
+                                                                (str "session-busy")))))))
+             none)))
+
+(deftest names-the-code-and-the-passes-in-the-notice
+  (assert (= (stale-action->notice (ref (assoc (dismissed-action)
+                                               :command (str "rmap review start rm-fe10")))
+                                   3)
+             (str "review: rm-fe10: rmap refused `rmap review start rm-fe10` with reviewer-dismissed on 3 passes in a row; the controller keeps running and skips the action on each pass until rmap next lists another one"))))
