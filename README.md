@@ -44,14 +44,15 @@ Run a software factory from a roadmap
 Usage: kogworks [OPTIONS] <COMMAND>
 
 Commands:
-  controller  Run the factory loop for a repository
-  synth       Write factory.json from factory.knv and print what changed
-  check       Check factory.knv and factory.json
-  apply       Set the roadmap's max active from the factory
-  status      Print the roadmap's progress on one screen
-  brief       Print the brief of a session
-  help        Print the help of a command
+  controller     Run the factory loop for a repository
+  synth          Write factory.json from factory.knv and print what changed
+  check          Check factory.knv and factory.json
+  apply          Set the roadmap's max active from the factory
+  status         Print the roadmap's progress on one screen
+  brief          Print the brief of a session
+  help           Print the help of a command
 
 Options:
-  -h, --help  Print help
+  -h, --help     Print help
+  -V, --version  Print version
 ```
