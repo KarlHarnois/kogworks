@@ -32,7 +32,7 @@ A repository describes its factory in `.kogworks/factory.knv`:
                           :max-rounds 3)))
 ```
 
-Run `kogworks synth .kogworks` to evaluate the factory and write the resolved settings to `.kogworks/factory.json`.
+Run `kogworks synth` to evaluate the factory and write the resolved settings to `.kogworks/factory.json`.
 
 Run `kogworks controller` from the repository root to start the controller loop.
 
