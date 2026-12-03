@@ -1,3 +1,5 @@
+(use support/factories/event-ids an-event-id)
+
 (use support/factories/log-items a-log-item
                                  a-roadmap-progress
                                  a-running-state
@@ -11,7 +13,8 @@
                                    an-event-document
                                    rmap-value)
 
-(use controller/event/lifecycle-change closed-status
+(use controller/event/lifecycle-change advanced-status
+                                       closed-status
                                        lifecycle-change)
 
 (use controller/log/item/log-progress advance-progress
@@ -32,10 +35,14 @@
 (defn a-progress-of (items)
   (assoc (a-roadmap-progress) :items items))
 
-(defn running-record (id status)
+(defn running-record (id status started)
   (assoc (an-item-progress)
          :id (str id)
-         :running (some (assoc (a-running-state) :status status :since none))))
+         :running (some (assoc (a-running-state)
+                               :status status
+                               :since none
+                               :started (assoc (an-event-id)
+                                               :number started)))))
 
 (defn item-event-of (change item)
   (assoc (an-item-event)
@@ -113,20 +120,20 @@
     (assert (= (:merged progress) 0))))
 
 (deftest a-merged-close-counts-once-and-clears-the-running-item
-  (let (next (advance-progress (a-progress-of (vec (running-record
-                                                     "rm-0001"
-                                                     running-status/merging)))
-                               (ref (item-event-of (lifecycle-change/closed
-                                                     closed-status/merged)
-                                                   (build-item merge-approval/not-approved)))))
+  (let (next (advance-progress
+               (a-progress-of
+                 (vec (running-record "rm-0001" running-status/merging 1)))
+               (ref (item-event-of (lifecycle-change/closed
+                                     closed-status/merged)
+                                   (build-item merge-approval/not-approved)))))
     (assert (= (:merged next) 1))
     (assert (= (:accepted next) 0))
     (assert (empty? (running-items-at (ref next) 0)))))
 
 (deftest an-accepted-close-counts-once-and-clears-the-running-item
   (let (next (advance-progress
-               (a-progress-of (vec (running-record "rm-0002"
-                                                   running-status/reported)))
+               (a-progress-of
+                 (vec (running-record "rm-0002" running-status/reported 1)))
                (ref (item-event-of
                       (lifecycle-change/closed closed-status/accepted)
                       (assoc (build-item merge-approval/not-approved)
@@ -153,11 +160,14 @@
                                   (ref (str "rm-0001")))
                (some running-status/verifying)))))
 
-(deftest an-item-that-runs-again-lists-after-the-items-already-running
+(deftest lists-running-items-in-the-order-their-runs-started
   (let (progress (a-progress-of
                    (vec (assoc (an-item-progress) :id (str "rm-0001"))
-                        (running-record "rm-0002" running-status/building)))
-        next (advance-progress progress (ref (claimed-at 0))))
+                        (running-record "rm-0002" running-status/building 3)))
+        next (advance-progress progress
+                               (ref (assoc (claimed-at 0)
+                                           :id (assoc (an-event-id)
+                                                      :number 5)))))
     (assert (= (running-items-at (ref next) 0)
                (vec (assoc (a-running-item)
                            :id (str "rm-0002")
@@ -189,8 +199,8 @@
   (let (logged (a-progress-of (vec (assoc (an-item-progress)
                                           :id (str "rm-0001")
                                           :fixing-count 2)))
-        replayed (a-progress-of (vec (running-record "rm-0001"
-                                                     running-status/fixing)))
+        replayed (a-progress-of
+                   (vec (running-record "rm-0001" running-status/fixing 1)))
         joined (with-running-from logged (ref replayed)))
     (assert (= (running-status-at (ref joined)
                                   (ref (str "rm-0001")))
@@ -198,3 +208,17 @@
     (assert (= (:fixing-count (item-record (ref joined)
                                            (ref (str "rm-0001"))))
                2))))
+
+(deftest a-status-change-keeps-the-start-of-the-run
+  (let (progress (a-progress-of
+                   (vec (running-record "rm-0001" running-status/building 3)))
+        next (advance-progress progress
+                               (ref (assoc (item-event-of (lifecycle-change/advanced
+                                                            advanced-status/fixing)
+                                                          (build-item merge-approval/not-approved))
+                                           :id (assoc (an-event-id)
+                                                      :number 9)))))
+    (assert (= (map-some (clone (:running (item-record (ref next)
+                                                       (ref (str "rm-0001")))))
+                         (fn (state) (clone (:started state))))
+               (some (assoc (an-event-id) :number 3))))))
