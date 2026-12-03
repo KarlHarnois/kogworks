@@ -2,12 +2,14 @@
   "Counts, across passes, how many passes in a row rmap refused each action as stale, and names the actions whose count reaches the notice limit.")
 
 (use controller/failure/stale-action notice-record
-                                     stale-action)
+                                     stale-action
+                                     stale-action->notice
+                                     stale-refusal)
 
 (export ->stale-notice fresh-stale-memory stale-memory
         stale-memory-after-pass stale-notice
-        stale-notice-passes stale-verdict
-        watch-stale-actions)
+        stale-notice-message stale-notice-passes
+        stale-verdict watch-stale-actions)
 
 (def stale-notice-passes 3)
 
@@ -25,8 +27,15 @@
   :passes int)
 
 (defstruct stale-notice
-  :stale stale-action
+  :refusal stale-refusal
   :passes int)
+
+(type stale-notice-message
+  (fn ((ref stale-notice)) string))
+
+(defn stale-notice-message (notice)
+  (stale-action->notice (:stale (:refusal notice))
+                        (:passes notice)))
 
 (defn fresh-stale-memory ()
   (->stale-memory :earlier (vec) :current (vec)))
@@ -37,45 +46,46 @@
 
 (type watch-stale-actions
   (fn ((ref stale-memory)
-       (ref (vec stale-action)))
+       (ref (vec stale-refusal)))
     stale-verdict))
 
-(defn watch-stale-actions (memory actions)
-  (reduce actions
+(defn watch-stale-actions (memory refusals)
+  (reduce refusals
           (->stale-verdict :remembered (clone memory) :notices (vec))
           with-watched))
 
 (type with-watched
-  (fn (stale-verdict (ref stale-action)) stale-verdict))
+  (fn (stale-verdict (ref stale-refusal)) stale-verdict))
 
-(defn with-watched (verdict stale)
-  (match (passes-in (:current (:remembered verdict)) stale)
+(defn with-watched (verdict refusal)
+  (match (passes-in (:current (:remembered verdict))
+                    (:stale refusal))
     ((some _) verdict)
-    (none (with-new-pass verdict stale))))
+    (none (with-new-pass verdict refusal))))
 
 (type with-new-pass
-  (fn (stale-verdict (ref stale-action)) stale-verdict))
+  (fn (stale-verdict (ref stale-refusal)) stale-verdict))
 
-(defn with-new-pass (verdict stale)
+(defn with-new-pass (verdict refusal)
   (let (passes (inc (unwrap-or (passes-in (:earlier (:remembered verdict))
-                                          stale)
+                                          (:stale refusal))
                                0)))
     (assoc verdict
            :remembered (with-streak (clone (:remembered verdict))
-                                    (streak-of stale passes))
-           :notices (with-notice (clone (:notices verdict)) stale passes))))
+                                    (streak-of (:stale refusal) passes))
+           :notices (with-notice (clone (:notices verdict)) refusal passes))))
 
-(defn with-notice (notices stale passes)
-  (if (notice-due? stale passes)
+(defn with-notice (notices refusal passes)
+  (if (notice-due? refusal passes)
     (do
       (push! notices
-             (->stale-notice :stale (clone stale) :passes passes))
+             (->stale-notice :refusal (clone refusal) :passes passes))
       notices)
     notices))
 
-(defn notice-due? (stale passes)
+(defn notice-due? (refusal passes)
   (and (>= passes stale-notice-passes)
-       (= (:record stale) notice-record/unrecorded)))
+       (= (:record refusal) notice-record/unrecorded)))
 
 (defn streak-of (stale passes)
   (->stale-streak :action (clone (:action stale))

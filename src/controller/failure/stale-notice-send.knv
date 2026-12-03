@@ -1,58 +1,82 @@
 (module
-  "Tells the manager of each action that stayed stale for the notice limit, and records each notice it sent with rmap item notify --notice stale-action.")
+  "Tells the manager of each action that stayed stale for the notice limit, records each notice with rmap item notify --notice stale-action, and prints its outcome.")
 
 (use controller/failure/failure manager-contact)
-(use controller/failure/stale-action stale-action->notice)
-(use controller/failure/stale-memory stale-notice)
+(use controller/failure/stale-action stale-action)
+(use controller/failure/rmap-error stale-code->text)
+
+(use controller/failure/stale-memory stale-notice
+                                     stale-notice-message)
 
 (use controller/item/notice-kind notice-kind
                                  notice-kind->text)
 
-(use controller/process execute successful?)
-(use controller/rmap/notify-command item-notify-command)
-(use controller/runner/runner ->send-request)
-(use controller/runner/adapter/runner-command send-command-for)
+(use controller/log/item/item-printer print-delivery)
+(use controller/log/log sub-line)
+(use controller/log/log-mark last-line later-line)
+
+(use controller/manager/notice-outcome notice-outcome
+                                       notice-outcome-sub-lines)
+
+(use controller/manager/notice-send ->item-notice
+                                    send-item-notice)
 
 (export tell-stale-notices)
 
 (type tell-stale-notices
   (fn ((ref str)
+       (ref (option string))
        (ref (option manager-contact))
        (ref (vec stale-notice)))
-    unit))
+    last-line))
 
-(defn tell-stale-notices (repo manager notices)
+(defn tell-stale-notices (repo remote manager notices)
   (match manager
     ((some contact)
-     (for-each notices
-       (fn (notice) (tell-stale-notice repo contact notice))))
-    (none (do))))
+     (reduce notices last-line/silent
+       (fn (mark notice)
+         (later-line mark
+                     (tell-stale-notice repo remote contact notice)))))
+    (none last-line/silent)))
 
 (type tell-stale-notice
   (fn ((ref str)
+       (ref (option string))
        (ref manager-contact)
        (ref stale-notice))
-    unit))
+    last-line))
 
-(defn tell-stale-notice (repo contact notice)
-  (let (message (stale-action->notice (:stale notice) (:passes notice))
-        command (send-command-for (:runner contact)
-                                  (->send-request :session (clone (:session
-                                                                    contact))
-                                                  :message message)))
-    (if (successful? (ref (execute repo command)))
-      (record-stale-notice repo contact notice)
-      (do))))
+(defn tell-stale-notice (repo remote contact notice)
+  (let (refusal (:refusal notice)
+        outcome (send-item-notice (ref (->item-notice :repo (str repo)
+                                                      :runner (:runner contact)
+                                                      :manager (clone (:session contact))
+                                                      :item (clone (:item (:stale
+                                                                            refusal)))
+                                                      :kind (notice-kind->text notice-kind/stale-action)
+                                                      :message (stale-notice-message
+                                                                 notice)))))
+    (print-delivery remote
+                    (clone (:item (:stale refusal)))
+                    (clone (:title refusal))
+                    (stale-notice-sub-lines (:stale refusal)
+                                            (:passes notice)
+                                            (as-str (:session contact))
+                                            (ref outcome)))))
 
-(type record-stale-notice
-  (fn ((ref str)
-       (ref manager-contact)
-       (ref stale-notice))
-    unit))
+(type stale-notice-sub-lines
+  (fn ((ref stale-action)
+       int
+       (ref str)
+       (ref notice-outcome))
+    (vec sub-line)))
 
-(defn record-stale-notice (repo contact notice)
-  (let (_outcome (execute repo
-                          (item-notify-command (as-str (:item (:stale notice)))
-                                               (as-str (:session contact))
-                                               (as-str (notice-kind->text notice-kind/stale-action)))))
-    (do)))
+(defn stale-notice-sub-lines (stale passes manager outcome)
+  (let (lines (vec (sub-line/next (str (:action stale)
+                                       " · rmap refused it with "
+                                       (stale-code->text (:code stale))
+                                       " on " passes
+                                       " passes in a row"))))
+    (for-each (notice-outcome-sub-lines manager outcome)
+      (fn (line) (push! lines (clone line))))
+    lines))
