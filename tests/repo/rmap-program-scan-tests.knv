@@ -1,8 +1,117 @@
-(use support/source-scan modules-naming)
+(def rmap-program-forms
+  (rust "{{
+    fn form_end(text: &[u8], start: usize) -> usize {{
+      let mut depth = 0i64;
+      let mut index = start;
+      let mut in_string = false;
+      while index < text.len() {{
+        let byte = text[index];
+        if in_string {{
+          if byte == b'\\\\' {{ index += 1; }} else if byte == b'\"' {{ in_string = false; }}
+        }} else if byte == b'\"' {{
+          in_string = true;
+        }} else if byte == b'(' {{
+          depth += 1;
+        }} else if byte == b')' {{
+          depth -= 1;
+          if depth == 0 {{ return index + 1; }}
+        }}
+        index += 1;
+      }}
+      text.len()
+    }}
+    fn program_value(form: &str) -> String {{
+      match form.find(\":program\") {{
+        None => String::new(),
+        Some(found) => {{
+          let rest = form[found + 8..].trim_start();
+          let bytes = rest.as_bytes();
+          let end = if bytes.first() == Some(&b'(') {{ form_end(bytes, 0) }}
+            else {{ rest.find(|c: char| c.is_whitespace() || c == ')').unwrap_or(rest.len()) }};
+          rest[..end].to_string()
+        }}
+      }}
+    }}
+    let text: &str = {0};
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(\"(->command\") {{
+      let start = from + offset;
+      let end = form_end(bytes, start);
+      let form = &text[start..end];
+      if program_value(form).contains(\"rmap\") {{
+        found.push(form.to_string());
+      }}
+      from = start + 1;
+    }}
+    if text.contains(\"\\\"rmap\\\"\") {{
+      found.push(String::from(\"\\\"rmap\\\"\"));
+    }}
+    found
+  }}"
+    (fn ((ref str)) (vec string))))
+
+(def knave-sources
+  (rust "{{
+    fn walk(dir: &std::path::Path, out: &mut Vec<String>) {{
+      if let Ok(entries) = std::fs::read_dir(dir) {{
+        for entry in entries.flatten() {{
+          let path = entry.path();
+          if path.is_dir() {{
+            walk(&path, out);
+          }} else if path.extension().map(|ext| ext == \"knv\").unwrap_or(false) {{
+            out.push(path.to_string_lossy().into_owned());
+          }}
+        }}
+      }}
+    }}
+    let mut paths = Vec::new();
+    walk(std::path::Path::new({0}), &mut paths);
+    paths.sort();
+    paths
+  }}"
+    (fn ((ref str)) (vec string))))
+
+(def edge-path
+  "src/controller/rmap/program/rmap-program.knv")
+
+(defn offending-sources ()
+  (let (sources (knave-sources "src"))
+    (-> sources
+        (filter (fn (path)
+                  (and (not= (as-str path) edge-path)
+                       (runs-the-rmap-program? path))))
+        (map (fn (path) (clone path)))
+        (collect))))
+
+(defn runs-the-rmap-program? (path)
+  (let (text (unwrap-ok (slurp (as-str path))))
+    (not (empty? (rmap-program-forms (as-str text))))))
 
 (deftest only-the-rmap-edge-runs-the-rmap-program
-  (match (modules-naming (as-str (str "src"))
-                         (as-str (str "src/controller/rmap/program/rmap-program.knv"))
-                         (as-str (str ":program (str \"rmap\")")))
-    ((ok offenders) (assert (empty? offenders)))
-    ((err _) (assert false))))
+  (assert (= (offending-sources) (vec))))
+
+(deftest the-edge-is-the-module-that-runs-the-rmap-program
+  (assert (runs-the-rmap-program? (str edge-path))))
+
+(deftest finds-a-command-whose-program-is-the-rmap-text
+  (assert (= (len (rmap-program-forms "(->command :program (str \"rmap\") :args (vec) :label (str))"))
+             2)))
+
+(deftest finds-a-command-whose-program-is-written-another-way
+  (assert (= (rmap-program-forms "(->command :label (str) :args (vec)\n  :program   (str  rmap-program-name))")
+             (vec (str "(->command :label (str) :args (vec)\n  :program   (str  rmap-program-name))")))))
+
+(deftest finds-the-rmap-text-kept-in-a-name
+  (assert (= (rmap-program-forms
+               "(def program \"rmap\")\n(->command :program (str program))")
+             (vec (str "\"rmap\"")))))
+
+(deftest finds-the-rmap-text-in-a-command-of-another-program
+  (assert (= (rmap-program-forms "(->command :program (str \"gh\") :args (vec (str \"rmap log\")) :label (str \"rmap\"))")
+             (vec (str "\"rmap\"")))))
+
+(deftest leaves-a-label-that-names-rmap
+  (assert (= (rmap-program-forms "(->command :program (str \"gh\") :args (vec) :label (str \"rmap log\"))")
+             (vec))))
