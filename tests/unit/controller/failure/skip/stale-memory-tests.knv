@@ -1,7 +1,6 @@
 (use support/factories/failures a-stale-action
+                                a-stale-action-notice
                                 a-stale-refusal)
-
-(use controller/failure/skip/stale-action notice-record)
 
 (use controller/failure/skip/stale-memory ->stale-notice
                                           fresh-stale-memory
@@ -10,12 +9,25 @@
                                           stale-notice-passes
                                           watch-stale-actions)
 
-(type after-stale-passes (fn (int) stale-memory))
+(use controller/failure/skip/stale-action stale-refusal)
+
+(defn second-streak-after-notice ()
+  (after-passes (after-passes (after-stale-passes 3)
+                              (vec (quiet-pass)))
+                (refused-passes 2 (notified 1))))
 
 (defn after-stale-passes (count)
-  (reduce (collect (range 0 count)) (fresh-stale-memory)
-    (fn (memory _)
-      (stale-memory-after-pass (passes-of memory (vec (unrecorded)))))))
+  (after-passes (started)
+                (refused-passes count (unnotified))))
+
+(type after-passes
+  (fn (stale-memory (vec (vec stale-refusal)))
+    stale-memory))
+
+(defn after-passes (memory passes)
+  (reduce passes memory
+    (fn (remembered refusals)
+      (stale-memory-after-pass (passes-of remembered refusals)))))
 
 (defn passes-of (memory refusals)
   (clone (:remembered (watch-stale-actions (ref memory) (ref refusals)))))
@@ -23,45 +35,74 @@
 (defn notices-of (memory refusals)
   (clone (:notices (watch-stale-actions (ref memory) (ref refusals)))))
 
-(defn unrecorded ()
-  (assoc (a-stale-refusal) :record notice-record/unrecorded))
+(defn started ()
+  (stale-memory-after-pass (fresh-stale-memory)))
+
+(defn refused-passes (count refusal)
+  (collect (map (range 0 count)
+             (fn (_) (vec (clone refusal))))))
+
+(defn unnotified ()
+  (assoc (a-stale-refusal) :notice none))
+
+(defn notified (count)
+  (assoc (a-stale-refusal)
+         :notice (some (assoc (a-stale-action-notice) :count count))))
+
+(defn quiet-pass ()
+  (the (vec stale-refusal) (vec)))
 
 (deftest sends-no-notice-on-the-first-stale-pass
-  (assert (= (notices-of (fresh-stale-memory)
-                         (vec (unrecorded)))
+  (assert (= (notices-of (started)
+                         (vec (unnotified)))
              (vec))))
 
 (deftest sends-one-notice-on-the-third-stale-pass-in-a-row
   (assert (= stale-notice-passes 3))
   (assert (= (notices-of (after-stale-passes 2)
-                         (vec (unrecorded)))
-             (vec (->stale-notice :refusal (unrecorded) :passes 3)))))
+                         (vec (unnotified)))
+             (vec (->stale-notice :refusal (unnotified) :passes 3)))))
 
-(deftest sends-no-notice-once-rmap-holds-the-notice-record
+(deftest sends-no-notice-once-rmap-records-one-during-the-streak
   (assert (= (notices-of (after-stale-passes 3)
-                         (vec (assoc (a-stale-refusal)
-                                     :record notice-record/recorded)))
+                         (vec (notified 1)))
              (vec))))
 
 (deftest sends-the-notice-again-while-rmap-holds-no-record-of-it
   (assert (= (notices-of (after-stale-passes 3)
-                         (vec (unrecorded)))
-             (vec (->stale-notice :refusal (unrecorded) :passes 4)))))
+                         (vec (unnotified)))
+             (vec (->stale-notice :refusal (unnotified) :passes 4)))))
+
+(deftest counts-a-notice-from-before-a-restart-as-told
+  (let (resumed (after-passes (started)
+                              (refused-passes 2 (notified 1))))
+    (assert (= (notices-of resumed (vec (notified 1)))
+               (vec)))))
+
+(deftest tells-a-second-streak-on-an-item-with-an-earlier-notice
+  (let (second-streak (second-streak-after-notice))
+    (assert (= (notices-of second-streak (vec (notified 1)))
+               (vec (->stale-notice :refusal (notified 1) :passes 3))))))
+
+(deftest counts-a-notice-recorded-during-the-second-streak-as-told
+  (let (second-streak (second-streak-after-notice))
+    (assert (= (notices-of second-streak (vec (notified 2)))
+               (vec)))))
 
 (deftest starts-the-count-again-after-a-pass-without-the-stale-action
-  (let (gap (stale-memory-after-pass (stale-memory-after-pass (after-stale-passes
-                                                                2))))
-    (assert (= (notices-of gap (vec (unrecorded)))
+  (let (gap (after-passes (after-stale-passes 2)
+                          (vec (quiet-pass) (quiet-pass))))
+    (assert (= (notices-of gap (vec (unnotified)))
                (vec)))))
 
 (deftest counts-an-action-refused-twice-in-one-pass-once
   (assert (= (notices-of (after-stale-passes 2)
-                         (vec (unrecorded) (unrecorded)))
-             (vec (->stale-notice :refusal (unrecorded) :passes 3)))))
+                         (vec (unnotified) (unnotified)))
+             (vec (->stale-notice :refusal (unnotified) :passes 3)))))
 
 (deftest counts-each-item-on-its-own
   (assert (= (notices-of (after-stale-passes 2)
-                         (vec (assoc (unrecorded)
+                         (vec (assoc (unnotified)
                                      :stale (assoc (a-stale-action)
                                                    :item (str "rm-0002")))))
              (vec))))

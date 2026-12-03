@@ -1,10 +1,15 @@
 (module
-  "Counts, across passes, how many passes in a row rmap refused each action as stale, and names the actions whose count reaches the notice limit.")
+  "Counts, across passes, how many passes in a row rmap refused each action as stale, and names the actions whose count reaches the notice limit while rmap holds no stale-action notice recorded during the streak.")
 
-(use controller/failure/skip/stale-action notice-record
-                                          stale-action
-                                          stale-action->notice
+(use controller/rmap/line-notice line-notice)
+
+(use controller/failure/skip/stale-action stale-action->notice
                                           stale-refusal)
+
+(use controller/failure/skip/stale-streak stale-streak
+                                          streak-after
+                                          streak-for
+                                          told-in-streak?)
 
 (export ->stale-notice fresh-stale-memory stale-memory
         stale-memory-after-pass stale-notice
@@ -18,13 +23,14 @@
   :notices (vec stale-notice))
 
 (defstruct stale-memory
+  :moment pass-moment
   :earlier (vec stale-streak)
   :current (vec stale-streak))
 
-(defstruct stale-streak
-  :action string
-  :item string
-  :passes int)
+(defenum pass-moment
+  before-first-pass
+  first-pass
+  later-pass)
 
 (defstruct stale-notice
   :refusal stale-refusal
@@ -38,10 +44,13 @@
                         (:passes notice)))
 
 (defn fresh-stale-memory ()
-  (->stale-memory :earlier (vec) :current (vec)))
+  (->stale-memory :moment pass-moment/before-first-pass
+                  :earlier (vec)
+                  :current (vec)))
 
 (defn stale-memory-after-pass (memory)
-  (->stale-memory :earlier (clone (:current memory))
+  (->stale-memory :moment (next-moment (:moment memory))
+                  :earlier (clone (:current memory))
                   :current (vec)))
 
 (type watch-stale-actions
@@ -58,8 +67,8 @@
   (fn (stale-verdict (ref stale-refusal)) stale-verdict))
 
 (defn with-watched (verdict refusal)
-  (match (passes-in (:current (:remembered verdict))
-                    (:stale refusal))
+  (match (streak-for (:current (:remembered verdict))
+                     (:stale refusal))
     ((some _) verdict)
     (none (with-new-pass verdict refusal))))
 
@@ -67,30 +76,42 @@
   (fn (stale-verdict (ref stale-refusal)) stale-verdict))
 
 (defn with-new-pass (verdict refusal)
-  (let (passes (inc (unwrap-or (passes-in (:earlier (:remembered verdict))
-                                          (:stale refusal))
-                               0)))
+  (let (memory (:remembered verdict)
+        streak (streak-after (:earlier memory)
+                             refusal
+                             (notice-before-streak memory refusal)))
     (assoc verdict
-           :remembered (with-streak (clone (:remembered verdict))
-                                    (streak-of (:stale refusal) passes))
-           :notices (with-notice (clone (:notices verdict)) refusal passes))))
+           :notices (with-notice (clone (:notices verdict))
+                                 refusal
+                                 (ref streak))
+           :remembered (with-streak (clone (:remembered verdict)) streak))))
 
-(defn with-notice (notices refusal passes)
-  (if (notice-due? refusal passes)
+(type notice-before-streak
+  (fn ((ref stale-memory) (ref stale-refusal))
+    (option line-notice)))
+
+(defn notice-before-streak (memory refusal)
+  (match (:moment memory)
+    (later-pass (clone (:notice refusal)))
+    (_ none)))
+
+(defn with-notice (notices refusal streak)
+  (if (notice-due? refusal streak)
     (do
       (push! notices
-             (->stale-notice :refusal (clone refusal) :passes passes))
+             (->stale-notice :refusal (clone refusal)
+                             :passes (:passes streak)))
       notices)
     notices))
 
-(defn notice-due? (refusal passes)
-  (and (>= passes stale-notice-passes)
-       (= (:record refusal) notice-record/unrecorded)))
+(defn notice-due? (refusal streak)
+  (and (>= (:passes streak) stale-notice-passes)
+       (not (told-in-streak? streak refusal))))
 
-(defn streak-of (stale passes)
-  (->stale-streak :action (clone (:action stale))
-                  :item (clone (:item stale))
-                  :passes passes))
+(defn next-moment (moment)
+  (match moment
+    (before-first-pass pass-moment/first-pass)
+    (_ pass-moment/later-pass)))
 
 (type with-streak
   (fn (stale-memory stale-streak) stale-memory))
@@ -99,15 +120,3 @@
   (let (current (clone (:current memory)))
     (push! current streak)
     (assoc memory :current current)))
-
-(type passes-in
-  (fn ((ref (vec stale-streak))
-       (ref stale-action))
-    (option int)))
-
-(defn passes-in (streaks stale)
-  (map-some (find streaks
-              (fn (streak)
-                (and (= (:action streak) (:action stale))
-                     (= (:item streak) (:item stale)))))
-            (fn (streak) (:passes streak))))
