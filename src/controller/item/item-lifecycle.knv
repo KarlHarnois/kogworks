@@ -1,0 +1,129 @@
+(module
+  "Moves the item records through a lifecycle change: the item's moves to fixing, last review, open reviews and running status.")
+
+(use controller/event/lifecycle-change advanced-status
+                                       lifecycle-change)
+
+(use controller/event/item-event item-event)
+(use controller/event/log/event-entry event-entry)
+(use controller/event/log/event-id event-id)
+
+(use controller/item/item-progress item-progress
+                                   item-progress-of
+                                   update-item-progress)
+
+(use controller/item/running ->running-state)
+(use controller/item/running-transition running-status-of)
+
+(use controller/review/open-reviews review-session
+                                    review-session-of
+                                    track-review)
+
+(use controller/review/review-outcomes verdict->review-outcome)
+
+(export advance-items baseline-items)
+
+(type advance-items
+  (fn ((vec item-progress) (ref item-event))
+    (vec item-progress)))
+
+(defn advance-items (items event)
+  (let (change (:change event)
+        item (:id (:item event))
+        session (review-session-of (item-progress-of (ref items) item)))
+    (-> items
+        (advance-fixing item change)
+        (advance-review item change)
+        (advance-close item change)
+        (advance-running event session)
+        (advance-review-session item change))))
+
+(type baseline-items
+  (fn ((vec item-progress) (ref event-entry))
+    (vec item-progress)))
+
+(defn baseline-items (items entry)
+  (-> items
+      (advance-fixing (:item (:item-change entry))
+                      (:change (:item-change entry)))
+      (advance-review-session (:item (:item-change entry))
+                              (:change (:item-change entry)))))
+
+(type advance-fixing
+  (fn ((vec item-progress)
+       (ref string)
+       (ref lifecycle-change))
+    (vec item-progress)))
+
+(defn advance-fixing (items item change)
+  (match change
+    ((advanced advanced-status/fixing)
+     (update-item-progress (ref items) item bump-fixing-count))
+    (_ items)))
+
+(type bump-fixing-count (fn (item-progress) item-progress))
+
+(defn bump-fixing-count (record)
+  (update record :fixing-count inc))
+
+(type advance-review
+  (fn ((vec item-progress)
+       (ref string)
+       (ref lifecycle-change))
+    (vec item-progress)))
+
+(defn advance-review (items item change)
+  (match change
+    ((reviewed verdict _mark)
+     (update-item-progress (ref items) item
+       (fn (record)
+         (assoc record
+                :last-review (verdict->review-outcome verdict)))))
+    (_ items)))
+
+(type advance-close
+  (fn ((vec item-progress)
+       (ref string)
+       (ref lifecycle-change))
+    (vec item-progress)))
+
+(defn advance-close (items item change)
+  (match change
+    ((closed _)
+     (update-item-progress (ref items) item
+       (fn (record) (assoc record :running none))))
+    (_ items)))
+
+(type advance-running
+  (fn ((vec item-progress) (ref item-event) review-session)
+    (vec item-progress)))
+
+(defn advance-running (items event session)
+  (match (running-status-of (:change event) session (:item event))
+    ((some status)
+     (update-item-progress (ref items) (:id (:item event))
+       (fn (record)
+         (let (started (run-start record event))
+           (assoc record
+                  :running (some (->running-state :status status
+                                                  :since (:at event)
+                                                  :started started)))))))
+    (none items)))
+
+(type run-start
+  (fn ((ref item-progress) (ref item-event))
+    event-id))
+
+(defn run-start (record event)
+  (match (:running record)
+    ((some state) (clone (:started state)))
+    (none (clone (:id event)))))
+
+(type advance-review-session
+  (fn ((vec item-progress)
+       (ref string)
+       (ref lifecycle-change))
+    (vec item-progress)))
+
+(defn advance-review-session (items item change)
+  (track-review (ref items) item change))
