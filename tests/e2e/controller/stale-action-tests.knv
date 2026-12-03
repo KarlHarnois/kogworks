@@ -1,0 +1,92 @@
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         stdout-text
+                                         write-fakes)
+
+(def refusal-exit 1)
+
+(def stale-notice-text
+  "with reviewer-dismissed on 3 passes in a row")
+
+(def review-start-call "\nrmap review start ")
+
+(defn item-id ()
+  (str (trim (as-str (fixture "id")))))
+
+(defn fixture (name)
+  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/refusal/dismissed/"
+                                 name)))))
+
+(defn dismissed-settings (later-next)
+  (assoc (default-settings (fixture "next-review.json")
+                           (fixture "ready.json"))
+         :later-next-json later-next
+         :item-json (fixture "item.json")
+         :review-exit refusal-exit
+         :review-error (str (trim (as-str (fixture "refusal.err"))))))
+
+(defn setup (name settings)
+  (let (root (str "target/knave/controller-tests/stale-" name))
+    (let-try (_ (prepare-repo (as-str root))
+              _ (write-fakes (as-str root) settings))
+      (ok root))))
+
+(defn run (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll") (str "0"))))
+
+(defn sequence-text (root)
+  (unwrap-ok (read-text (as-str (str root "/sequence")))))
+
+(defn occurrences (text needle)
+  (dec (len (collect (split (as-str text) needle)))))
+
+(defn output-text (output)
+  (str (stdout-text output) (stderr-text output)))
+
+(deftest skips-a-review-start-that-rmap-refused-as-dismissed-and-names-the-code
+  (let (root (unwrap-ok (setup "dismissed"
+                               (assoc (dismissed-settings (fixture "next-send-fixes.json"))
+                                      :stop-after 4)))
+        output (unwrap-ok (run root)))
+    (assert (= (occurrences (sequence-text root) review-start-call) 1))
+    (assert (contains? (output-text output)
+                       (as-str (item-id))))
+    (assert (contains? (output-text output) "reviewer-dismissed"))
+    (assert (contains? (output-text output) "poll limit"))))
+
+(deftest takes-the-new-action-of-rmap-next-on-the-next-pass
+  (let (root (unwrap-ok (setup "next-pass"
+                               (assoc (dismissed-settings (fixture "next-send-fixes.json"))
+                                      :stop-after 4)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 1))
+    (assert (contains? (sequence-text root)
+                       (as-str (str "ringleader send fake-manager send-fixes: "
+                                    (item-id)))))))
+
+(deftest tells-the-manager-once-when-the-action-stays-stale-for-3-passes
+  (let (root (unwrap-ok (setup "three-passes"
+                               (assoc (dismissed-settings (fixture
+                                                            "next-review.json"))
+                                      :stop-after 9)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 1))
+    (assert (= (occurrences (sequence-text root) review-start-call) 4))
+    (assert (= (occurrences (sequence-text root) stale-notice-text) 1))
+    (assert (contains? (output-text output) "poll limit"))))
+
+(deftest sends-no-notice-before-the-third-stale-pass
+  (let (root (unwrap-ok (setup "two-passes"
+                               (assoc (dismissed-settings (fixture
+                                                            "next-review.json"))
+                                      :stop-after 5)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 1))
+    (assert (= (occurrences (sequence-text root) review-start-call) 2))
+    (assert (= (occurrences (sequence-text root) stale-notice-text) 0))))
