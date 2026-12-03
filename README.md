@@ -32,7 +32,7 @@ A repository describes its factory in `.kogworks/factory.knv`:
                           :max-rounds 3)))
 ```
 
-Run `kogworks synth .kogworks` to evaluate the factory and write the resolved settings to `.kogworks/factory.json`.
+Run `kogworks synth` to evaluate the factory and write the resolved settings to `.kogworks/factory.json`.
 
 Run `kogworks controller` from the repository root to start the controller loop.
 
@@ -45,7 +45,7 @@ Usage: kogworks [OPTIONS] <COMMAND>
 
 Commands:
   controller  Run the factory loop for a repository
-  synth       Write factory.json from factory.knv
+  synth       Write factory.json from factory.knv and print what changed
   check       Check factory.knv and factory.json
   apply       Set the roadmap's max active from the factory
   status      Print the roadmap's progress on one screen

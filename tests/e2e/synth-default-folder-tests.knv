@@ -1,0 +1,85 @@
+(use support/fixtures/factory-fixture prepare-factory)
+
+(def run-kogworks-in
+  (rust "std::process::Command::new({0}).args({1}.iter()).current_dir({2}).output().map_err(|error| error.to_string())"
+    (fn ((ref str) (ref (vec string)) (ref str))
+      (result process-output string))))
+
+(def exit-code
+  (rust "{0}.status.code().map(i64::from).unwrap_or(-1)"
+    (fn ((ref process-output)) int)))
+
+(def stderr-text
+  (rust "String::from_utf8_lossy({0}.stderr.as_slice()).into_owned()"
+    (fn ((ref process-output)) string)))
+
+(def current-directory
+  (rust "std::env::current_dir().map(|directory| directory.to_string_lossy().into_owned()).map_err(|error| error.to_string())"
+    (fn () (result string string))))
+
+(def write-text
+  (rust "std::fs::write({0}, {1}).map_err(|error| error.to_string())"
+    (fn ((ref str) (ref str))
+      (result unit string))))
+
+(def create-directory
+  (rust "std::fs::create_dir_all({0}).map_err(|error| error.to_string())"
+    (fn ((ref str)) (result unit string))))
+
+(def remove-directory
+  (rust "{{ let _ = std::fs::remove_dir_all({0}); }}"
+    (fn ((ref str)) unit)))
+
+(def base "target/knave/test-factories/synth-default")
+
+(def sample-factory
+  (str "(deffactory default-sample\n"
+       "  :roadmap \"default-roadmap\"\n"
+       "  :max-active 1\n" "  :merge gh-direct\n"
+       "  :runner ringleader\n"
+       "  (roles (manager :agent \"opencode\" :session \"manager\")))\n"))
+
+(deftype process-output (rust "std::process::Output"))
+
+(defn governed-repo (name)
+  (let (governed (str base "/" name))
+    (remove-directory (as-str governed))
+    (unwrap-ok (create-directory (as-str governed)))
+    (unwrap-ok (write-text (as-str (str governed "/project.knv"))
+                           (as-str (str "(defproject governed\n"
+                                        "  :knave \"0.22.0\"\n"
+                                        "  (libraries\n"
+                                        "    (kogworks :path \"../../../../..\")))\n"))))
+    (str (unwrap-ok (current-directory)) "/" governed)))
+
+(defn run-synth (arguments cwd)
+  (let (binary (str (unwrap-ok (current-directory))
+                    "/target/knave/kogworks/kogworks"))
+    (unwrap-ok (run-kogworks-in (as-str binary)
+                                (ref arguments)
+                                (as-str cwd)))))
+
+(defn file-exists? (path)
+  (ok? (slurp (as-str path))))
+
+(deftest no-argument-synthesizes-the-kogworks-folder-of-the-current-directory
+  (let (governed (governed-repo "default"))
+    (unwrap-ok (prepare-factory (str governed "/.kogworks") sample-factory))
+    (let (output (run-synth (vec (str "synth")) governed))
+      (assert (= (exit-code output) 0))
+      (assert (file-exists? (str governed "/.kogworks/factory.json"))))))
+
+(deftest a-path-argument-synthesizes-that-folder
+  (let (governed (governed-repo "explicit"))
+    (unwrap-ok (prepare-factory (str governed "/other") sample-factory))
+    (let (output (run-synth (vec (str "synth") (str "other"))
+                            governed))
+      (assert (= (exit-code output) 0))
+      (assert (file-exists? (str governed "/other/factory.json")))
+      (assert (not (file-exists? (str governed "/.kogworks/factory.json")))))))
+
+(deftest no-argument-without-a-kogworks-folder-names-the-missing-folder
+  (let (governed (governed-repo "missing"))
+    (let (output (run-synth (vec (str "synth")) governed))
+      (assert (= (exit-code output) 1))
+      (assert (= (stderr-text output) "no factory folder at .kogworks\n")))))
