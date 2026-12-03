@@ -1,0 +1,66 @@
+(module
+  "Deletes one runner session, forcing the delete when the runner holds it for work and its worktree holds none.")
+
+(use controller/cleanup/cleanup-notice cleanup-refusal)
+(use controller/cleanup/cleanup-route cleanup-route)
+
+(use controller/cleanup/delete-step delete-outcome
+                                    delete-step
+                                    outcome-of-refusal
+                                    step-after-check
+                                    step-after-reply)
+
+(use controller/cleanup/planned-delete planned-delete)
+(use controller/process execute)
+(use controller/runner/runner runner-request)
+(use controller/runner/adapter/runner-command command-for)
+(use controller/runner/adapter/runner-error-message runner-error->message)
+(use controller/runner/adapter/session-deletion delete-result-of)
+(use controller/run/signal read-stop-signal stop-pending?)
+(use controller/session/worktree/worktree read-worktree)
+(use controller/session/worktree/check check-of keep-reason)
+
+(export delete-session)
+
+(type delete-session
+  (fn ((ref cleanup-route) (ref planned-delete))
+    delete-outcome))
+
+(defn delete-session (route plan)
+  (if (stop-pending?)
+    delete-outcome/stopped
+    (take-step route plan (first-step route plan))))
+
+(type first-step
+  (fn ((ref cleanup-route) (ref planned-delete))
+    delete-step))
+
+(defn first-step (route plan)
+  (match (command-for (:runner route)
+                      (runner-request/delete-session (clone (:request plan))))
+    ((ok command)
+     (step-after-reply (delete-result-of (:request plan)
+                                         (execute (as-str (:repo route))
+                                                  command))))
+    ((err failure)
+     (delete-step/refuse (cleanup-refusal/other (runner-error->message
+                                                  failure))))))
+
+(type take-step
+  (fn ((ref cleanup-route) (ref planned-delete) delete-step)
+    delete-outcome))
+
+(defn take-step (route plan step)
+  (match step
+    (done delete-outcome/deleted)
+    (check-worktree (take-step route plan (checked-step route plan)))
+    ((force forced-plan)
+     (delete-session route (ref forced-plan)))
+    ((refuse refusal)
+     (outcome-of-refusal (read-stop-signal) refusal))))
+
+(defn checked-step (route plan)
+  (step-after-check plan
+                    (keep-reason (check-of (read-worktree (as-str (:repo route))
+                                                          (clone (:worktree
+                                                                   plan)))))))
