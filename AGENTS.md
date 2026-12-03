@@ -4,9 +4,9 @@ Kogworks is a Knave 0.22.0 project. Read `.agents/skills/writing-knave/SKILL.md`
 
 ## Factory
 
-The factory definition is `.kogworks/factory.knv`. It holds the line `(use kogworks deffactory)` and one `deffactory` form. The committed output is `.kogworks/factory.json`. `kogworks synth .kogworks` writes the output from the definition. NEVER edit `.kogworks/factory.json` by hand: the gate fails when the output differs from the definition.
+The factory definition is `.kogworks/factory.knv`. It holds the line `(use kogworks deffactory)` and one `deffactory` form. The committed output is `.kogworks/factory.json`. `kog synth .kogworks` writes the output from the definition. NEVER edit `.kogworks/factory.json` by hand: the gate fails when the output differs from the definition.
 
-`.kogworks/factory.knv` is outside `src/`. The line `(use kogworks deffactory)` imports `deffactory` from the `kogworks` library, which is this repository. `kogworks synth` and `kogworks check` fail when the line is missing.
+`.kogworks/factory.knv` is outside `src/`. The line `(use kogworks deffactory)` imports `deffactory` from the `kogworks` library, which is this repository. `kog synth` and `kog check` fail when the line is missing.
 
 ## Gate
 
@@ -32,7 +32,7 @@ KOGWORKS_SKIP_CONVERGENCE=1 knave test
 
 **If your change alters how the controller passes, merges, stops or restarts, run `knave test` without the variable.**
 
-`knave check`, `knave fmt` and `knave lint` do not reach `.kogworks` on their own. `kogworks check .kogworks` runs `knave check`, `knave lint` and `knave fmt --check` on `.kogworks/factory.knv`. `kogworks check .kogworks` then evaluates the factory and fails when the committed `.kogworks/factory.json` is stale. It changes no file in `.kogworks`.
+`knave check`, `knave fmt` and `knave lint` do not reach `.kogworks` on their own. `kog check .kogworks` runs `knave check`, `knave lint` and `knave fmt --check` on `.kogworks/factory.knv`. `kog check .kogworks` then evaluates the factory and fails when the committed `.kogworks/factory.json` is stale. It changes no file in `.kogworks`.
 
 `knave task check-file-lengths` fails when a `.knv` file under `src/` passes 150 lines, unless `tasks/file-lengths-baseline.txt` lists the file with a count it does not pass. NEVER add a file to the baseline or raise its count. When you split a listed file to 150 lines or fewer, delete its line from the baseline. When you delete or rename a listed file, delete its line from the baseline. When you shorten a listed file that still passes 150 lines, lower its count to the new line count.
 
@@ -40,7 +40,7 @@ KOGWORKS_SKIP_CONVERGENCE=1 knave test
 
 **A file that reaches 150 lines has more than one responsibility or leaks its internal details to its callers, so treat it as a design problem, not a space problem.** Step back, then extract each responsibility that does not belong into its own module, or hide the leaked details behind its interface.
 
-**After `knave build`, `knave task sync-readme-help` rewrites the Usage section of `README.md` from `kogworks --help`.** If the task changes `README.md`, commit `README.md` with your change. NEVER edit the Usage section by hand: the `Kogworks` workflow fails when the section differs from the help output.
+**After `knave build`, `knave task sync-readme-help` rewrites the Usage section of `README.md` from `kog --help`.** If the task changes `README.md`, commit `README.md` with your change. NEVER edit the Usage section by hand: the `Kogworks` workflow fails when the section differs from the help output.
 
 **`README.md` holds only a one-line description, the install steps, a short getting-started example and the Usage section.** NEVER describe a feature, a controller rule or a log line in `README.md`. The help text and the code describe them.
 
