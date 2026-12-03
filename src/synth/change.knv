@@ -1,6 +1,7 @@
 (module
   "Decides what a synth run changes in factory.json and reports it.")
 
+(use controller/rmap/json json-error)
 (use synth/factory-settings setting-value text->settings)
 
 (export ->synth-report factory-json-change synth-report
@@ -18,6 +19,7 @@
 (defenum synth-change
   created
   unchanged
+  old-file-not-json
   (changed (vec setting-change)))
 
 (defenum setting-change
@@ -25,10 +27,16 @@
   (removed string string)
   (modified string string string))
 
+(type factory-json-change
+  (fn ((option string) (ref str))
+    (result synth-change json-error)))
+
 (defn factory-json-change (old-text new-text)
-  (match old-text
-    (none synth-change/created)
-    ((some old) (existing-file-change old new-text))))
+  (let-try (new-settings (text->settings new-text))
+    (ok (match old-text
+          (none synth-change/created)
+          ((some old)
+           (existing-file-change old new-text new-settings))))))
 
 (defn writes-file? (change)
   (match change (unchanged false) (_ true)))
@@ -38,13 +46,21 @@
     (match (:change report)
       (created (str "created " path))
       (unchanged (str path " is up to date"))
+      (old-file-not-json (str "wrote " path
+                              "\n  the old file was not JSON, so no changes are listed"))
       ((changed changes) (changed-text (as-str path) changes)))))
 
-(defn existing-file-change (old-text new-text)
-  (if (= (as-str old-text) (as-str new-text))
+(defn existing-file-change (old-text new-text new-settings)
+  (if (= (as-str old-text) new-text)
     synth-change/unchanged
-    (synth-change/changed (setting-changes (text->settings old-text)
-                                           (text->settings new-text)))))
+    (old-settings-change (text->settings (as-str old-text))
+                         new-settings)))
+
+(defn old-settings-change (old-settings new-settings)
+  (match old-settings
+    ((ok settings)
+     (synth-change/changed (setting-changes settings new-settings)))
+    ((err _) synth-change/old-file-not-json)))
 
 (defn setting-changes (old-settings new-settings)
   (chain (written-changes old-settings new-settings)
@@ -75,14 +91,12 @@
       collect))
 
 (defn changed-text (path changes)
-  (-> (iter changes)
-      (map (fn (change)
-             (str "\n  " (setting-change->line change))))
-      collect
-      (join "")
-      (prefixed-by (str "wrote " path))))
-
-(defn prefixed-by (text prefix) (str prefix text))
+  (str "wrote " path
+       (-> (iter changes)
+           (map (fn (change)
+                  (str "\n  " (setting-change->line change))))
+           collect
+           (join ""))))
 
 (defn setting-change->line (change)
   (match change
