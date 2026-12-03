@@ -1,0 +1,109 @@
+(module
+  "Reads the verdict a review recorded on each acceptance criterion.")
+
+(use controller/rmap/fields field-error field-error->message
+                            required-field required-number
+                            required-text)
+
+(use controller/rmap/json json json-array json-field)
+(use controller/rmap/optional-fields optional-text-option)
+
+(export ->criterion-verdict criterion-verdict
+        required-verdicts verdict-error
+        verdict-error->message verdict-state)
+
+(defstruct criterion-verdict
+  :position int
+  :state verdict-state
+  :note (option string)
+  :head string)
+
+(defenum verdict-state
+  met
+  failed)
+
+(defenum verdict-error
+  (field field-error)
+  (non-array-verdicts)
+  (invalid-verdict int field-error)
+  (unknown-verdict int string)
+  (invalid-position int string))
+
+(defn verdict-error->message (failure)
+  (match failure
+    ((field cause) (field-error->message cause))
+    (non-array-verdicts (str "`criterion_verdicts` is not an array"))
+    ((invalid-verdict _ cause) (field-error->message cause))
+    ((unknown-verdict index verdict)
+     (str "`criterion_verdicts[" index "].verdict` is `"
+          verdict "`, not `met` or `failed`"))
+    ((invalid-position index position)
+     (str "`criterion_verdicts[" index "].position` is `"
+          position "`, not a whole number"))))
+
+(type required-verdicts
+  (fn ((ref json))
+    (result (vec criterion-verdict) verdict-error)))
+
+(defn required-verdicts (document)
+  (let-try (found (required-field document
+                                  "criterion_verdicts"
+                                  "criterion_verdicts"))
+    (match (json-array found)
+      ((some items) (verdict-records items 0 (vec)))
+      (none (err verdict-error/non-array-verdicts)))))
+
+(defn verdict-records (items index verdicts)
+  (cond
+    ((>= index (len items)) (ok verdicts))
+    ((unverdicted? (at items index))
+     (verdict-records items (inc index) verdicts))
+    (else (let-try (verdict (verdict-record (at items index) index))
+            (verdict-records items
+                             (inc index)
+                             (with-verdict! verdicts verdict))))))
+
+(defn unverdicted? (value)
+  (= (json-field value "verdict") (some json/null)))
+
+(type verdict-record
+  (fn ((ref json) int)
+    (result criterion-verdict verdict-error)))
+
+(defn verdict-record (value index)
+  (let-try (position-text (verdict-number value "position" index)
+            position (text->position position-text index)
+            state-text (verdict-text value "verdict" index)
+            state (text->verdict-state state-text index)
+            head (verdict-text value "head" index))
+    (ok (->criterion-verdict :position position
+                             :state state
+                             :note (optional-text-option value "note")
+                             :head head))))
+
+(defn verdict-text (value key index)
+  (map-err (required-text value key (as-str (verdict-path key index)))
+    (fn (cause) (verdict-error/invalid-verdict index cause))))
+
+(defn verdict-number (value key index)
+  (map-err (required-number value key
+                            (as-str (verdict-path key index)))
+           (fn (cause) (verdict-error/invalid-verdict index cause))))
+
+(defn verdict-path (key index)
+  (str "criterion_verdicts[" index "]." key))
+
+(defn text->position (text index)
+  (map-err (the (result int parse-int-error)
+                (parse (as-str text)))
+           (fn (_)
+             (verdict-error/invalid-position index (clone text)))))
+
+(defn text->verdict-state (text index)
+  (cond
+    ((= text (str "met")) (ok verdict-state/met))
+    ((= text (str "failed")) (ok verdict-state/failed))
+    (else (err (verdict-error/unknown-verdict index (clone text))))))
+
+(defn with-verdict! (verdicts verdict)
+  (do (push! verdicts verdict) verdicts))
