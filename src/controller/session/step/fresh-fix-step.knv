@@ -1,0 +1,89 @@
+(module
+  "Plans the fresh start of a fix round: a worker that the manager sent back gets its context cleared as soon as it stops working, and a failed start is tried again on the next pass up to a limit.")
+
+(use controller/runner/runner session-state)
+(use controller/session/step/restart-limit max-restarts)
+
+(use controller/session/step/session-step ->stuck-turn
+                                          session-step)
+
+(use controller/session/step/watched-session fresh-fix-standing
+                                             fresh-record
+                                             restart-standing
+                                             watched-session)
+
+(use controller/session/turn/session-turn session-turn
+                                          turn-context)
+
+(export fresh-fix-step max-fresh-fixes)
+
+(def max-fresh-fixes 3)
+
+(type fresh-fix-step
+  (fn ((ref (option watched-session))
+       (ref session-turn)
+       (ref session-state))
+    (option session-step)))
+
+(defn fresh-fix-step (record turn state)
+  (let (found (record-or-fresh record turn))
+    (if (fresh-fix-due? (ref found) turn state)
+      (some (session-step/fresh-fix (->stuck-turn :record (attempted found
+                                                                     state)
+                                                  :state (clone state))))
+      none)))
+
+(defn record-or-fresh (record turn)
+  (match record
+    ((some found) (clone found))
+    (none (fresh-record (clone turn)))))
+
+(defn fresh-fix-due? (record turn state)
+  (and (= (:context turn) turn-context/fresh)
+       (attempts-left? (:fresh-fix record))
+       (idle? state)
+       (revivable? (:standing record) state)))
+
+(defn revivable? (standing state)
+  (match state
+    (session-state/waiting true)
+    (_ (restarts-left? standing))))
+
+(defn restarts-left? (standing)
+  (match standing
+    ((restart-standing/restarted count) (< count max-restarts))
+    (restart-standing/given-up false)))
+
+(defn attempts-left? (standing)
+  (match standing
+    ((fresh-fix-standing/attempted count)
+     (< count max-fresh-fixes))
+    (fresh-fix-standing/settled false)))
+
+(defn idle? (state)
+  (match state
+    (session-state/working false)
+    ((session-state/other _) false)
+    (_ true)))
+
+(defn attempted (record state)
+  (assoc (clone record)
+         :fresh-fix (fresh-fix-standing/attempted (inc (attempt-count (:fresh-fix
+                                                                        record))))
+         :standing (restarts-after (:standing record) state)))
+
+(defn attempt-count (standing)
+  (match standing
+    ((fresh-fix-standing/attempted count) count)
+    (fresh-fix-standing/settled 0)))
+
+(defn restarts-after (standing state)
+  (match state
+    (session-state/waiting (clone standing))
+    (_ (revived standing))))
+
+(defn revived (standing)
+  (match standing
+    ((restart-standing/restarted count)
+     (restart-standing/restarted (inc count)))
+    (restart-standing/given-up restart-standing/given-up)))

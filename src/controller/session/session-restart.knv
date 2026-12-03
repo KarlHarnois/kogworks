@@ -2,33 +2,21 @@
   "Takes the planned step of each worker or reviewer session on its turn: restarts, nudges or starts it, or tells the manager the controller leaves it, after it retells the messages the manager did not get.")
 
 (use controller/log/log-mark last-line later-line)
+(use controller/manager/manager-notice retry-unsent)
+(use controller/session/session-step-report report-step)
 
-(use controller/manager/manager-notice ->unsent-report
-                                       notify-manager
-                                       retry-unsent
-                                       unsent-report)
-
-(use controller/session/missing-session-start start-session)
-
-(use controller/session/session-revival nudge-session
-                                        restart-session)
+(use controller/session/fresh-fix/fresh-fix-take ->step-taken
+                                                 step-taken
+                                                 take-fresh-fix)
 
 (use controller/session/session-command session-route)
 (use controller/runner/session-view session-view)
 (use controller/session/step/session-plan plan-session-steps)
-
-(use controller/session/step/session-step give-up-cause
-                                          missing-turn
-                                          session-step
-                                          stuck-turn)
-
+(use controller/session/step/session-step session-step)
 (use controller/session/step/stall-nudge idle-clock)
 (use controller/session/step/watched-session watched-session)
 (use controller/session/turn/session-turn session-turn)
 (use controller/run/signal stop-pending?)
-
-(use controller/manager/turn-notice give-up-notice
-                                    missing-notice)
 
 (export restart-stuck restarted-sessions)
 
@@ -75,58 +63,33 @@
 (defn take-planned-step (route step)
   (let (record (step-record step)
         retried (retry-unsent route (:turn record) (:unsent record))
-        reported (report-step route step (clone (:unsent retried))))
-    (->taken-session :record (assoc record :unsent (clone (:unsent reported)))
+        taken (take-reported route step record (clone (:unsent retried))))
+    (->taken-session :record (assoc (clone (:record taken))
+                                    :unsent (clone (:unsent (:report taken))))
                      :last-line (later-line (clone (:last-line retried))
-                                            (clone (:last-line reported))))))
+                                            (clone (:last-line (:report
+                                                                 taken)))))))
 
-(type report-step
+(type take-reported
   (fn ((ref session-route)
        (ref session-step)
+       watched-session
        (vec string))
-    unsent-report))
+    step-taken))
 
-(defn report-step (route step unsent)
+(defn take-reported (route step record unsent)
   (match step
-    ((restart stuck) (restart-session route stuck unsent))
-    ((nudge stuck idle)
-     (nudge-session route stuck (clone idle) unsent))
-    ((start missing) (start-session route missing unsent))
-    ((give-up stuck cause)
-     (give-up-session route stuck cause unsent))
-    ((give-up-start missing)
-     (give-up-start route missing unsent))
-    ((keep _)
-     (->unsent-report :unsent unsent :last-line last-line/silent))))
-
-(type give-up-session
-  (fn ((ref session-route)
-       (ref stuck-turn)
-       (ref give-up-cause)
-       (vec string))
-    unsent-report))
-
-(defn give-up-session (route stuck cause unsent)
-  (let (turn (:turn (:record stuck)))
-    (notify-manager route turn
-                    (give-up-notice turn (:state stuck) cause)
-                    unsent)))
-
-(type give-up-start
-  (fn ((ref session-route)
-       (ref missing-turn)
-       (vec string))
-    unsent-report))
-
-(defn give-up-start (route missing unsent)
-  (let (turn (:turn (:record missing)))
-    (notify-manager route turn (missing-notice turn) unsent)))
+    ((fresh-fix stuck)
+     (take-fresh-fix route stuck record unsent))
+    (_ (->step-taken :record record
+                     :report (report-step route step unsent)))))
 
 (type step-record
   (fn ((ref session-step)) watched-session))
 
 (defn step-record (step)
   (match step
+    ((fresh-fix stuck) (clone (:record stuck)))
     ((restart stuck) (clone (:record stuck)))
     ((nudge stuck _) (clone (:record stuck)))
     ((start missing) (clone (:record missing)))

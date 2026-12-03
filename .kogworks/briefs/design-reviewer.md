@@ -100,9 +100,7 @@ The controller took this list from `rmap review start`. It holds the blocking fi
 
 **If no finding stands, write the findings document as `{"findings": []}`.**
 
-**NEVER send a finding to the manager by message.**
-
-**Send every review note to the manager in one `{{message-manager}}` message before you record the design verdict.** Then record the design verdict. If no review note stands, send no message. If the send exits nonzero, retry it once. If it still fails, record the design verdict and stop.
+**Write each review note as a `non-blocking` finding whose `text` starts with `Review note:`.**
 
 ## Design verdict
 
@@ -118,7 +116,7 @@ rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}
 
 **A `changes` verdict carries at least one blocking finding.** An `approve` verdict carries no blocking finding.
 
-**If rmap refuses the review, fix the findings document or the verdict as the error says and rerun `rmap pr review`.** A refused review writes nothing and leaves the review session live. If rmap still refuses after two reruns, send the refusal to the manager as a block and stop.
+**If rmap refuses the review, fix the findings document or the verdict as the error says and rerun `rmap pr review`.** A refused review writes nothing and leaves the review session live. If rmap still refuses after two reruns, stop. The controller tells the manager when the review session waits on its turn.
 
 **Record no criterion verdicts.** This review records only the design verdict.
 
@@ -132,6 +130,6 @@ rmap pr review {{item}} --verdict <approve|changes> --kind design --head {{head}
 - NEVER decide an open question.
 - NEVER ask the user a question.
 
-**If a question or a block stops the review, contact the manager with one `{{message-manager}}` message and stop.** A review note does not stop the review. If the send exits nonzero, retry it once. If it still fails, stop.
+**If a question or a block stops the review, stop without a design verdict.** The controller tells the manager when the review session waits on its turn. A review note does not stop the review.
 
 **When you finish, send no chat message.** The controller reads the design verdict and the findings from rmap.
