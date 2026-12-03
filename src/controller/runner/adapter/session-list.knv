@@ -1,0 +1,79 @@
+(module
+  "Reads the sessions out of the output of `ringleader list --json`.")
+
+(use controller/rmap/json json json-array
+                          json-error->message json-field
+                          parse-json)
+
+(use controller/runner/adapter/listing-document listed-entries
+                                                optional-text
+                                                required-text)
+
+(use controller/runner/runner ->runner-session runner-error
+                              runner-session session-state)
+
+(export runner-sessions-from-output sessions-from-output)
+
+(defn sessions-from-output (text)
+  (match (parse-json text)
+    ((ok document) (ok (session-names document)))
+    ((err failure)
+     (err (runner-error/invalid-sessions-output (json-error->message
+                                                  failure))))))
+
+(type runner-sessions-from-output
+  (fn ((ref str))
+    (result (vec runner-session) runner-error)))
+
+(defn runner-sessions-from-output (text)
+  (map-err (then-ok (listed-entries text "sessions")
+             (fn (entries)
+               (ok (readable-sessions entries))))
+           (fn (reason) (runner-error/invalid-sessions-output reason))))
+
+(defn session-names (document)
+  (reduce (named-entries document) (vec)
+    (fn (names entry)
+      (with-session-name names (optional-text entry "name")))))
+
+(defn named-entries (document)
+  (-> (json-field document "result")
+      (then-some (fn (result) (json-field result "sessions")))
+      (then-some (fn (sessions) (json-array sessions)))
+      (unwrap-or (vec))))
+
+(defn with-session-name (names name)
+  (match name
+    ((some text) (do (push! names text) names))
+    (none names)))
+
+(type readable-sessions
+  (fn ((vec json)) (vec runner-session)))
+
+(defn readable-sessions (entries)
+  (reduce entries (vec)
+    (fn (sessions entry)
+      (with-readable-session sessions
+                             (parse-runner-session entry)))))
+
+(defn with-readable-session (sessions entry)
+  (match entry
+    ((ok session) (do (push! sessions session) sessions))
+    ((err _) sessions)))
+
+(defn parse-runner-session (value)
+  (let-try (name (required-text value "name")
+            repo (required-text value "repo")
+            state (required-text value "state"))
+    (ok (->runner-session :name name
+                          :repo repo
+                          :state (session-state-of state)
+                          :worktree (optional-text value "worktree")))))
+
+(defn session-state-of (text)
+  (cond
+    ((= text (str "working")) session-state/working)
+    ((= text (str "waiting")) session-state/waiting)
+    ((= text (str "exited")) session-state/exited)
+    ((= text (str "stopped")) session-state/stopped)
+    (else (session-state/other text))))
