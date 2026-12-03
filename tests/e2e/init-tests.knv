@@ -1,0 +1,141 @@
+(use support/fixtures/controller-fixture exit-code
+                                         stderr-text
+                                         stdout-text)
+
+(use support/fixtures/plain-repository-fixture install-kogworks
+                                               kogworks-output)
+
+(use support/fixtures/worktree-fixture run-shell)
+
+(def temporary-base
+  (rust "std::env::temp_dir().join(format!(\"kogworks-init-{{}}-{{}}\", std::process::id(), {0})).to_string_lossy().into_owned()"
+    (fn ((ref str)) string)))
+
+(def path-exists?
+  (rust "std::path::Path::new({0}).exists()"
+    (fn ((ref str)) bool)))
+
+(def expected-factory
+  (str "(use kogworks deffactory)\n\n" "(deffactory shop\n"
+       "  :roadmap \"shop\"\n" "  :max-active 1\n"
+       "  :merge gh-direct\n" "  :runner ringleader\n"
+       "  (roles (manager :agent \"agent-a\" :session \"shop-manager\")\n"
+       "         (worker :agent \"agent-a\")\n"
+       "         (reviewer :agent \"agent-a\")\n"
+       "         (design-reviewer :agent \"agent-a\" :max-rounds 3)))\n"))
+
+(def expected-output
+  (str "wrote .kogworks/briefs/manager.md\n"
+       "wrote .kogworks/briefs/worker.md\n"
+       "wrote .kogworks/briefs/reviewer.md\n"
+       "wrote .kogworks/briefs/design-reviewer.md\n"
+       "wrote .kogworks/factory.knv\n"
+       "wrote .kogworks/factory.json\n"
+       "next: rmap new shop --manager shop-manager\n"))
+
+(def brief-files
+  (vec "manager" "worker" "reviewer" "design-reviewer"))
+
+(defn prepared-repository (name)
+  (let (base (temporary-base name))
+    (unwrap-ok (install-kogworks (as-str base)))
+    (unwrap-ok (run-shell "."
+                          (as-str
+                            (str "mkdir -p '" base
+                                 "/shop'\n" "cd '" base
+                                 "/shop'\n" "git init -q\n"
+                                 "git -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m start\n"
+                                 "git worktree add -q ../shop-worktree\n"))))
+    base))
+
+(defn init-in (base folder args)
+  (unwrap-ok (kogworks-output base
+                              (as-str (str base "/" folder))
+                              (collect (map (iter args)
+                                         (fn (arg) (str arg)))))))
+
+(defn removed (base)
+  (unwrap-ok (run-shell "." (as-str (str "rm -rf '" base "'\n")))))
+
+(deftest init-writes-the-factory-the-briefs-and-the-output
+  (let (base (prepared-repository "writes")
+        output (init-in (as-str base)
+                        "shop"
+                        (vec "init" "--agent" "agent-a"))
+        kogworks (str base "/shop/.kogworks"))
+    (assert (= (exit-code (ref output)) 0))
+    (assert (= (stdout-text (ref output)) expected-output))
+    (assert (= (unwrap-ok (slurp (as-str (str kogworks "/factory.knv"))))
+               expected-factory))
+    (assert (path-exists? (as-str (str kogworks "/factory.json"))))
+    (assert (every? (iter brief-files)
+              (fn (role)
+                (path-exists? (as-str (str kogworks "/briefs/" role ".md"))))))
+    (removed (as-str base))))
+
+(deftest check-passes-after-init
+  (let (base (prepared-repository "check"))
+    (init-in (as-str base)
+             "shop"
+             (vec "init" "--agent" "agent-a"))
+    (assert (= (exit-code
+                 (ref (init-in (as-str base) "shop" (vec "check" ".kogworks"))))
+               0))
+    (removed (as-str base))))
+
+(deftest a-worktree-takes-the-name-of-the-main-checkout
+  (let (base (prepared-repository "worktree")
+        output (init-in (as-str base)
+                        "shop-worktree"
+                        (vec "init" "--agent" "agent-a")))
+    (assert (= (exit-code (ref output)) 0))
+    (assert (= (unwrap-ok (slurp (as-str (str base
+                                              "/shop-worktree/.kogworks/factory.knv"))))
+               expected-factory))
+    (removed (as-str base))))
+
+(deftest the-options-set-the-roadmap-and-the-manager-session
+  (let (base (prepared-repository "options")
+        output (init-in (as-str base)
+                        "shop"
+                        (vec "init" "--agent" "agent-a"
+                             "--roadmap" "launch"
+                             "--manager-session" "boss"))
+        factory (unwrap-ok (slurp (as-str
+                                    (str base "/shop/.kogworks/factory.knv")))))
+    (assert (= (exit-code (ref output)) 0))
+    (assert (contains? (as-str factory) ":roadmap \"launch\""))
+    (assert (contains? (as-str factory) ":session \"boss\""))
+    (assert (contains? (as-str (stdout-text (ref output)))
+                       "next: rmap new launch --manager boss\n"))
+    (removed (as-str base))))
+
+(deftest init-writes-nothing-when-the-factory-exists
+  (let (base (prepared-repository "exists"))
+    (unwrap-ok (run-shell "."
+                          (as-str (str "mkdir -p '" base
+                                       "/shop/.kogworks'\n"
+                                       "echo kept > '" base
+                                       "/shop/.kogworks/factory.knv'\n"))))
+    (let (output (init-in (as-str base)
+                          "shop"
+                          (vec "init" "--agent" "agent-a")))
+      (assert (= (exit-code (ref output)) 1))
+      (assert (= (stderr-text (ref output))
+                 (str ".kogworks/factory.knv exists; kogworks init changes no existing factory\n")))
+      (assert (= (unwrap-ok (slurp (as-str
+                                     (str base "/shop/.kogworks/factory.knv"))))
+                 (str "kept\n")))
+      (assert (not (path-exists? (as-str (str base "/shop/.kogworks/briefs")))))
+      (assert (not (path-exists?
+                     (as-str (str base "/shop/.kogworks/factory.json"))))))
+    (removed (as-str base))))
+
+(deftest init-without-an-agent-is-a-usage-error
+  (let (base (prepared-repository "no-agent")
+        output (init-in (as-str base) "shop" (vec "init")))
+    (assert (= (exit-code (ref output)) 2))
+    (assert (contains? (as-str (stderr-text (ref output)))
+                       "`--agent`"))
+    (assert (not (path-exists? (as-str (str base "/shop/.kogworks")))))
+    (removed (as-str base))))
