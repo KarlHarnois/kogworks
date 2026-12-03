@@ -1,6 +1,6 @@
 # Kogworks
 
-Kogworks is a Knave 0.22.0 project. Read `.agents/skills/writing-knave/SKILL.md` before you write Knave.
+Kogworks is a Knave 0.22.1 project. Read `.agents/skills/writing-knave/SKILL.md` before you write Knave.
 
 ## Factory
 
@@ -56,19 +56,9 @@ KOGWORKS_SKIP_CONVERGENCE=1 knave test
 - A pure module NEVER imports a module with effects.
 - NEVER store a struct field that other fields of the struct can compute.
 - Test a pure module without fakes.
-- A module is one of four kinds:
-  - A data module holds one domain concept and its functions.
-  - A workflow module holds one step of a process.
-  - An edge module wraps one outside system.
-  - The shell wires the other kinds together.
 - NEVER name a module after a technical role, such as `utils`, `types` or `helpers`.
 - Split a module where its concepts split. NEVER name a module with a part number or a leftover name, such as `-2`, `-rest` or `-misc`.
-- If a type holds an invariant, export a parsing function that returns a `result`, and NEVER export its constructor. Otherwise, export the type whole.
 - When two modules share a type, move the type into a module that both import. NEVER import in a cycle.
-- Give each outside system, such as a command-line tool, the file system or the clock, its own edge module.
-- An edge module parses each output into domain types and maps each failure to one error enum. A decision is a choice of what the program does next. NEVER put a decision in an edge module.
-- NEVER import an edge module from a workflow module. Return the action as a value, or take the edge function as a parameter.
-- Wire edge modules to workflow modules only in the shell: `main` and the functions it calls.
 
 **A module with effects is a module that does any of these, directly or through a function it calls.** Every other module is pure.
 
