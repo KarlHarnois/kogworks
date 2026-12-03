@@ -1,0 +1,91 @@
+(module
+  "Reads the project name and the library names that a project.knv declares.")
+
+(export ->project-declaration project-declaration
+        project-declaration-error
+        project-declaration-error->message
+        text->project-declaration)
+
+(def project-tokens
+  (rust "{{
+    let mut tokens: Vec<String> = Vec::new();
+    let mut chars = {0}.chars().peekable();
+    while let Some(current) = chars.next() {{
+      if current == ';' {{
+        while chars.next_if(|next| *next != '\\n').is_some() {{}}
+      }} else if current == '(' || current == ')' {{
+        tokens.push(current.to_string());
+      }} else if current == '\"' {{
+        let mut text = String::new();
+        while let Some(next) = chars.next() {{
+          if next == '\\\\' {{
+            chars.next();
+          }} else if next == '\"' {{
+            break;
+          }} else {{
+            text.push(next);
+          }}
+        }}
+        tokens.push(format!(\"\\\"{{text}}\"));
+      }} else if !current.is_whitespace() {{
+        let mut atom = current.to_string();
+        while let Some(next) = chars.next_if(|next| !next.is_whitespace() && !\"();\\\"\".contains(*next)) {{
+          atom.push(next);
+        }}
+        tokens.push(atom);
+      }}
+    }}
+    tokens
+  }}"
+    (fn ((ref str)) (vec string))))
+
+(def declared-name
+  (rust "{0}.windows(3)
+      .find(|window| window[0] == \"(\" && window[1] == \"defproject\")
+      .map(|window| window[2].clone())"
+    (fn ((ref (vec string)))
+      (option string))))
+
+(def declared-libraries
+  (rust "{{
+    let mut names: Vec<String> = Vec::new();
+    let mut depth = 0;
+    let mut in_libraries = false;
+    for (index, token) in {0}.iter().enumerate() {{
+      let next = {0}.get(index + 1).map(String::as_str);
+      if token == \"(\" {{
+        depth += 1;
+        if depth == 2 && next == Some(\"libraries\") {{
+          in_libraries = true;
+        }} else if depth == 3 && in_libraries {{
+          names.extend(next.map(String::from));
+        }}
+      }} else if token == \")\" {{
+        if depth == 2 {{
+          in_libraries = false;
+        }}
+        depth -= 1;
+      }}
+    }}
+    names
+  }}"
+    (fn ((ref (vec string))) (vec string))))
+
+(defstruct project-declaration
+  :name string
+  :libraries (vec string))
+
+(defenum project-declaration-error missing-defproject)
+
+(defn project-declaration-error->message (failure)
+  (match failure
+    (missing-defproject (str "it has no `defproject` form"))))
+
+(defn text->project-declaration (text)
+  (let (tokens (project-tokens text))
+    (match (declared-name (ref tokens))
+      ((some name)
+       (ok (->project-declaration :name name
+                                  :libraries (declared-libraries (ref
+                                                                   tokens)))))
+      (none (err project-declaration-error/missing-defproject)))))
