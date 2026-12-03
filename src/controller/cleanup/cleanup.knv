@@ -2,58 +2,35 @@
   "Deletes the runner sessions of the roadmap whose rmap session has ended once their keep time is over, and tells the manager of each one it cannot delete.")
 
 (use controller/cleanup/cleanup-memory cleanup-memory
-                                       notice-sent? refused?
+                                       notice-sent?
                                        with-notice-sent
-                                       with-notice-unsent
-                                       with-refused)
+                                       with-notice-unsent)
 
 (use controller/cleanup/cleanup-plan ->cleanup-scope
                                      cleanup-requests)
 
-(use controller/cleanup/cleanup-notice ->refused-delete
-                                       cleanup-error
+(use controller/cleanup/cleanup-notice cleanup-error
                                        cleanup-error->message
-                                       cleanup-refusal
-                                       refused-delete
                                        refused-message)
 
+(use controller/cleanup/cleanup-pass cleanup-pass quiet-pass
+                                     refusal-of
+                                     with-delete-outcome)
+
+(use controller/cleanup/cleanup-candidates candidate-names)
+(use controller/cleanup/planned-delete planned-for)
+(use controller/cleanup/session-delete delete-session)
 (use controller/merge/merge-time read-clock)
 (use controller/cleanup/cleanup-ledger read-ledger)
-(use controller/process command execute)
 
 (use controller/cleanup/cleanup-route cleanup-route
                                       tell-manager)
 
-(use controller/runner/runner delete-force delete-request
-                              delete-result runner-request)
-
-(use controller/runner/adapter/runner-command command-for)
-(use controller/runner/adapter/runner-error-message runner-error->message)
-(use controller/runner/adapter/session-deletion delete-result-of)
-
-(use controller/runner/session-view repo-sessions
-                                    session-view)
-
+(use controller/runner/runner delete-request)
 (use controller/run/signal stop-pending?)
-(use controller/session/worktree/worktree read-worktree)
-(use controller/session/worktree/check check-of keep-reason)
+(use controller/runner/session-view session-view)
 
-(export ->planned-delete clean-sessions cleanup-pass
-        delete-outcome delete-session)
-
-(defstruct planned-delete
-  :request delete-request
-  :worktree (option string))
-
-(defenum delete-outcome
-  deleted
-  (refused cleanup-refusal)
-  stopped)
-
-(defstruct cleanup-pass
-  :memory cleanup-memory
-  :deleted (vec string)
-  :refused (vec refused-delete))
+(export clean-sessions)
 
 (type clean-sessions
   (fn ((ref cleanup-route)
@@ -62,39 +39,19 @@
     cleanup-pass))
 
 (defn clean-sessions (route view memory)
-  (let (candidates (candidate-names route view memory))
+  (let (candidates (candidate-names view (as-str (:manager route)) memory))
     (if (empty? candidates)
       (quiet-pass (clone memory))
       (cleaned-candidates route view memory candidates))))
 
-(type delete-session
-  (fn ((ref cleanup-route) (ref planned-delete))
-    delete-outcome))
-
-(defn delete-session (route plan)
-  (if (stop-pending?)
-    delete-outcome/stopped
-    (delete-listed-session route plan)))
-
 (defn cleaned-candidates (route view memory candidates)
   (match (planned-deletes route candidates)
     ((ok requests)
-     (cleaned-pass route (planned-for view requests) memory))
+     (cleaned-pass route
+                   (planned-for view (ref requests))
+                   memory))
     ((err failure)
      (quiet-pass (failed-cleanup route memory failure)))))
-
-(defn quiet-pass (memory)
-  (->cleanup-pass :memory memory
-                  :deleted (vec)
-                  :refused (vec)))
-
-(defn candidate-names (route view memory)
-  (-> (repo-sessions view)
-      (map (fn (session) (clone (:name session))))
-      (filter (fn (name)
-                (and (not= name (:manager route))
-                     (not (refused? memory name)))))
-      collect))
 
 (type planned-deletes
   (fn ((ref cleanup-route) (vec string))
@@ -110,50 +67,22 @@
                                            :keep-seconds (:keep-seconds
                                                            route))))))
 
-(defn planned-for (view requests)
-  (-> (iter requests)
-      (map (fn (request)
-             (->planned-delete :request (clone request)
-                               :worktree (listed-worktree view request))))
-      collect))
-
-(defn listed-worktree (view request)
-  (-> (repo-sessions view)
-      (find (fn (session)
-              (= (:name session) (:session request))))
-      (then-some (fn (session)
-                   (clone (:worktree session))))))
-
 (defn cleaned-pass (route planned memory)
   (reduce (iter planned) (quiet-pass (with-notice-unsent memory))
     (fn (pass plan)
-      (with-delete-outcome route pass
-                           (:request plan)
-                           (delete-session route plan)))))
+      (with-deleted-session route pass
+                            (as-str (:session (:request plan)))
+                            (delete-session route plan)))))
 
-(defn with-delete-outcome (route pass request outcome)
-  (match outcome
-    (deleted (with-deleted pass request))
-    (stopped pass)
-    ((refused refusal)
-     (let (refused (->refused-delete :session (clone (:session request))
-                                     :refusal refusal))
-       (tell-manager route (refused-message (ref refused)))
-       (with-refused-delete pass refused)))))
+(defn with-deleted-session (route pass session outcome)
+  (tell-refusal route (refusal-of session (ref outcome)))
+  (with-delete-outcome pass session (ref outcome)))
 
-(defn with-deleted (pass request)
-  (let (deleted (clone (:deleted pass)))
-    (push! deleted (clone (:session request)))
-    (assoc pass :deleted deleted)))
-
-(type with-refused-delete
-  (fn (cleanup-pass refused-delete) cleanup-pass))
-
-(defn with-refused-delete (pass refused)
-  (let (memory (with-refused (:memory pass) (:session refused))
-        lines (clone (:refused pass)))
-    (push! lines refused)
-    (assoc pass :memory memory :refused lines)))
+(defn tell-refusal (route refusal)
+  (match refusal
+    (none (do))
+    ((some refused)
+     (tell-manager route (refused-message (ref refused))))))
 
 (defn failed-cleanup (route memory failure)
   (if (stop-pending?)
@@ -164,37 +93,3 @@
   (when (not (notice-sent? memory))
     (tell-manager route (cleanup-error->message failure)))
   (with-notice-sent memory))
-
-(defn delete-listed-session (route plan)
-  (match (command-for (:runner route)
-                      (runner-request/delete-session (clone (:request plan))))
-    ((ok command) (run-delete route plan command))
-    ((err failure)
-     (refuse (cleanup-refusal/other (runner-error->message failure))))))
-
-(type run-delete
-  (fn ((ref cleanup-route) (ref planned-delete) command)
-    delete-outcome))
-
-(defn run-delete (route plan command)
-  (match (delete-result-of (:request plan)
-                           (execute (as-str (:repo route)) command))
-    (deleted delete-outcome/deleted)
-    (held-for-work (delete-unless-work route plan))
-    ((failed reply)
-     (refuse (cleanup-refusal/runner-refused reply)))))
-
-(defn delete-unless-work (route plan)
-  (match (keep-reason (check-of (read-worktree (as-str (:repo route))
-                                               (clone (:worktree plan)))))
-    (none (delete-session route (forced plan)))
-    ((some reason) (refuse (cleanup-refusal/other reason)))))
-
-(defn forced (plan)
-  (assoc (clone plan)
-         :request (assoc (clone (:request plan)) :force delete-force/forced)))
-
-(defn refuse (detail)
-  (if (stop-pending?)
-    delete-outcome/stopped
-    (delete-outcome/refused detail)))
