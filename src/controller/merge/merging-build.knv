@@ -2,33 +2,26 @@
   "Runs the step that merge-step chooses for one merging build, and reads how long the build has been merging when the step asks for it.")
 
 (use factory/factory-config factory-config)
+(use controller/merge/pass/build-turn item-check merge-turn)
 
-(use controller/merge/pass/build-turn ->item-check
-                                      build-progress
-                                      item-check merge-turn)
+(use controller/merge/pass/step-effect step-check
+                                       step-effect)
 
 (use controller/failure/failure controller-error)
-(use controller/failure/merge-error merge-error)
 (use controller/merge/check/merge-checks send-checks-back)
 (use controller/merge/check/merge-conflict resolve-conflict)
 (use controller/merge/check/merge-moved record-merged-head)
-
-(use controller/merge/refresh/merge-refresh refresh-outcome
-                                            update-branch)
-
+(use controller/merge/refresh/merge-refresh update-branch)
 (use controller/merge/run/merge-run close-item run-merge)
-(use controller/merge/run/merge-run-outcome merge-run-outcome)
 (use controller/merge/merge-settings merge-settings)
 (use controller/merge/check/merge-state-record merge-state)
 
-(use controller/merge/merge-step merge-age merge-budget
-                                 merge-step merge-step-of)
+(use controller/merge/merge-step merge-age merge-step
+                                 merge-step-of)
 
 (use controller/merge/timeout/merge-clock merge-age-of)
 (use controller/merge/merge-time merge-start-seconds)
 (use controller/merge/timeout/merge-timeout send-timed-out-back)
-(use controller/worker/sent-back ->sent-back)
-(use controller/merge/merge-outcome conflict-resolution)
 (use controller/merge/check/merge-target-record merge-target)
 
 (export check-merging-build)
@@ -51,11 +44,10 @@
 (defn check-merging-build (repo config settings item target state turn)
   (let (build (->merging-build :item (clone item)
                                :target (clone target)
-                               :state (clone state)))
-    (run-step repo config settings
-              (ref build)
-              turn
-              (build-step (ref build) merge-age/unread turn))))
+                               :state (clone state))
+        step (build-step (ref build) merge-age/unread turn))
+    (let-try (effect (run-step repo config settings (ref build) turn step))
+      (step-check effect target (:budget turn)))))
 
 (type run-step
   (fn ((ref str)
@@ -63,34 +55,31 @@
        (ref merge-settings)
        (ref merging-build)
        merge-turn merge-step)
-    (result item-check controller-error)))
+    (result step-effect controller-error)))
 
 (defn run-step (repo config settings build turn step)
   (let (item (:item build)
         target (:target build)
         state (:state build)
-        budget (:budget turn))
+        runner (:runner config))
     (match step
       (close (map-ok (close-item repo item)
-               (fn (_) (progress-check build-progress/merged budget))))
-      (fail-closed (err (closed-error item target)))
+               (fn (_) step-effect/closed)))
+      (fail-closed (ok (step-effect/found-closed (clone item))))
       (record-head (map-ok (record-merged-head repo item target state)
-                     (fn (_) (progress-check build-progress/updated budget))))
+                     (fn (_) step-effect/head-recorded)))
       (resolve-conflict
-        (map-ok (resolve-conflict repo
-                                  (:runner config)
-                                  settings item target
-                                  state)
-                (fn (resolution) (conflict-check target resolution budget))))
-      (send-checks-back
-        (map-ok (send-checks-back repo (:runner config) item target state)
-          (fn (back) (handed-back-check target back budget))))
+        (map-ok (resolve-conflict repo runner settings item target state)
+          (fn (resolution) (step-effect/conflict-resolved resolution))))
+      (send-checks-back (map-ok (send-checks-back repo runner item target state)
+                          (fn (back) (step-effect/checks-sent-back back))))
       (read-age (run-aged-step repo config settings build turn))
       (time-out (send-timed-out-back repo settings item target))
       (merge (map-ok (run-merge repo config item target)
-                     merge-run-outcome->item-check))
-      (update-branch (update-behind repo config settings item target budget))
-      (wait (ok (progress-check build-progress/waiting budget))))))
+               (fn (outcome) (step-effect/merge-ran outcome))))
+      (update-branch (ok (step-effect/branch-updated
+                           (update-branch repo config settings item target))))
+      (wait (ok step-effect/waited)))))
 
 (defn run-aged-step (repo config settings build turn)
   (let-try (start (merge-start-seconds repo (:item build) (:target build)))
@@ -104,39 +93,3 @@
                  (ref (:state build))
                  age
                  (:budget turn)))
-
-(defn conflict-check (target resolution budget)
-  (match resolution
-    (conflict-resolution/updated (progress-check build-progress/waiting budget))
-    ((conflict-resolution/handed-back found)
-     (handed-back-check target found budget))))
-
-(defn handed-back-check (target back budget)
-  (progress-check (build-progress/handed-back
-                    (->sent-back :target (clone target) :hand-back back))
-                  budget))
-
-(defn update-behind (repo config settings item target budget)
-  (match (update-branch repo config settings item target)
-    (refreshed (ok (progress-check build-progress/updated budget)))
-    ((refresh-outcome/sent-back back)
-     (ok (progress-check (build-progress/handed-back back) budget)))
-    ((failed failure) (err failure))
-    (_ (ok (progress-check build-progress/waiting budget)))))
-
-(defn merge-run-outcome->item-check (run)
-  (match run
-    (merge-run-outcome/merged (progress-check build-progress/merged
-                                              merge-budget/spent))
-    (merge-run-outcome/requested (progress-check build-progress/waiting
-                                                 merge-budget/spent))
-    (merge-run-outcome/refused (progress-check build-progress/waiting
-                                               merge-budget/available))))
-
-(defn progress-check (progress budget)
-  (->item-check :progress progress :budget budget))
-
-(defn closed-error (item target)
-  (let (pull-request (clone (:pull-request target)))
-    (controller-error/merge-failed (merge-error/pr-closed (clone item)
-                                                          pull-request))))
