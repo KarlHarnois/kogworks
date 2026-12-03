@@ -1,14 +1,9 @@
 (module
   "Starts the review, verify or design review that rmap next asks of the controller, or carries an approval past a clean merge of the base branch.")
 
-(use controller/failure/failure-report ->failure-report
-                                       failure-report
-                                       manager-contact)
-
-(use factory/factory-config factory-config)
+(use controller/failure/failure-report failure-report)
 (use controller/log/log-mark last-line)
 (use controller/log/item/log-item-target merge-log-item)
-(use controller/merge/merge merge-settings)
 (use controller/merge/merge-outcome resolution-hand-back)
 
 (use controller/merge/check/approval-carry carry-approval
@@ -28,6 +23,9 @@
 (use controller/rmap/controller-actions item-action)
 (use controller/failure/waiting-failures no-waiting)
 
+(use controller/pass/action-route action-route route-failure
+                                  route-manager)
+
 (use controller/pass/action-progress ->action-progress
                                      action-progress
                                      carried-progress
@@ -35,7 +33,6 @@
                                      pass-outcome)
 
 (use controller/review/review-progress review-report)
-(use files/file-access file-access)
 
 (export carry-or-review gated-review-report review-start)
 
@@ -45,67 +42,48 @@
   (design item-detail))
 
 (type carry-or-review
-  (fn ((ref file-access)
-       (ref str)
-       (ref factory-config)
-       (option manager-contact)
-       (ref merge-settings)
-       (ref item-action))
+  (fn ((ref action-route) (ref item-action))
     (result action-progress failure-report)))
 
-(defn carry-or-review (files repo config manager merge-wait action)
-  (match (read-review-detail repo review-mode/review (:item action))
-    ((ok detail)
-     (carry-or-review-detail files repo config manager
-                             merge-wait action detail))
-    ((err failure)
-     (err (->failure-report :manager manager :error failure)))))
+(defn carry-or-review (route action)
+  (match (read-review-detail (:rmap route)
+                             (as-str (:repo route))
+                             review-mode/review
+                             (:item action))
+    ((ok detail) (carry-or-review-detail route action detail))
+    ((err failure) (err (route-failure route failure)))))
 
 (type gated-review-report
-  (fn ((ref file-access)
-       (ref str)
-       (ref factory-config)
-       (option manager-contact)
-       (ref merge-settings)
-       (ref item-action)
-       review-start)
+  (fn ((ref action-route) (ref item-action) review-start)
     (result action-progress failure-report)))
 
-(defn gated-review-report (files repo config manager merge-wait action start)
-  (match (check-review-gate repo
-                            (:runner config)
-                            merge-wait
+(defn gated-review-report (route action start)
+  (match (check-review-gate (:rmap route)
+                            (as-str (:repo route))
+                            (:runner (:config route))
+                            (:merge-wait route)
                             (:item action))
     ((ok gated)
-     (gated-review-progress files repo config manager action
-                            start gated))
-    ((err failure)
-     (err (->failure-report :manager manager :error failure)))))
+     (gated-review-progress route action start gated))
+    ((err failure) (err (route-failure route failure)))))
 
 (type carry-or-review-detail
-  (fn ((ref file-access)
-       (ref str)
-       (ref factory-config)
-       (option manager-contact)
-       (ref merge-settings)
-       (ref item-action)
-       item-detail)
+  (fn ((ref action-route) (ref item-action) item-detail)
     (result action-progress failure-report)))
 
-(defn carry-or-review-detail (files repo config manager
-                                    merge-wait action
-                                    detail)
-  (match (carry-approval repo (:item action) (ref detail))
+(defn carry-or-review-detail (route action detail)
+  (match (carry-approval (:rmap route)
+                         (as-str (:repo route))
+                         (:item action)
+                         (ref detail))
     (carry-outcome/carried (ok (carried-progress)))
     (carry-outcome/not-carried (gated-review-report
-                                 files repo config manager
-                                 merge-wait action
+                                 route action
                                  (review-start/review detail)))))
 
-(defn gated-review-progress (files repo config manager action start gated)
+(defn gated-review-progress (route action start gated)
   (match (:gate gated)
-    (review-gate/open
-      (start-gated-review files repo config manager action start))
+    (review-gate/open (start-gated-review route action start))
     ((review-gate/conflicted resolution)
      (ok (conflict-progress (:item action)
                             (:target gated)
@@ -121,9 +99,9 @@
                      :last-line last-line/silent
                      :start-notes (vec)))
 
-(defn start-gated-review (files repo config manager action start)
-  (seat-review-report files repo config manager action
-                      (start-seat config start)
+(defn start-gated-review (route action start)
+  (seat-review-report route action
+                      (start-seat (:config route) start)
                       (start-detail start)))
 
 (defn start-seat (config start)
@@ -140,9 +118,13 @@
     ((review-start/verify detail) detail)
     ((review-start/design detail) detail)))
 
-(defn seat-review-report (files repo config manager action seat detail)
-  (review-report manager action
-                 (start-review files repo config
+(defn seat-review-report (route action seat detail)
+  (review-report (route-manager route)
+                 action
+                 (start-review (:files route)
+                               (:rmap route)
+                               (as-str (:repo route))
+                               (:config route)
                                (:item action)
                                (ref seat)
                                (ref detail))

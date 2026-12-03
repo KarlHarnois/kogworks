@@ -11,12 +11,12 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
 
-        knaveVersion = "0.22.0";
+        knaveVersion = "0.22.1";
 
         knaveSource = pkgs.fetchCrate {
           pname = "knave";
           version = knaveVersion;
-          hash = "sha256-2tR3Z2PYIzOzjZwG5WrRIK1ABjLsAveiffUOHE3rs8c=";
+          hash = "sha256-tFD3ho/WRBp10vI6nFbfdnaloakfoGqnybbQDA1bw+s=";
         };
 
         knave = pkgs.rustPlatform.buildRustPackage {
@@ -87,8 +87,9 @@
             knave build
           '';
           installPhase = ''
-            install -Dm755 target/knave/kogworks/kogworks $out/bin/kogworks
+            install -Dm755 target/knave/kogworks/kogworks $out/bin/kog
           '';
+          meta.mainProgram = "kog";
         };
       in
       {
