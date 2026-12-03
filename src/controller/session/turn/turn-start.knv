@@ -5,6 +5,7 @@
                           json-text)
 
 (use controller/session/turn/session-turn session-turn
+                                          turn-context
                                           turn-kind)
 
 (export with-turn-start)
@@ -13,6 +14,7 @@
   :id int
   :kind event-kind
   :status (option event-status)
+  :moved-from (option event-status)
   :session (option string))
 
 (defenum event-kind
@@ -23,14 +25,27 @@
 
 (defenum event-status
   fixing
+  in-review
   (other string))
 
 (type with-turn-start
   (fn (session-turn (ref json)) session-turn))
 
 (defn with-turn-start (turn log)
-  (let (started (turn-start (turn-events log) turn))
-    (assoc turn :started started)))
+  (let (start (turn-start (turn-events log) (ref turn)))
+    (assoc turn
+           :started (map-some (clone start)
+                      (fn (event) (:id event)))
+           :context (context-of start))))
+
+(defn context-of (start)
+  (match start
+    ((some event) (event-context event))
+    (none turn-context/kept)))
+
+(defn event-context (event)
+  (if (= (:moved-from event) (some event-status/in-review))
+    turn-context/fresh turn-context/kept))
 
 (defn turn-events (log)
   (-> (json-field log "events")
@@ -51,9 +66,12 @@
           (fn (kind)
             (->turn-event :id id
                           :kind (event-kind-of kind)
-                          :status (map-some (new-text changes "status")
+                          :status (map-some (change-text changes "status" "new")
                                             event-status-of)
-                          :session (new-text changes "session"))))))))
+                          :moved-from (map-some
+                                        (change-text changes "status" "old")
+                                        event-status-of)
+                          :session (change-text changes "session" "new"))))))))
 
 (defn event-kind-of (text)
   (cond
@@ -63,9 +81,10 @@
     (else (event-kind/other text))))
 
 (defn event-status-of (text)
-  (if (= text (str "fixing"))
-    event-status/fixing
-    (event-status/other text)))
+  (cond
+    ((= text (str "fixing")) event-status/fixing)
+    ((= text (str "in_review")) event-status/in-review)
+    (else (event-status/other text))))
 
 (defn event-id (value)
   (match (json-field value "id")
@@ -83,18 +102,20 @@
       (then-some (fn (payload) (json-field payload "changes")))
       (map-some (fn (changes) (clone changes)))))
 
-(type new-text
-  (fn ((ref (option json)) (ref str))
+(type change-text
+  (fn ((ref (option json))
+       (ref str)
+       (ref str))
     (option string)))
 
-(defn new-text (changes key)
+(defn change-text (changes key side)
   (match changes
-    ((some found) (changed-text found key))
+    ((some found) (changed-text found key side))
     (none none)))
 
-(defn changed-text (found key)
+(defn changed-text (found key side)
   (-> (json-field found key)
-      (then-some (fn (change) (json-field change "new")))
+      (then-some (fn (change) (json-field change side)))
       (then-some (fn (value) (json-text value)))))
 
 (defn text-at (value key)
@@ -103,13 +124,13 @@
 
 (type turn-start
   (fn ((vec turn-event) (ref session-turn))
-    (option int)))
+    (option turn-event)))
 
 (defn turn-start (events turn)
   (reduce events none
     (fn (found event)
       (if (starts-turn? event turn)
-        (some (:id event))
+        (some (clone event))
         found))))
 
 (type starts-turn?

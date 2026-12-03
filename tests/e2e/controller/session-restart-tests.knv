@@ -62,6 +62,33 @@
     "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"exited\""
     "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"working\""))
 
+(defn setup-fix-round (name stop-after listing)
+  (let (root (setup name
+                    (assoc (settings-for "next/next-fix.json")
+                           :stop-after stop-after
+                           :rulings-json (rmap-fixture
+                                           "fix-round/rulings.json"))))
+    (write-rmap-log root "rm-5a92"
+                    (rmap-fixture "log/log-fix-1.json"))
+    (unwrap-ok (write-text (as-str (str root "/sessions.json"))
+                           (as-str listing)))
+    (unwrap-ok (write-text (as-str (str root "/item-rm-5a92.json"))
+                           (as-str (rmap-fixture
+                                     "fix-round/item-first-round.json"))))
+    (unwrap-ok (write-text (as-str (str root "/reports.json"))
+                           (as-str (rmap-fixture
+                                     "fix-round/reports-done.json"))))
+    (unwrap-ok (write-text (as-str (str root "/report-1.json"))
+                           (as-str (rmap-fixture
+                                     "fix-round/report-done.json"))))
+    root))
+
+(defn waiting-b-listing ()
+  (replace-text
+    (listing-fixture)
+    "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"stopped\""
+    "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"waiting\""))
+
 (defn write-rmap-log (root item text)
   (unwrap-ok (write-text (as-str (str root "/log-" item ".json"))
                          (as-str text))))
@@ -194,6 +221,10 @@
       (assert (contains? (stderr-text output) "poll limit"))
       (assert (= (count-of (sequence-text root) "ringleader restart build-b")
                  4))
+      (assert (= (count-of
+                   (sequence-text root)
+                   "the fresh start of the fix round in session build-b failed")
+                 2))
       (assert (= (count-of (sequence-text root)
                            "ringleader send fake-manager fix: rm-5a92: session build-b is still stopped after 2 restarts")
                  1)))))
@@ -491,3 +522,42 @@
       (assert (contains? (stderr-text output) "controller stopped"))
       (assert (not (contains? (sequence-text root) "ringleader send")))
       (assert (not (contains? (stderr-text output) "start failed"))))))
+
+(deftest clears-a-waiting-worker-and-sends-the-fix-prompt-when-the-manager-moves-its-build-to-fixing
+  (let (root (setup-fix-round "fresh-fix-waiting" 0 (waiting-b-listing))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root)
+                       "ringleader send build-b /clear\nringleader send build-b kogworks cleared this session's context to start a fix round on rm-5a92"))
+    (assert (not (contains? (sequence-text root)
+                            "ringleader restart build-b")))
+    (assert (contains?
+              (stderr-text output)
+              "cleared build-b · fix round starts with a fresh context"))))
+
+(deftest restarts-a-stopped-worker-before-it-clears-it-for-a-fresh-fix-round
+  (let (root (setup-fix-round "fresh-fix-stopped" 0 (listing-fixture))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains?
+              (sequence-text root)
+              "ringleader restart build-b\nrmap item show rm-5a92 --json"))
+    (assert (contains? (sequence-text root)
+                       "rmap report show 1 --json\nringleader send build-b /clear\nringleader send build-b kogworks cleared this session's context"))))
+
+(deftest clears-a-worker-once-per-fix-round
+  (let (root (setup-fix-round "fresh-fix-once" 4 (waiting-b-listing))
+        output (unwrap-ok (run-passes root 0)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (= (count-of (sequence-text root)
+                         "ringleader send build-b /clear")
+               1))))
+
+(deftest leaves-a-working-worker-alone-on-a-fresh-fix-round
+  (let (root (setup-fix-round "fresh-fix-working" 0
+                              (replace-text (listing-fixture)
+                                            "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"stopped\""
+                                            "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"working\""))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (not (contains? (sequence-text root) "send build-b")))))
