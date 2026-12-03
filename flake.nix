@@ -87,7 +87,7 @@
             knave build
           '';
           installPhase = ''
-            install -Dm755 target/knave/kogworks/kogworks $out/bin/kogworks
+            install -Dm755 target/knave/kogworks/kogworks $out/bin/kog
           '';
         };
       in
