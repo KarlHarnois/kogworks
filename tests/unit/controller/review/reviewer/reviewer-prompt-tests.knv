@@ -1,0 +1,104 @@
+(use controller/brief/review-scope review-scope)
+(use controller/design-review/design-round design-round)
+(use controller/failure/failure controller-error)
+(use controller/item/detail/item-detail item-detail-of)
+(use controller/review/review-mode review-mode)
+(use controller/review/reviewer/reviewer-seat reviewer-seat)
+(use controller/rmap/json parse-json)
+
+(use controller/review/reviewer/reviewer-prompt ->prompt-source
+                                                reviewer-prompt)
+
+(use support/factories/design-findings a-design-review-findings)
+(use support/factories/design-histories a-design-history)
+(use support/factories/factory-configs a-factory-config)
+(use support/factories/rmap-pull-requests a-pull-request-document)
+
+(use support/factories/rmap-items a-session-document
+                                  an-item-document
+                                  an-item-show-document
+                                  item-show->json)
+
+(def behavior-template
+  (str "Review {{item}} at {{head}} of PR {{pr}} against {{base}} as {{session}}."))
+
+(def design-template
+  (str "Design review of {{item}}.\n"
+       "<!-- first-review -->\n" "First design round.\n"
+       "<!-- /first-review -->\n" "<!-- repeat-review -->\n"
+       "Repeat design round after {{last-design-head}}.\n"
+       "<!-- /repeat-review -->"))
+
+(def last-design-head
+  (str "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+
+(defn prompt-for (template scope mode)
+  (reviewer-prompt (ref (->prompt-source :template (str template)
+                                         :review-scope scope))
+                   (ref (a-factory-config))
+                   (ref (str "rm-0001"))
+                   (ref (reviewer-seat (ref (a-factory-config)) mode))
+                   (ref (a-detail))
+                   (ref (str "review-rm-0001-abcdef0"))
+                   (ref (str "main"))))
+
+(defn a-detail ()
+  (-> (item-show-json)
+      as-str parse-json unwrap-ok item-detail-of unwrap-ok))
+
+(defn item-show-json ()
+  (item-show->json (assoc (an-item-show-document)
+                          :item (assoc (an-item-document)
+                                       :session (some (assoc (a-session-document)
+                                                             :branch (str "build-rm-0001"))))
+                          :pull-request (some (a-pull-request)))))
+
+(defn a-pull-request ()
+  (assoc (a-pull-request-document)
+         :number 12
+         :head (str "abcdef0")
+         :reviews (vec)))
+
+(defn repeat-round ()
+  (design-round/repeat (assoc (a-design-history)
+                              :last-review (assoc (a-design-review-findings)
+                                                  :head (clone
+                                                          last-design-head))
+                              :prior-reviews (vec)
+                              :rulings (vec))))
+
+(deftest a-review-prompt-fills-the-template-with-the-item-and-the-head
+  (assert (= (prompt-for behavior-template
+                         review-scope/behavior
+                         review-mode/review)
+             (ok (str "Review rm-0001 at abcdef0 of PR 12 against main as review-rm-0001-abcdef0.")))))
+
+(deftest a-verify-prompt-asks-for-every-missing-verdict-first
+  (let (prompt (unwrap-ok (prompt-for behavior-template
+                                      review-scope/behavior
+                                      review-mode/verify)))
+    (assert (starts-with? prompt "Verify action: the head is approved"))
+    (assert (contains? prompt "\n\nReview rm-0001 at abcdef0"))))
+
+(deftest a-first-design-round-keeps-only-the-first-review-section
+  (let (prompt (unwrap-ok (prompt-for design-template
+                                      (review-scope/design design-round/first)
+                                      review-mode/design)))
+    (assert (contains? prompt "First design round."))
+    (assert (not (contains? prompt "Repeat design round")))))
+
+(deftest a-repeat-design-round-names-the-last-design-head
+  (let (prompt (unwrap-ok (prompt-for design-template
+                                      (review-scope/design (repeat-round))
+                                      review-mode/design)))
+    (assert (contains? prompt
+                       (as-str (str "Repeat design round after "
+                                    last-design-head "."))))
+    (assert (not (contains? prompt "First design round.")))))
+
+(deftest a-placeholder-the-review-cannot-fill-fails-the-prompt
+  (match (prompt-for design-template review-scope/behavior
+                     review-mode/review)
+    ((err (controller-error/placeholder-left item _ _))
+     (assert (= item (str "rm-0001"))))
+    (_ (assert false))))
