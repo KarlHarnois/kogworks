@@ -89,6 +89,7 @@
           installPhase = ''
             install -Dm755 target/knave/kogworks/kogworks $out/bin/kog
           '';
+          meta.mainProgram = "kog";
         };
       in
       {
