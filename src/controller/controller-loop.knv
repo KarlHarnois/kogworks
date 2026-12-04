@@ -2,6 +2,7 @@
   "Repeats controller passes until a stop signal, a failure, or the end of a one-pass run.")
 
 (use controller/run/busy-pass-retry halt-retry)
+(use controller/pass/action-progress pass-outcome)
 (use controller/controller-pass run-pass)
 
 (use controller/pass/pass-events print-pass-events
@@ -11,6 +12,7 @@
                                pass-halt)
 
 (use controller/pass/pass-signal stop-if-signalled)
+(use controller/pass/pass-loop pass-turn repeat-passes)
 
 (use controller/pass/pass-pause pause-after-pass
                                 pause-before-retry)
@@ -36,40 +38,46 @@
   printed)
 
 (defn run-controller-loop (context state)
+  (repeat-passes state
+    (fn (current) (pass-turn-of context current))))
+
+(defn pass-turn-of (context state)
   (match (run-pass context (ref (at-pass-start state)))
     ((ok done)
-     (run-after-pass context
-                     (clone (:state done))
-                     (:progress done)))
+     (turn-after-pass context
+                      (clone (:state done))
+                      (:progress done)))
     ((err halted)
-     (run-after-halt context
-                     (clone (:state halted))
-                     (->ended-pass :halt (clone (:halt halted))
-                                   :events halt-events/pending)))))
+     (turn-after-halt context
+                      (clone (:state halted))
+                      (->ended-pass :halt (clone (:halt halted))
+                                    :events halt-events/pending)))))
 
-(defn run-after-pass (context state progress)
+(defn turn-after-pass (context state progress)
   (match (print-pass-events context state progress)
     ((err halt)
-     (run-after-halt context
-                     (clone state)
-                     (->ended-pass :halt halt :events halt-events/printed)))
+     (turn-after-halt context
+                      (clone state)
+                      (->ended-pass :halt halt :events halt-events/printed)))
     ((ok next-state)
-     (run-unless-signalled context next-state
-                           (clone (:outcome progress))))))
+     (turn-unless-signalled context next-state
+                            (clone (:outcome progress))))))
 
-(defn run-after-halt (context state stop)
+(type turn-after-halt
+  (fn ((ref run-context) run-state ended-pass) pass-turn))
+
+(defn turn-after-halt (context state stop)
   (match (halt-retry (ref (:busy state))
                      (ref (:halt stop)))
     ((some plan)
-     (run-controller-loop context
-                          (pause-before-retry
-                            (:settings context)
-                            (printed-before-retry context state stop)
-                            plan)))
-    (none (halt-end (clone (:halt stop))
-                    (halt-progress context state stop)
-                    (:counted-failures state)
-                    (scoped-roadmap state)))))
+     (pass-turn/next (pause-before-retry
+                       (:settings context)
+                       (printed-before-retry context state stop)
+                       plan)))
+    (none (pass-turn/ended (halt-end (clone (:halt stop))
+                                     (halt-progress context state stop)
+                                     (:counted-failures state)
+                                     (scoped-roadmap state))))))
 
 (type printed-before-retry
   (fn ((ref run-context) run-state (ref ended-pass))
@@ -85,20 +93,22 @@
                                    (halt-items (ref (:halt stop)))))
     (printed (clone (:progress state)))))
 
-(defn run-unless-signalled (context state outcome)
+(type turn-unless-signalled
+  (fn ((ref run-context) run-state pass-outcome) pass-turn))
+
+(defn turn-unless-signalled (context state outcome)
   (match (stop-if-signalled)
     ((err halt)
-     (halt-end halt
-               (clone (:progress state))
-               (:counted-failures state)
-               (scoped-roadmap state)))
-    ((ok _) (run-completed-pass context state outcome))))
+     (pass-turn/ended (halt-end halt
+                                (clone (:progress state))
+                                (:counted-failures state)
+                                (scoped-roadmap state))))
+    ((ok _) (turn-after-completed-pass context state outcome))))
 
-(defn run-completed-pass (context state outcome)
+(defn turn-after-completed-pass (context state outcome)
   (match (:run-mode (:settings context))
-    (one-pass (one-pass-end (ref (:outage-memory state))))
-    (polling (run-controller-loop
-               context
+    (one-pass (pass-turn/ended (one-pass-end (ref (:outage-memory state)))))
+    (polling (pass-turn/next
                (pause-after-pass (:settings context) outcome state)))))
 
 (type one-pass-end
