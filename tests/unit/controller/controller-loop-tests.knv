@@ -1,0 +1,70 @@
+(use support/factories/controller-settings a-controller-settings)
+(use support/factories/factory-configs a-factory-config)
+(use support/factories/passes a-pass-progress)
+(use support/factories/rmap-events event-list->json)
+(use support/factories/run-states a-run-state)
+(use controller/controller-loop run-controller-loop)
+
+(use controller/pass/context/run-context ->run-context
+                                         run-context)
+
+(use controller/pass/pass-halt pass-halt)
+
+(use controller/pass/pass-result ->halted-pass ->passed
+                                 halted-pass passed)
+
+(use controller/rmap/program/rmap-access ->rmap-access
+                                         ->rmap-output)
+
+(use controller/run/run-end run-end)
+(use controller/run/run-mode run-mode)
+(use controller/run/run-state run-state)
+(use controller/run/stop-signal stop-signal)
+
+(def pass-count 100000)
+
+(defn a-polling-context ()
+  (->run-context :repo (str "fake-repo")
+                 :settings (assoc (a-controller-settings)
+                                  :rmap (->rmap-access
+                                          :run-rmap read-empty-log
+                                          :relay-rmap relay-nothing)
+                                  :poll-seconds 0
+                                  :run-mode run-mode/polling)
+                 :start-config (a-factory-config)))
+
+(defn read-empty-log (_repo _command)
+  (ok (event-list->json (vec))))
+
+(defn relay-nothing (_repo _command)
+  (->rmap-output :code 0 :stdout (str "") :stderr (str "")))
+
+(type pass-until-the-count
+  (fn ((ref run-context) (ref run-state))
+    (result passed halted-pass)))
+
+(defn pass-until-the-count (_context state)
+  (if (< (:counted-failures state) pass-count)
+    (ok (->passed :progress (a-pass-progress)
+                  :state (with-one-more-merge-failure state)))
+    (err (->halted-pass :halt (pass-halt/signalled stop-signal/sigterm (vec))
+                        :state (clone state)))))
+
+(type with-one-more-merge-failure
+  (fn ((ref run-state)) run-state))
+
+(defn with-one-more-merge-failure (state)
+  (assoc (clone state)
+         :counted-failures (inc (:counted-failures state))))
+
+(defn passes-before-stop (end)
+  (match end
+    ((run-end/signalled run) (some (:counted-failures run)))
+    (_ none)))
+
+(deftest the-loop-runs-100000-passes-on-the-default-stack
+  (assert (= (passes-before-stop (run-controller-loop
+                                   pass-until-the-count
+                                   (a-polling-context)
+                                   (assoc (a-run-state) :counted-failures 0)))
+             (some pass-count))))
