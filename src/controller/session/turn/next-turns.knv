@@ -1,15 +1,26 @@
 (module
-  "Reads the turns that the lines of rmap next give worker and reviewer sessions.")
+  "Reads the turns that the lines of rmap next give worker and reviewer sessions, and names the worker session of a turn whose session ended.")
 
 (use controller/rmap/action-kind action-kind)
-(use controller/rmap/next-action next-action worker-session)
-(use controller/rmap/next-line next-line subject)
+
+(use controller/rmap/next-action next-action worker-action?
+                                 worker-session)
+
+(use controller/rmap/next-line line-detail next-line
+                               subject)
+
+(use controller/session/name/session-name worker-session-name)
 
 (use controller/session/turn/session-turn ->session-turn
+                                          session-claim
                                           session-turn
                                           turn-kind)
 
 (export session-turns)
+
+(defstruct turn-session
+  :name string
+  :claim session-claim)
 
 (type session-turns
   (fn ((ref (vec next-line)))
@@ -24,32 +35,69 @@
 
 (defn with-line-turns (turns line)
   (match (:subject line)
-    ((item id _)
+    ((item id detail)
      (reduce (:actions line) turns
-       (fn (found action) (with-action-turn found id action))))
+       (fn (found action)
+         (with-action-turn found id detail action))))
     (_ turns)))
 
 (type with-action-turn
   (fn ((vec session-turn)
        (ref string)
+       (ref line-detail)
        (ref next-action))
     (vec session-turn)))
 
-(defn with-action-turn (turns item action)
-  (match (action-turn item action)
+(defn with-action-turn (turns item detail action)
+  (match (action-turn item detail action)
     ((some turn) (do (push! turns turn) turns))
     (none turns)))
 
-(defn action-turn (item action)
+(type action-turn
+  (fn ((ref string)
+       (ref line-detail)
+       (ref next-action))
+    (option session-turn)))
+
+(defn action-turn (item detail action)
+  (then-some (turn-kind-of (:kind action))
+    (fn (kind)
+      (map-some (session-of-action item detail action (ref kind))
+        (fn (session)
+          (->session-turn :item (clone item)
+                          :kind kind
+                          :session (clone (:name session))
+                          :claim (clone (:claim session))
+                          :started none))))))
+
+(type session-of-action
+  (fn ((ref string)
+       (ref line-detail)
+       (ref next-action)
+       (ref turn-kind))
+    (option turn-session)))
+
+(defn session-of-action (item detail action kind)
   (match (worker-session action)
-    ((some session)
-     (map-some (turn-kind-of (:kind action))
-       (fn (kind)
-         (->session-turn :item (clone item)
-                         :kind kind
-                         :session session
-                         :started none))))
-    (none none)))
+    ((some name)
+     (some (->turn-session :name name :claim session-claim/held)))
+    (none (ended-session item detail action kind))))
+
+(type ended-session
+  (fn ((ref string)
+       (ref line-detail)
+       (ref next-action)
+       (ref turn-kind))
+    (option turn-session)))
+
+(defn ended-session (item detail action kind)
+  (if (and (worker-action? action) (claimable? kind))
+    (some (->turn-session :name (worker-session-name (:kind detail) item)
+                          :claim session-claim/ended))
+    none))
+
+(defn claimable? (kind)
+  (match kind (turn-kind/review false) (_ true)))
 
 (defn turn-kind-of (kind)
   (match kind
