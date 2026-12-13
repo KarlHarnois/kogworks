@@ -1,19 +1,25 @@
 (module
-  "Reads a build's mergeable state before a review starts, and hands a conflicting build back to its worker instead.")
+  "Reads a build's pull request state before a review starts: a merged one opens on its merged head, a closed one goes to the manager, and a conflicting one goes back to its worker.")
 
 (use controller/failure/failure controller-error)
 
 (use controller/outage/outage-failure before-change
                                       with-outage-action)
 
+(use controller/item/notice-kind notice-kind)
 (use controller/merge/check/merge-conflict resolve-conflict)
 (use controller/merge/check/merge-state read-merge-state)
-(use controller/merge/check/merge-state-record mergeable)
+
+(use controller/merge/check/merge-state-record merge-state
+                                               mergeable
+                                               pr-state)
+
 (use controller/worker/hand-back-route hand-back-route)
 (use controller/merge/merge-outcome conflict-resolution)
 (use controller/merge/merge-settings merge-settings)
 (use controller/merge/check/merge-target-record merge-target)
 (use controller/merge/check/merge-target read-merge-target)
+(use controller/review/gate/merged-head fetch-merged-head)
 (use controller/rmap/program/rmap-access rmap-access)
 
 (use controller/worker/revived revived revived-map
@@ -28,6 +34,8 @@
 
 (defenum review-gate
   open
+  (merged string)
+  closed
   (conflicted conflict-resolution)
   pending)
 
@@ -79,7 +87,31 @@
                    (fn (found)
                      (->gated-review :gate found :target (clone target)))))))
 
+(type gate-for-state
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref hand-back-route)
+       (ref merge-settings)
+       (ref string)
+       (ref merge-target)
+       (ref merge-state))
+    (revived (result review-gate controller-error))))
+
 (defn gate-for-state (rmap repo route settings item target state)
+  (match (:state state)
+    (pr-state/merged (unrevived
+                       (map-ok (fetch-merged-head repo item
+                                                  (ref (:pull-request target)))
+                               (fn (branch) (review-gate/merged branch)))))
+    (pr-state/closed (unrevived (ok (closed-gate target))))
+    ((pr-state/open _)
+     (open-gate rmap repo route settings item target state))))
+
+(defn closed-gate (target)
+  (if (contains? (:notice-kinds target) notice-kind/pr-closed)
+    review-gate/pending review-gate/closed))
+
+(defn open-gate (rmap repo route settings item target state)
   (match (:mergeable state)
     (mergeable/clean (unrevived (ok review-gate/open)))
     (mergeable/unknown (unrevived (ok review-gate/pending)))
