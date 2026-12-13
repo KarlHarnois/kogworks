@@ -6,6 +6,7 @@
 - The head commit is `{{head}}`.
 - The base branch is `{{base}}`.
 - The acceptance criteria are {{criteria}}.
+- The scratch directory is `{{scratch}}`. It lies outside the repository and its worktrees, and the controller deletes it with the session.
 
 ## Start
 
@@ -79,7 +80,7 @@ rmap item verify {{item}} <position> --failed --head {{head}} --reviewer {{sessi
 
 **The manager reads every finding only from rmap.**
 
-**The findings document is `target/scratch/{{session}}-findings.json`.** Create its directory with `mkdir -p target/scratch`. Write the findings document in this format:
+**The findings document is `{{scratch}}/{{session}}-findings.json`.** Create its directory with `mkdir -p "{{scratch}}"`. Write the findings document in this format:
 
 ```json
 {"findings": [{"kind": "blocking", "text": "<what is wrong and what to change>", "file": "src/x.knv", "line": 12}]}
@@ -158,7 +159,7 @@ rmap ruling list --item {{item}}
 **Record the review verdict with `rmap pr review`.** Run:
 
 ```sh
-rmap pr review {{item}} --verdict <approve|changes> --kind behavior --head {{head}} --reviewer {{session}} --findings target/scratch/{{session}}-findings.json
+rmap pr review {{item}} --verdict <approve|changes> --kind behavior --head {{head}} --reviewer {{session}} --findings "{{scratch}}/{{session}}-findings.json"
 ```
 
 **Choose the verdict by the criteria and the findings.** If every criterion holds and no blocking finding stands, use `--verdict approve`. If any criterion fails, or a blocking finding stands, use `--verdict changes`.
