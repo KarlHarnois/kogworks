@@ -1,0 +1,138 @@
+(use support/recorded-commands records-command?)
+
+(use support/factories/rmap-items a-session-document
+                                  an-item-document
+                                  an-item-show-document
+                                  item-show->json
+                                  ready-list->json)
+
+(use support/factories/rmap-next item-entry next-action-of
+                                 next-list->json)
+
+(use support/factories/rmap-pull-requests a-pull-request-document)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes)
+
+(use support/fixtures/git-fixture build-origin-repo
+                                  push-origin-branch)
+
+(def review-item (str "rm-0009"))
+
+(def review-branch (str "build-rm-0009"))
+
+(def review-head
+  (str "abcdef0123456789abcdef0123456789abcdef01"))
+
+(def branch-fetch
+  (str "git fetch --quiet origin build-rm-0009"))
+
+(defn setup-with-origin-branch (name settings)
+  (let-try (root (setup name settings)
+            _ (push-origin-branch (clone root) (clone review-branch)))
+    (ok root)))
+
+(defn setup (name settings)
+  (let (root (str "target/knave/controller-tests/origin-branch-" name))
+    (let-try (_ (prepare-repo (as-str root))
+              _ (build-origin-repo (clone root))
+              _ (write-fakes (as-str root) settings))
+      (ok root))))
+
+(defn review-settings ()
+  (assoc (default-settings (review-next)
+                           (ready-list->json (vec)))
+         :item-json (review-item-json)))
+
+(defn review-next ()
+  (next-list->json (vec (item-entry review-item "build"
+                                    (next-action-of "review" "controller")))))
+
+(defn review-item-json ()
+  (item-show->json (assoc (an-item-show-document)
+                          :item (assoc (an-item-document)
+                                       :id (clone review-item)
+                                       :title (str "Print the stop summary")
+                                       :kind (str "build")
+                                       :status (str "in_review")
+                                       :criteria (vec (str "the controller starts one reviewer"))
+                                       :session (some (assoc (a-session-document)
+                                                             :name (clone review-branch)
+                                                             :branch (clone review-branch)
+                                                             :kind (str
+                                                                     "work"))))
+                          :pull-request (some (assoc (a-pull-request-document)
+                                                     :number 12
+                                                     :head (clone review-head)
+                                                     :approved false
+                                                     :approval-head (clone review-head)
+                                                     :reviews (vec))))))
+
+(defn run-once (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--once"))))
+
+(defn run-passes (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll") (str "0"))))
+
+(defn sequence-text (root)
+  (unwrap-ok (read-text (as-str (str root "/sequence")))))
+
+(defn git-log (root)
+  (unwrap-ok (read-text (as-str (str root "/git.log")))))
+
+(type occurrences
+  (fn ((ref str) (ref str)) int))
+
+(defn occurrences (text part)
+  (- (len (collect (split text part))) 1))
+
+(deftest starts-a-reviewer-from-a-build-branch-that-only-origin-holds
+  (let (root (unwrap-ok (setup-with-origin-branch "only-origin"
+                                                  (review-settings))))
+    (let (output (unwrap-ok (run-once root)))
+      (assert (= (exit-code output) 0))
+      (assert (records-command? (git-log root) (as-str branch-fetch)))
+      (assert (records-command? (sequence-text root)
+                                (as-str (str "rmap review start "
+                                             review-item))))
+      (assert (contains? (sequence-text root)
+                         (as-str (str " --base-branch origin/"
+                                      review-branch
+                                      " --prompt")))))))
+
+(deftest reports-a-missing-build-branch-before-rmap-opens-a-review
+  (let (root (unwrap-ok (setup "missing" (review-settings))))
+    (let (output (unwrap-ok (run-once root)))
+      (assert (= (exit-code output) 0))
+      (assert (not (records-command? (sequence-text root) "rmap review start")))
+      (assert (not (records-command? (sequence-text root)
+                                     "ringleader new --name review-")))
+      (assert (contains? (stderr-text output) (as-str branch-fetch)))
+      (assert (contains?
+                (stderr-text output)
+                "the controller stopped before rmap opened a session")))))
+
+(deftest names-the-manager-only-on-the-pass-that-tells-it
+  (let (root (unwrap-ok (setup "told-once"
+                               (assoc (review-settings) :stop-after 5))))
+    (let (output (unwrap-ok (run-passes root))
+          sequence (sequence-text root))
+      (assert (> (occurrences (as-str (git-log root))
+                              (as-str branch-fetch))
+                 1))
+      (assert (= (occurrences (as-str sequence)
+                              "ringleader send fake-manager review:")
+                 1))
+      (assert (= (occurrences (as-str (stderr-text output))
+                              "message sent to fake-manager")
+                 (occurrences (as-str sequence)
+                              "ringleader send fake-manager"))))))
