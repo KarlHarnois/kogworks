@@ -6,9 +6,13 @@
 
 (use controller/failure/failure controller-error)
 
-(use controller/item/detail/item-claim claimed-branch
-                                       unclaimed?)
+(use controller/item/detail/item-claim claim-error->message
+                                       claimed-branch)
 
+(use controller/item/detail/item-session item-session
+                                         item-session-of)
+
+(use controller/rmap/fields field-error->message)
 (use controller/rmap/json json-error->message parse-json)
 
 (use controller/merge/merge-commands log-command
@@ -40,28 +44,36 @@
   (let (request (->item-read :action (str action) :item (clone item))
         command (show-command item))
     (let-try (document (read-json rmap repo (ref request) (ref command) "item")
-              branch (read-claimed-branch rmap repo
-                                          (ref request)
-                                          (ref document)))
+              session (map-err (item-session-of (ref document))
+                        (fn (failure)
+                          (invalid-json (ref request)
+                                        (ref command)
+                                        "item"
+                                        (field-error->message failure))))
+              branch (read-branch rmap repo (ref request) session))
       (map-err (read (ref document) branch)
         (fn (reason)
           (invalid-json (ref request) (ref command) "item" reason))))))
 
-(defn read-claimed-branch (rmap repo request document)
-  (if (unclaimed? document)
-    (read-log-branch rmap repo request)
-    (ok none)))
+(defn read-branch (rmap repo request session)
+  (match session
+    ((claimed branch) (ok branch))
+    (unclaimed (read-log-branch rmap repo request))))
 
 (type read-log-branch
   (fn ((ref rmap-access)
        (ref str)
        (ref item-read))
-    (result (option string) controller-error)))
+    (result string controller-error)))
 
 (defn read-log-branch (rmap repo request)
   (let (command (log-command (:item request)))
     (let-try (log (read-json rmap repo request (ref command) "log"))
-      (ok (claimed-branch (ref log))))))
+      (map-err (claimed-branch (ref log))
+        (fn (failure)
+          (invalid-output request
+                          (ref command)
+                          (claim-error->message failure)))))))
 
 (defn read-json (rmap repo request command noun)
   (match (run-rmap rmap repo command)
@@ -79,11 +91,15 @@
                                :item (some (clone (:item request))))))))))
 
 (defn invalid-json (request command noun reason)
-  (controller-error/command-failed
-    (->action-failure :effect command-effect/no-ledger-change
-                      :action (clone (:action request))
-                      :item (some (clone (:item request)))
-                      :command (rmap-command->label command)
-                      :code 0
-                      :detail (str "invalid " noun " JSON: " reason)
-                      :rmap-error none)))
+  (invalid-output request command
+                  (str "invalid " noun " JSON: " reason)))
+
+(defn invalid-output (request command detail)
+  (controller-error/command-failed (->action-failure
+                                     :effect command-effect/no-ledger-change
+                                     :action (clone (:action request))
+                                     :item (some (clone (:item request)))
+                                     :command (rmap-command->label command)
+                                     :code 0
+                                     :detail detail
+                                     :rmap-error none)))
