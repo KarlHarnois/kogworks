@@ -1,0 +1,104 @@
+(use controller/session/scratch/session-scratch ->cache-environment
+                                                scratch-root
+                                                session-scratch)
+
+(use support/fixtures/controller-fixture absolute-path
+                                         make-dir read-text
+                                         reset-dir)
+
+(use support/fixtures/worktree-fixture run-shell)
+
+(def cargo-root "target/knave/session-scratch-tests")
+
+(def main-checkout-with-worktree
+  (str "mkdir main\n" "cd main\n" "git init -q\n" "printf '"
+       workspace-manifest "' > Cargo.toml\n"
+       "git add Cargo.toml\n"
+       "git -c user.name=fake -c user.email=fake@example.com commit -qm first\n"
+       "git worktree add -q -b build-rm-0001 ../worktree\n"))
+
+(def workspace-manifest
+  "[workspace]\nmembers = []\nresolver = \"2\"\n")
+
+(def cargo-new-package
+  "cargo new -q --vcs none scratch-package")
+
+(defn manifest-after-cargo-new (name scratch-of)
+  (let-try (root (prepared-root name)
+            _ (run-cargo-new (as-str root)
+                             (scratch-of (as-str root))))
+    (read-text (as-str (str root "/main/Cargo.toml")))))
+
+(defn run-cargo-new (root scratch)
+  (run-shell root
+             (as-str (str "mkdir -p '" scratch "'\n" "cd '"
+                          scratch "'\n"
+                          cargo-new-package))))
+
+(defn prepared-root (name)
+  (let (root (str cargo-root "/" name))
+    (let-try (_ (reset-dir (as-str root))
+              _ (make-dir (as-str root))
+              absolute (absolute-path (as-str root))
+              _ (run-shell (as-str absolute)
+                           (as-str main-checkout-with-worktree)))
+      (ok absolute))))
+
+(defn session-scratch-of (root)
+  (session-scratch (as-str (str root "/cache/kogworks/scratch"))
+                   (as-str (str root "/main"))
+                   "build-rm-0001"))
+
+(defn git-dir-scratch-of (root)
+  (str root
+       "/main/.git/worktrees/build-rm-0001/kogworks-scratch"))
+
+(defn an-environment ()
+  (->cache-environment :cache-home (some (str "/home/fake/.custom-cache"))
+                       :home (some (str "/home/fake"))
+                       :temp (str "/tmp")))
+
+(deftest places-the-scratch-root-in-the-xdg-cache-home
+  (let (environment (assoc (an-environment)
+                           :cache-home (some (str "/home/fake/.custom-cache"))))
+    (assert (= (scratch-root (ref environment))
+               (str "/home/fake/.custom-cache/kogworks/scratch")))))
+
+(deftest places-the-scratch-root-in-the-home-cache-without-an-xdg-cache-home
+  (let (environment (assoc (an-environment)
+                           :cache-home none
+                           :home (some (str "/home/fake"))))
+    (assert (= (scratch-root (ref environment))
+               (str "/home/fake/.cache/kogworks/scratch")))))
+
+(deftest ignores-a-relative-xdg-cache-home
+  (let (environment (assoc (an-environment)
+                           :cache-home (some (str "relative/cache"))
+                           :home (some (str "/home/fake"))))
+    (assert (= (scratch-root (ref environment))
+               (str "/home/fake/.cache/kogworks/scratch")))))
+
+(deftest places-the-scratch-root-in-the-temp-directory-without-a-home
+  (let (environment (assoc (an-environment)
+                           :cache-home none
+                           :home (some (str ""))
+                           :temp (str "/tmp")))
+    (assert (= (scratch-root (ref environment))
+               (str "/tmp/kogworks/scratch")))))
+
+(deftest names-the-repository-folder-and-the-session-under-the-root
+  (assert (= (session-scratch "/home/fake/.cache/kogworks/scratch"
+                              "/home/fake/projects/fake-repo"
+                              "build-rm-0001")
+             (str
+               "/home/fake/.cache/kogworks/scratch/fake-repo/build-rm-0001"))))
+
+(deftest cargo-new-in-a-session-scratch-leaves-the-main-checkout-manifest-unchanged
+  (assert (= (unwrap-ok (manifest-after-cargo-new "session-scratch"
+                                                  session-scratch-of))
+             (str workspace-manifest))))
+
+(deftest cargo-new-under-the-git-dir-changes-the-main-checkout-manifest
+  (assert (not= (unwrap-ok (manifest-after-cargo-new "git-dir-scratch"
+                                                     git-dir-scratch-of))
+                (str workspace-manifest))))
