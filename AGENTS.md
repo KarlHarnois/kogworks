@@ -42,7 +42,7 @@ KOGWORKS_SKIP_CONVERGENCE=1 knave test
 
 **After `knave build`, `knave task sync-readme-help` rewrites the Usage section of `README.md` from `kog --help`.** If the task changes `README.md`, commit `README.md` with your change. NEVER edit the Usage section by hand: the `Kogworks` workflow fails when the section differs from the help output.
 
-**`README.md` holds only a one-line description, the install steps, a short getting-started example and the Usage section.** NEVER describe a feature, a controller rule or a log line in `README.md`. The help text and the code describe them.
+**`README.md` holds only a one-line description, the install steps, a short getting-started example and the Usage section.** NEVER describe a feature, a controller rule or a log line in `README.md`. Tests and item criteria describe behavior. The help of a command says only what the command does and when to run it.
 
 ## Architecture
 

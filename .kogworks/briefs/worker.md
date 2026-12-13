@@ -53,7 +53,7 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 
 **Use `knave-commandant` for command-line work.** NEVER hand-roll argument parsing.
 
-**Keep the help description of a command to one line.**
+**Keep the one-line summary of a command's help to one line.** Keep the longer description of a command's help to at most 3 sentences. NEVER add a sentence to the help of a command to describe a behavior: tests and item criteria describe behavior.
 
 **Follow the gate in `AGENTS.md`.** If a command fails, fix the cause and rerun it at most twice. If the command still fails, record a question report and stop.
 
