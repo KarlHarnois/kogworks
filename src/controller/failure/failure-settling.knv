@@ -1,5 +1,5 @@
 (module
-  "Settles the failures of a pass against the merge failure limit: reports the kept ones, counts them, and halts on the one that stops the run.")
+  "Settles the failures of a pass against the merge failure limit: reports the kept ones, counts them, and halts on the one that stops the run or when the wall clock cannot be read.")
 
 (use controller/pass/context/pass-context pass-context
                                           pass-remote)
@@ -10,10 +10,8 @@
 (use controller/manager/manager-report configured-manager
                                        report-to-manager)
 
-(use controller/outage/outage-watch ->outage-clock)
-
-(use controller/run/run-clock elapsed-seconds
-                              quiet-after-mark)
+(use controller/run/run-clock quiet-after-mark)
+(use controller/outage/outage-clock-read read-outage-clock)
 
 (use controller/failure/failure-plan ->failure-tally
                                      failure-plan
@@ -52,9 +50,8 @@
     ((some signal)
      (err (signalled-pass state failures signal
                           (clone (:items carry)))))
-    (none (settled-plan context state
-                        (plan-of (:settings context) state failures)
-                        carry))))
+    (none (then-ok (planned context state failures (clone carry))
+            (fn (plan) (settled-plan context state plan carry))))))
 
 (type halted-by-break
   (fn ((ref pass-context) (ref run-state) pass-break)
@@ -77,9 +74,20 @@
                        (ref failures)
                        signal
                        (clone (:items halt-carry))))
-      (none (stopped-by-plan context state
-                             (plan-of (:settings context) state (ref failures))
-                             stop halt-carry)))))
+      (none (stopped-by-planned
+              context state
+              (planned context state (ref failures) (clone halt-carry))
+              stop halt-carry)))))
+
+(defn stopped-by-planned (context state planned stop carry)
+  (match planned
+    ((ok plan) (stopped-by-plan context state plan stop carry))
+    ((err halted) halted)))
+
+(defn planned (context state failures carry)
+  (map-err (plan-of (:settings context) state failures)
+    (fn (failure)
+      (halted-by context failure (clone state) carry))))
 
 (type with-stop-items
   (fn (pass-carry (ref pass-stop)) pass-carry))
@@ -103,18 +111,15 @@
        (err (halted-by context failure next carry))))))
 
 (defn plan-of (settings state failures)
-  (plan-failures (ref (->failure-tally :counted (:counted-failures state)
-                                       :limit (:max-merge-failures settings)
-                                       :outages (clone (:outage-memory state))
-                                       :clock (outage-clock-of settings)
-                                       :stale-memory (clone (:stale-memory
-                                                              state))))
-                 failures))
-
-(defn outage-clock-of (settings)
-  (->outage-clock :now (elapsed-seconds (:started settings))
-                  :patience (:network-patience-seconds settings)
-                  :run-mode (clone (:run-mode settings))))
+  (map-ok (read-outage-clock settings)
+    (fn (clock)
+      (plan-failures (ref (->failure-tally
+                            :counted (:counted-failures state)
+                            :limit (:max-merge-failures settings)
+                            :outages (clone (:outage-memory state))
+                            :clock clock
+                            :stale-memory (clone (:stale-memory state))))
+                     failures))))
 
 (type reported-state
   (fn ((ref pass-context)
