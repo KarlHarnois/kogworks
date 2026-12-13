@@ -1,0 +1,113 @@
+(use support/recorded-commands command-position
+                               records-command?)
+
+(use support/session-starts session-start-line)
+(use support/factories/rmap-items ready-list->json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(defstruct ended-item
+  :id string
+  :fixture string)
+
+(defn setup (name)
+  (let (root (str "target/knave/controller-tests/claim-" name))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root)
+                            (default-settings (rmap-fixture
+                                                "next/next-ended.json")
+                                              (ready-list->json (vec)))))
+    (unwrap-ok (write-text (as-str (str root "/sessions.json"))
+                           (as-str (unwrap-ok (slurp "tests/fixtures/ringleader/list.json")))))
+    (write-claimed root (dispatched-item))
+    (write-claimed root (fixing-item))
+    root))
+
+(defn write-claimed (root item)
+  (unwrap-ok (write-text (as-str (str root "/item-" (:id item) ".json"))
+                         (as-str (rmap-fixture (:fixture item))))))
+
+(defn dispatched-item ()
+  (->ended-item :id (str "rm-dae9")
+                :fixture (str "claim/claimed-dispatched-item.json")))
+
+(defn fixing-item ()
+  (->ended-item :id (str "rm-5a92")
+                :fixture (str "claim/claimed-fixing-item.json")))
+
+(defn rmap-fixture (name)
+  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/" name)))))
+
+(defn run-once (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--once"))))
+
+(defn claims-then-starts? (root item)
+  (let (sequence (sequence-text root))
+    (< (command-position (ref sequence)
+                         (as-str (claim-line item)))
+       (command-position (ref sequence)
+                         (as-str (start-line root item))))))
+
+(defn sequence-text (root)
+  (match (read-text (as-str (str root "/sequence")))
+    ((ok text) text)
+    ((err _) (str))))
+
+(defn claim-line (item)
+  (str "rmap item claim " item " --session build-" item))
+
+(defn start-line (root item)
+  (unwrap-ok (session-start-line root
+                                 (as-str (str "build-" item))
+                                 " --agent fake-agent")))
+
+(deftest claims-a-dispatched-item-whose-session-ended-under-the-worker-session-name
+  (let (root (setup "dispatched-claim")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? (sequence-text root)
+                              (as-str (claim-line "rm-dae9"))))))
+
+(deftest starts-the-worker-of-a-dispatched-item-after-its-claim
+  (let (root (setup "dispatched-start")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (claims-then-starts? root "rm-dae9"))))
+
+(deftest claims-a-fixing-item-whose-session-ended-under-the-worker-session-name
+  (let (root (setup "fixing-claim")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? (sequence-text root)
+                              (as-str (claim-line "rm-5a92"))))))
+
+(deftest starts-the-worker-of-a-fixing-item-after-its-claim
+  (let (root (setup "fixing-start")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (claims-then-starts? root "rm-5a92"))))
+
+(deftest keeps-the-ended-session-branch-and-base-in-the-claim
+  (let (root (setup "branch")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (not (records-command? (sequence-text root)
+                                   "rmap item claim rm-dae9 --session build-rm-dae9 --branch")))))
+
+(deftest prints-one-line-for-each-claim
+  (let (root (setup "log")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (stderr-text output)
+                       "worker  started build-rm-dae9 · claimed after its session ended"))
+    (assert (contains? (stderr-text output)
+                       "worker  started build-rm-5a92 · claimed after its session ended"))))

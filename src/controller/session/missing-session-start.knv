@@ -1,5 +1,5 @@
 (module
-  "Starts a worker or reviewer session that rmap names on its turn while the runner does not list it, and reports the outcome.")
+  "Starts a worker or reviewer session that rmap names on its turn while the runner does not list it, or claims and starts the worker of a turn whose session ended, and reports the outcome.")
 
 (use controller/failure/failure controller-error)
 (use controller/log/render/log-status log-status)
@@ -11,7 +11,11 @@
 (use controller/session/session-command run-command)
 (use controller/session/session-route session-route)
 (use controller/session/session-start missing-start-command)
-(use controller/session/step/session-step missing-turn)
+
+(use controller/session/step/session-step missing-turn
+                                          start-kind)
+
+(use controller/worker/ended-claim claim-ended)
 (use controller/log/item/turn-log print-turn)
 (use controller/manager/turn-notice start-failure-notice)
 
@@ -27,21 +31,47 @@
   (let (turn (:turn (:record missing)))
     (match (start-missing route missing)
       ((ok _)
-       (->unsent-report
-         :unsent unsent
-         :last-line (print-turn
-                      route turn log-status/waiting
-                      (str "started " (:session turn) " · was missing"))))
+       (->unsent-report :unsent unsent
+                        :last-line (print-turn route turn
+                                               log-status/waiting
+                                               (str "started "
+                                                    (:session turn)
+                                                    " · "
+                                                    (start-reason (:start-kind missing))))))
       ((err failure)
        (notify-unless-stopped route turn
                               (start-failure-notice turn (ref failure))
                               unsent)))))
+
+(defn start-reason (kind)
+  (match kind
+    (start-kind/claim (str "claimed after its session ended"))
+    (_ (str "was missing"))))
 
 (type start-missing
   (fn ((ref session-route) (ref missing-turn))
     (result string controller-error)))
 
 (defn start-missing (route missing)
+  (match (:start-kind missing)
+    (start-kind/claim (claim-and-start route missing))
+    (_ (start-named-session route missing))))
+
+(type claim-and-start
+  (fn ((ref session-route) (ref missing-turn))
+    (result string controller-error)))
+
+(defn claim-and-start (route missing)
+  (let-try (_ (claim-ended (:rmap route)
+                           (as-str (:repo route))
+                           (:turn (:record missing))))
+    (start-named-session route missing)))
+
+(type start-named-session
+  (fn ((ref session-route) (ref missing-turn))
+    (result string controller-error)))
+
+(defn start-named-session (route missing)
   (let-try (command (missing-start-command (:files route)
                                            (:rmap route)
                                            (as-str (:repo route))
