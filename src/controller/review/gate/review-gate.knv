@@ -2,23 +2,22 @@
   "Reads a build's pull request state before a review starts: a merged one opens on its merged head, a closed one goes to the manager, and a conflicting one goes back to its worker.")
 
 (use controller/failure/failure controller-error)
-
-(use controller/outage/outage-failure before-change
-                                      with-outage-action)
-
+(use controller/outage/outage-failure with-outage-action)
 (use controller/item/notice-kind notice-kind)
 (use controller/merge/check/merge-conflict resolve-conflict)
-(use controller/merge/check/merge-state read-merge-state)
 
 (use controller/merge/check/merge-state-record merge-state
-                                               mergeable
-                                               pr-state)
+                                               mergeable)
 
 (use controller/worker/hand-back-route hand-back-route)
 (use controller/merge/merge-outcome conflict-resolution)
 (use controller/merge/merge-settings merge-settings)
 (use controller/merge/check/merge-target-record merge-target)
-(use controller/merge/check/merge-target read-merge-target)
+(use controller/review/gate/pull-request-read read-pull-request)
+
+(use controller/review/gate/review-path pr-state->review-path
+                                        review-path)
+
 (use controller/review/gate/merged-checkout fetch-merged-checkout)
 (use controller/review/gate/review-checkout review-checkout)
 (use controller/rmap/program/rmap-access rmap-access)
@@ -28,10 +27,6 @@
 
 (export ->gated-review check-review-gate closed-notice
         gated-review review-gate)
-
-(defenum closed-notice
-  due
-  sent)
 
 (defstruct gated-review
   :gate review-gate
@@ -43,6 +38,10 @@
   (closed closed-notice)
   (conflicted conflict-resolution)
   pending)
+
+(defenum closed-notice
+  due
+  sent)
 
 (type check-review-gate
   (fn ((ref rmap-access)
@@ -71,26 +70,20 @@
     (revived (result gated-review controller-error))))
 
 (defn read-review-gate (rmap repo route settings item)
-  (match (read-gate-state rmap repo item)
+  (match (read-pull-request rmap repo item)
     ((ok read)
-     (gated-in-state rmap repo route settings item
-                     (first read)
-                     (second read)))
+     (gated-in-state rmap repo route settings item read))
     ((err failure) (unrevived (err failure)))))
 
-(defn read-gate-state (rmap repo item)
-  (let-try (target (read-merge-target rmap repo item)
-            state (before-change "review" (read-merge-state repo item target)))
-    (ok (pair target state))))
-
-(defn gated-in-state (rmap repo route settings item target state)
+(defn gated-in-state (rmap repo route settings item read)
   (revived-map (gate-for-state rmap repo route settings item
-                               (ref target)
-                               (ref state))
+                               (ref (:target read))
+                               (ref (:state read)))
                (fn (gate)
                  (map-ok gate
                    (fn (found)
-                     (->gated-review :gate found :target (clone target)))))))
+                     (->gated-review :gate found
+                                     :target (clone (:target read))))))))
 
 (type gate-for-state
   (fn ((ref rmap-access)
@@ -103,14 +96,14 @@
     (revived (result review-gate controller-error))))
 
 (defn gate-for-state (rmap repo route settings item target state)
-  (match (:state state)
-    (pr-state/merged
+  (match (pr-state->review-path (:state state))
+    (review-path/merged-head
       (unrevived (map-ok (fetch-merged-checkout repo item
                                                 (ref (:pull-request target)))
                          (fn (checkout) (review-gate/merged checkout)))))
-    (pr-state/closed (unrevived (ok (closed-gate target))))
-    ((pr-state/open _)
-     (open-gate rmap repo route settings item target state))))
+    (review-path/closed (unrevived (ok (closed-gate target))))
+    (review-path/build-branch
+      (open-gate rmap repo route settings item target state))))
 
 (defn closed-gate (target)
   (review-gate/closed
