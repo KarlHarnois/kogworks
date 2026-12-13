@@ -1,7 +1,10 @@
 (use controller/manager/told-notice ->told-notice
                                     notice-outcome
-                                    told->waiting-notice)
+                                    told->waiting-notice
+                                    unrecorded-outcome)
 
+(use controller/failure/rmap-error rmap-error)
+(use controller/failure/skip/stale-code stale-code)
 (use support/factories/waiting-actions a-waiting-action)
 (use controller/manager/notice/notice-subject notice-subject)
 (use controller/manager/notice/notice-step notice-step)
@@ -69,6 +72,13 @@
   (told->waiting-notice (ref (->told-notice :step step :outcome outcome))
                         "fake-manager"))
 
+(defn settled-notify-failure ()
+  (assoc (an-action-failure)
+         :command (str "rmap decision notify rm-d1 --session fake-manager --notice ask --json")
+         :code 1
+         :rmap-error (some (rmap-error/ledger-moved
+                             stale-code/notice-decision-settled))))
+
 (deftest names-the-item-its-title-and-its-show-command
   (let (notice (waiting-notice-of (item-step) notice-outcome/sent))
     (assert (= (:id notice) (str "rm-1")))
@@ -117,3 +127,24 @@
 (deftest waits-again-on-a-repeated-notice-with-its-number
   (assert (= (:wait (waiting-notice-of (repeated-step) notice-outcome/sent))
              (notice-wait/repeated 3))))
+
+(deftest makes-a-record-that-the-ledger-moved-past-moot
+  (let (failure (settled-notify-failure))
+    (assert (= (unrecorded-outcome (clone failure))
+               (notice-outcome/sent-moot failure
+                                         stale-code/notice-decision-settled)))))
+
+(deftest keeps-a-record-that-rmap-refused-otherwise-unrecorded
+  (let (failure (assoc (an-action-failure)
+                       :rmap-error (some (rmap-error/refused (str "session-busy")))))
+    (assert (= (unrecorded-outcome (clone failure))
+               (notice-outcome/sent-unrecorded failure)))))
+
+(deftest shows-a-moot-notice-as-sent-with-the-stale-code
+  (let (notice (waiting-notice-of (decision-step)
+                                  (unrecorded-outcome (settled-notify-failure))))
+    (assert (= (:send notice) send-outcome/sent))
+    (assert (= (:record-failure notice)
+               (some (str "rmap refused `rmap decision notify rm-d1 --session fake-manager --notice ask --json` "
+                          "with notice-decision-settled because the ledger changed after rmap next, "
+                          "so the controller keeps running"))))))
