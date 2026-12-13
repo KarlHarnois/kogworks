@@ -79,10 +79,20 @@
   (str "Post \"https://api.github.com/graphql\":"
        " net/http: TLS handshake timeout"))
 
+(def read-timed-out-error
+  (str "Post \"https://api.github.com/graphql\":"
+       " read tcp 192.168.10.162:54898->140.82.113.5:443:"
+       " read: connection timed out"))
+
+(def bad-credentials-error
+  (str "gh: Bad credentials (HTTP 401)"))
+
 (def merge-in-progress-error
   (str "GraphQL: Merge already in progress (mergePullRequest)"))
 
 (def endless-failures 1000)
+
+(def lasting-merge-failures 5)
 
 (def review-item (str "rm-0002"))
 
@@ -120,10 +130,43 @@
             _ (write-file root (str "merged-view.json") merged-view))
     (ok root)))
 
+(defn setup-lasting-merge-outage (name)
+  (let-try (root (setup-merging name
+                                (assoc
+                                  (merging-settings (clone clean-view))
+                                  :later-view-json (clone clean-view)
+                                  :merge-network-failures lasting-merge-failures
+                                  :network-error (clone network-error)
+                                  :ready-json (build-ready)
+                                  :stop-after (+ lasting-merge-failures 3))
+                                (merging-item-json))
+            _ (write-file root (str "merged-view.json") merged-view)
+            _ (write-file root (str "ready-once") (str)))
+    (ok root)))
+
+(defn poll-past-patience (root)
+  (run-with root
+            (vec (str "--poll")
+                 (str "1")
+                 (str "--network-patience")
+                 (str "1"))))
+
+(defn outage-notice-line ()
+  (str "ringleader send fake-manager merge: " merge-item
+       ": `gh pr merge " merge-pr
+       " --merge --match-head-commit " approved-head
+       "` exited 1: " network-error
+       ". GitHub has failed this action for "))
+
+(defn outage-record-line ()
+  (str "rmap item notify " merge-item
+       " --session fake-manager --notice github-outage --json"))
+
 (defn setup-behind-outage (name)
   (let-try (root (setup-merging name
                                 (assoc (merging-settings (clone behind-view))
-                                       :later-view-json (clone behind-view))
+                                       :later-view-json (clone behind-view)
+                                       :stop-after 5)
                                 (merging-item-json))
             _ (write-file root
                           (str "update-" merge-pr "-error")
@@ -148,7 +191,8 @@
                         (assoc (merge-settings)
                                :repo-view-network-failures endless-failures
                                :network-error (clone network-error)
-                               :ready-json (build-ready)))
+                               :ready-json (build-ready)
+                               :stop-after 3))
             busy (read-text busy-error)
             _ (write-file root (str "claim-fail-once") busy))
     (ok root)))
@@ -1222,27 +1266,29 @@
                                     "          rm-0009  ├─ error  "
                                     merge-in-progress-error
                                     "\n"
-                                    "          rm-0009  ╰─ next   retrying each pass for up to 10m\n"))))
+                                    "          rm-0009  ╰─ next   retrying each pass, manager told after 10m\n"))))
     (assert (< (unwrap-or (position lines "retrying") 0)
                (unwrap-or (position lines "merged #12") 0)))))
 
-(deftest stops-when-a-transient-failure-outlasts-the-network-patience
-  (let (root (unwrap-ok (setup-transient-merge "merge-network-patience"
-                                               endless-failures
-                                               network-error))
-        output (unwrap-ok (run-with root
-                                    (vec (str "--poll")
-                                         (str "0")
-                                         (str "--network-patience")
-                                         (str "1")))))
-    (assert (= (exit-code output) 1))
-    (assert (stderr-has? output
-                         (str "TLS handshake timeout (retried for ")))
-    (assert (= (occurrences (stderr-text output)
-                            (str "retrying each pass"))
+(deftest keeps-polling-and-tells-the-manager-once-when-a-merge-outlasts-the-patience
+  (let (root (unwrap-ok (setup-lasting-merge-outage "merge-network-patience"))
+        output (unwrap-ok (poll-past-patience root))
+        sequence (sequence-text root))
+    (assert (stderr-has? output (str "poll limit")))
+    (assert (= (merge-count root) (inc lasting-merge-failures)))
+    (assert (closed? root))
+    (assert (= (count-command (clone sequence)
+                              (as-str (outage-notice-line)))
                1))
-    (assert (> (merge-count root) 1))
-    (assert (not (closed? root)))))
+    (assert (= (count-command (clone sequence)
+                              (as-str (outage-record-line)))
+               1))
+    (assert (dispatched-another-item? root))
+    (assert (> (count-command (clone sequence) "rmap next")
+               lasting-merge-failures))
+    (assert (= (occurrences (stderr-text output)
+                            (str "retrying each pass, manager told after"))
+               1))))
 
 (deftest takes-the-next-action-while-a-merge-check-waits-on-github
   (let (root (unwrap-ok (setup-merging "merge-check-outage-dispatch"
@@ -1256,6 +1302,30 @@
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) outage-waiting-exit-code))
     (assert (dispatched-another-item? root))
+    (assert (= (merge-count root) 0))))
+
+(deftest waits-on-github-when-a-merge-check-read-times-out
+  (let (root (unwrap-ok (setup-merging
+                          "merge-check-read-timeout"
+                          (assoc (merging-settings (clone clean-view))
+                                 :view-network-failures endless-failures
+                                 :network-error (clone read-timed-out-error))
+                          (merging-item-json)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) outage-waiting-exit-code))
+    (assert (stderr-has? output (str "retrying at the next run")))
+    (assert (= (merge-count root) 0))))
+
+(deftest stops-when-a-merge-check-read-has-bad-credentials
+  (let (root (unwrap-ok (setup-merging "merge-check-bad-credentials"
+                                       (assoc
+                                         (merging-settings (clone clean-view))
+                                         :view-network-failures endless-failures
+                                         :network-error (clone bad-credentials-error))
+                                       (merging-item-json)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 1))
+    (assert (stderr-has? output bad-credentials-error))
     (assert (= (merge-count root) 0))))
 
 (deftest takes-the-next-action-while-a-merge-start-waits-on-github
@@ -1306,18 +1376,15 @@
     (assert (not (records-command? (sequence-text root)
                                    (as-str (advance-line)))))))
 
-(deftest stops-when-a-behind-update-outlasts-the-network-patience
+(deftest keeps-updating-a-behind-branch-past-the-network-patience
   (let (root (unwrap-ok (setup-behind-outage "merge-behind-patience"))
-        output (unwrap-ok (run-with root
-                                    (vec (str "--poll")
-                                         (str "0")
-                                         (str "--network-patience")
-                                         (str "1")))))
-    (assert (= (exit-code output) 1))
-    (assert (stderr-has? output
-                         (str "TLS handshake timeout (retried for ")))
-    (assert (> (count-command (sequence-text root)
-                              "gh pr update-branch 12")
+        output (unwrap-ok (poll-past-patience root))
+        sequence (sequence-text root))
+    (assert (stderr-has? output (str "poll limit")))
+    (assert (> (count-command (clone sequence) "gh pr update-branch 12")
+               2))
+    (assert (= (count-command (clone sequence)
+                              (as-str (outage-record-line)))
                1))
     (assert (= (merge-count root) 0))))
 
@@ -1361,12 +1428,10 @@
                                          (str "2")
                                          (str "--network-patience")
                                          (str "1")))))
-    (assert (= (exit-code output) 1))
-    (assert (stderr-has? output
-                         (str "TLS handshake timeout (retried for ")))
+    (assert (stderr-has? output (str "poll limit")))
     (assert (= (count-command (sequence-text root)
-                              (as-str (repo-view-line)))
-               2))))
+                              (as-str (outage-record-line)))
+               1))))
 
 (deftest restarts-the-patience-after-a-pass-that-a-busy-ledger-ends
   (let (root (unwrap-ok (setup-busy-between-outages "merge-busy-outage"))

@@ -1,8 +1,3 @@
-(use controller/failure/action-failure ->action-failure
-                                       command-effect)
-
-(use controller/failure/failure controller-error)
-
 (use controller/outage/outage-memory fresh-outage-memory
                                      outage-memory-after-pass)
 
@@ -10,6 +5,7 @@
 (use controller/run/run-mode run-mode)
 
 (use support/factories/failures a-github-outage
+                                a-lasting-outage
                                 an-action-outage
                                 an-outage-clock
                                 an-outage-retry)
@@ -35,13 +31,13 @@
          :patience patience
          :run-mode run-mode/polling))
 
-(defn stop-at (memory now)
-  (stop-of memory now (merge-outage)))
+(defn lasting-at (memory now)
+  (lasting-of memory now (merge-outage)))
 
-(defn stop-of (memory now outage)
-  (clone (:stop (watch-outages (ref memory)
-                               (ref (clock-at now))
-                               (ref (vec outage))))))
+(defn lasting-of (memory now outage)
+  (clone (:lasting (watch-outages (ref memory)
+                                  (ref (clock-at now))
+                                  (ref (vec outage))))))
 
 (defn clock-at (now)
   (assoc (an-outage-clock)
@@ -58,52 +54,58 @@
                         :code 1
                         :detail (str "net/http: TLS handshake timeout"))))
 
-(defn retried-error (seconds)
-  (controller-error/command-failed (->action-failure
-                                     :effect command-effect/no-ledger-change
-                                     :action (str "merge")
-                                     :item (some (str "rm-0009"))
-                                     :command (str "gh pr merge 12 --merge")
-                                     :code 1
-                                     :detail (str "net/http: TLS handshake timeout (retried for "
-                                                  seconds
-                                                  " seconds)")
-                                     :rmap-error none)))
+(defn merge-lasting (since retried)
+  (vec (assoc (a-lasting-outage)
+              :outage (merge-outage)
+              :since since
+              :retried retried)))
 
-(deftest keeps-running-at-the-first-outage
-  (assert (= (stop-at (fresh-outage-memory) 0) none)))
+(deftest names-no-lasting-outage-at-the-first-outage
+  (assert (= (lasting-at (fresh-outage-memory) 0)
+             (vec))))
 
-(deftest keeps-running-while-the-outage-lasts-the-patience
+(deftest names-no-lasting-outage-while-the-outage-lasts-the-patience
   (let (memory (next-pass-failing-at (fresh-outage-memory) 0))
-    (assert (= (stop-at memory patience) none))))
+    (assert (= (lasting-at memory patience) (vec)))))
 
-(deftest stops-once-the-outage-outlasts-the-patience
+(deftest names-the-outage-that-outlasts-the-patience
   (let (memory (next-pass-failing-at (fresh-outage-memory) 10))
-    (assert (= (stop-at memory 611)
-               (some (retried-error 601))))))
+    (assert (= (lasting-at memory 611) (merge-lasting 10 601)))))
+
+(deftest keeps-naming-the-outage-on-each-later-pass
+  (let (memory (-> (fresh-outage-memory)
+                   (next-pass-failing-at 0)
+                   (next-pass-failing-at 700)))
+    (assert (= (lasting-at memory 760) (merge-lasting 0 760)))))
+
+(deftest names-an-outage-once-when-it-fails-twice-in-one-pass
+  (let (memory (next-pass-failing-at (fresh-outage-memory) 0)
+        twice (vec (merge-outage) (merge-outage)))
+    (assert (= (clone (:lasting (watch-outages (ref memory)
+                                               (ref (clock-at 700))
+                                               (ref twice))))
+               (merge-lasting 0 700)))))
 
 (deftest counts-from-the-first-failure-across-passes
   (let (memory (-> (fresh-outage-memory)
                    (next-pass-failing-at 0)
                    (next-pass-failing-at 300)))
-    (assert (= (stop-at memory 601)
-               (some (retried-error 601))))))
+    (assert (= (lasting-at memory 601) (merge-lasting 0 601)))))
 
 (deftest keeps-the-first-failure-time-within-one-pass
   (let (memory (memory-failing-at (fresh-outage-memory) 0))
-    (assert (= (stop-at memory 601)
-               (some (retried-error 601))))))
+    (assert (= (lasting-at memory 601) (merge-lasting 0 601)))))
 
 (deftest forgets-an-outage-after-a-pass-without-it
   (let (memory (-> (fresh-outage-memory)
                    (next-pass-failing-at 0)
                    (outage-memory-after-pass)))
-    (assert (= (stop-at memory 700) none))))
+    (assert (= (lasting-at memory 700) (vec)))))
 
 (deftest counts-another-action-on-the-same-build-from-its-own-first-failure
   (let (memory (next-pass-failing-at (fresh-outage-memory) 0)
         review-outage (assoc (merge-outage) :action (str "review")))
-    (assert (= (stop-of memory 700 review-outage) none))))
+    (assert (= (lasting-of memory 700 review-outage) (vec)))))
 
 (deftest retries-an-action-at-its-first-outage
   (assert (= (retrying-at (fresh-outage-memory) 0)
