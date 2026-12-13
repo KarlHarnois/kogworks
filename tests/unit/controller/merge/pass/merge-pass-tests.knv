@@ -10,22 +10,29 @@
 (use support/factories/item-checks an-item-check)
 (use support/factories/merge-targets a-merge-target)
 (use support/factories/hand-backs a-sent-back)
+(use controller/worker/revived ->revived unrevived)
 
 (defn merged-tally ()
   (with-checked (empty-tally)
                 (str "rm-0001")
-                (ok (assoc (an-item-check)
-                           :progress build-progress/merged
-                           :budget merge-budget/spent))))
+                (unrevived (ok (assoc (an-item-check)
+                                      :progress build-progress/merged
+                                      :budget merge-budget/spent)))))
+
+(defn finish (skip-ids tally outcomes)
+  (finished-pass skip-ids tally
+                 (collect (map (iter outcomes)
+                            (fn (outcome)
+                              (unrevived (clone outcome)))))))
 
 (defn sent-back-of (item)
   (assoc (a-sent-back)
          :target (assoc (a-merge-target) :id (str item))))
 
 (deftest finishes-with-what-the-tally-holds
-  (let (finished (unwrap-ok (finished-pass (vec (str "rm-0009"))
-                                           (ref (merged-tally))
-                                           (vec))))
+  (let (finished (unwrap-ok (finish (vec (str "rm-0009"))
+                                    (ref (merged-tally))
+                                    (vec))))
     (assert (= (:skip-ids finished)
                (vec (str "rm-0009"))))
     (assert (= (:merged finished) 1))
@@ -35,35 +42,58 @@
 
 (deftest adds-the-builds-the-refresh-sent-back
   (let (back (sent-back-of "rm-0002")
-        finished (unwrap-ok (finished-pass (vec)
-                                           (ref (merged-tally))
-                                           (vec refresh-outcome/refreshed
-                                                (refresh-outcome/sent-back (clone
-                                                                             back))))))
+        finished (unwrap-ok (finish (vec)
+                                    (ref (merged-tally))
+                                    (vec refresh-outcome/refreshed
+                                         (refresh-outcome/sent-back (clone
+                                                                      back))))))
     (assert (= (:sent-back finished) (vec back)))))
 
 (deftest stops-on-a-refresh-failure
-  (let (stop (unwrap-err (finished-pass (vec)
-                                        (ref (merged-tally))
-                                        (vec (refresh-outcome/failed controller-error/clock-unreadable)))))
+  (let (stop (unwrap-err (finish (vec)
+                                 (ref (merged-tally))
+                                 (vec (refresh-outcome/failed
+                                        controller-error/clock-unreadable)))))
     (assert (= (:failure (:stop stop))
                controller-error/clock-unreadable))))
 
 (deftest stops-on-a-failure-the-checks-met
   (let (tally (with-checked (empty-tally)
                             (str "rm-0001")
-                            (err controller-error/clock-unreadable))
-        stop (unwrap-err (finished-pass (vec) (ref tally) (vec))))
+                            (unrevived (err controller-error/clock-unreadable)))
+        stop (unwrap-err (finish (vec) (ref tally) (vec))))
     (assert (= (:failure (:stop stop))
                controller-error/clock-unreadable))))
 
 (deftest keeps-the-builds-sent-back-when-a-refresh-fails
   (let (back (sent-back-of "rm-0002")
-        stop (unwrap-err (finished-pass (vec)
-                                        (ref (merged-tally))
-                                        (vec (refresh-outcome/sent-back (clone
-                                                                          back))
-                                             (refresh-outcome/failed controller-error/clock-unreadable)))))
+        stop (unwrap-err (finish (vec)
+                                 (ref (merged-tally))
+                                 (vec (refresh-outcome/sent-back (clone back))
+                                      (refresh-outcome/failed
+                                        controller-error/clock-unreadable)))))
     (assert (= (:failure (:stop stop))
                controller-error/clock-unreadable))
     (assert (= (:sent-back stop) (vec back)))))
+
+(deftest names-the-workers-the-checks-and-the-refresh-restarted
+  (let (tally (with-checked (empty-tally)
+                            (str "rm-0001")
+                            (->revived :value (ok (an-item-check))
+                                       :restarted (vec (str "build-a"))))
+        finished (unwrap-ok (finished-pass (vec)
+                                           (ref tally)
+                                           (vec (->revived
+                                                  :value refresh-outcome/skipped
+                                                  :restarted (vec (str "build-b")))))))
+    (assert (= (:restarted finished)
+               (vec (str "build-a") (str "build-b"))))))
+
+(deftest keeps-the-workers-restarted-before-a-failure-stops-the-pass
+  (let (tally (with-checked (empty-tally)
+                            (str "rm-0001")
+                            (->revived :value (err controller-error/clock-unreadable)
+                                       :restarted (vec (str "build-a"))))
+        stop (unwrap-err (finished-pass (vec) (ref tally) (vec))))
+    (assert (= (:restarted stop)
+               (vec (str "build-a"))))))
