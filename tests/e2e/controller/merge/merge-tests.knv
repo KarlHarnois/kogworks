@@ -222,6 +222,7 @@
 (defn preflight-lines ()
   (str (show-line merge-item)
        (repo-view-line)
+       (ruleset-checks-line)
        (required-checks-line)
        (resume-view-line merge-pr)
        (advance-line)))
@@ -474,6 +475,10 @@
 (defn repo-view-line ()
   (str "gh repo view --json nameWithOwner -q .nameWithOwner\n"))
 
+(defn ruleset-checks-line ()
+  (str "gh api repos/" merge-slug
+       "/rules/branches/main?per_page=100\n"))
+
 (defn required-checks-line ()
   (str "gh api repos/" merge-slug
        "/branches/main/protection"
@@ -509,6 +514,15 @@
          :slug (clone merge-slug)
          :required-checks (str "1")
          :view-json (clone merged-view)))
+
+(defn ruleset-settings ()
+  (assoc (merge-settings)
+         :ruleset-json (unwrap-ok (read-text "tests/fixtures/gh/rules-main-with-required-checks.json"))
+         :required-checks-exit 1
+         :required-checks-error (not-protected-error)))
+
+(defn not-protected-error ()
+  (str (trim (as-str (unwrap-ok (read-text "tests/fixtures/gh/protection-main-not-protected.txt"))))))
 
 (defn merge-next () (controller-next "merge" merge-item))
 
@@ -598,6 +612,20 @@
     (assert (= (exit-code output) 0))
     (assert (= (sequence-text root)
                (str (next-line) (preflight-lines))))
+    (assert (= (occurrences (stderr-text output) (str "merging"))
+               1))))
+
+(deftest starts-a-merge-under-a-ruleset-without-branch-protection
+  (let (root (unwrap-ok (setup "merge-start-ruleset" (ruleset-settings)))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (= (sequence-text root)
+               (str (next-line)
+                    (show-line merge-item)
+                    (repo-view-line)
+                    (ruleset-checks-line)
+                    (resume-view-line merge-pr)
+                    (advance-line))))
     (assert (= (occurrences (stderr-text output) (str "merging"))
                1))))
 
@@ -1240,6 +1268,41 @@
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) outage-waiting-exit-code))
     (assert (dispatched-another-item? root))
+    (assert (not (records-command? (sequence-text root)
+                                   (as-str (advance-line)))))))
+
+(deftest waits-on-github-when-the-branch-rules-read-fails
+  (let (root (unwrap-ok (setup "merge-rules-outage"
+                               (assoc (merge-settings)
+                                      :rules-network-failures endless-failures
+                                      :network-error (clone network-error))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) outage-waiting-exit-code))
+    (assert (not (records-command? (sequence-text root)
+                                   (as-str (required-checks-line)))))
+    (assert (not (records-command? (sequence-text root)
+                                   (as-str (advance-line)))))))
+
+(deftest stops-with-the-hint-when-neither-rulesets-nor-protection-require-a-check
+  (let (root (unwrap-ok (setup "merge-no-ruleset-check-unprotected"
+                               (assoc (merge-settings)
+                                      :required-checks-exit 1
+                                      :required-checks-error (not-protected-error))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 1))
+    (assert (stderr-has? output (str "its rulesets name none")))
+    (assert (stderr-has? output
+                         (str "add a required status check to a ruleset")))
+    (assert (not (records-command? (sequence-text root)
+                                   (as-str (advance-line)))))))
+
+(deftest stops-when-the-branch-rules-are-not-json
+  (let (root (unwrap-ok (setup "merge-rules-invalid"
+                               (assoc (merge-settings)
+                                      :ruleset-json (str "not json"))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 1))
+    (assert (stderr-has? output (str "invalid branch rules JSON")))
     (assert (not (records-command? (sequence-text root)
                                    (as-str (advance-line)))))))
 
