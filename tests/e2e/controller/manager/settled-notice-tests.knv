@@ -1,0 +1,144 @@
+(use support/factories/commands a-command)
+(use controller/process execute)
+(use controller/process/outcome command-detail successful?)
+
+(use support/fixtures/apply-fixture real-rmap
+                                    require-real-rmap)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-script
+                                         write-text)
+
+(def skipped-real-ledger
+  "rmap is not on PATH in the Knave workflow; skipping the real ledger check")
+
+(def decision-document
+  (str "{\"title\":\"Pick a cache\",\"context\":\"The pass is slow.\","
+       "\"options\":[{\"title\":\"Add a cache\",\"pros\":[\"fast\"],\"cons\":[\"state\"]},"
+       "{\"title\":\"No cache\",\"pros\":[\"simple\"],\"cons\":[\"slow\"]}],"
+       "\"recommendation\":{\"option\":2,\"reason\":\"Simple.\"}}"))
+
+(def recording-rmap
+  (str "#!/bin/sh\n"
+       "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
+       "printf 'rmap %s\\n' \"$*\" >> \"$root/rmap.log\"\n"
+       "PATH=${PATH#*:} exec rmap \"$@\"\n"))
+
+(def moot-text
+  "because the ledger changed after rmap next, so the controller keeps running")
+
+(defn setup (name)
+  (let (root (str "target/knave/controller-tests/settled-notice-" name))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root)
+                            (default-settings (str "{}") (str "{}"))))
+    (unwrap-ok (write-script (str root "/bin/rmap") (clone recording-rmap)))
+    (run-in root "git"
+            (vec (str "init") (str "-q")))
+    (run-in root "rmap" (vec (str "init")))
+    (run-in root "rmap"
+            (rmap-args "new fake-roadmap --manager fake-manager"))
+    root))
+
+(defn rmap-args (text)
+  (collect (map (split text " ")
+             (fn (word) (str word)))))
+
+(defn run-in (root program args)
+  (let (outcome (execute (as-str (str root "/repo"))
+                         (assoc (a-command)
+                                :program (str program)
+                                :args args
+                                :label (str program))))
+    (if (successful? outcome)
+      (clone (:stdout outcome))
+      (do
+        (eprintln (command-detail outcome))
+        (assert false)
+        (str)))))
+
+(defn proposed-decision (root)
+  (unwrap-ok (write-text (as-str (str root "/repo/decision.json"))
+                         (as-str decision-document)))
+  (added-id (run-in root "rmap"
+                    (rmap-args "decision propose --roadmap fake-roadmap --file decision.json"))))
+
+(defn added-id (output)
+  (str (at (collect (split (trim (as-str output)) " "))
+           1)))
+
+(defn reported-research (root)
+  (let (id (added-id (run-in root "rmap"
+                             (rmap-args "item add --roadmap fake-roadmap --title Note --description d --criterion c1 --kind research"))))
+    (run-in root "rmap"
+            (rmap-args (as-str (str "item claim " id
+                                    " --session write-" id
+                                    " --branch write-"
+                                    id))))
+    (run-in root "rmap"
+            (rmap-args (as-str (str "report add " id
+                                    " --session write-" id
+                                    " --kind done --text DONE"))))
+    id))
+
+(defn on-manager-send (root rmap-command)
+  (unwrap-ok (write-text (as-str (str root "/on-manager-send"))
+                         (as-str (str "rmap " rmap-command "\n")))))
+
+(defn run (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--once"))))
+
+(defn rmap-log (root)
+  (unwrap-ok (read-text (as-str (str root "/rmap.log")))))
+
+(deftest keeps-running-when-the-decision-settles-before-its-notice
+  (match (unwrap-ok (require-real-rmap))
+    (skipped-in-generated-workflow (println skipped-real-ledger))
+    (present (let (root (setup "decision")
+                   id (proposed-decision (clone root)))
+               (on-manager-send (clone root)
+                                (str "decision accept " id
+                                     " --option 2 --justification J --consequences C"))
+               (let (output (unwrap-ok (run (clone root))))
+                 (assert (= (exit-code output) 0))
+                 (assert (contains? (rmap-log (clone root))
+                                    (as-str (str "rmap decision notify " id))))
+                 (assert (contains? (stderr-text output)
+                                    (as-str (str "with notice-decision-settled "
+                                                 moot-text)))))))))
+
+(deftest keeps-running-when-the-item-closes-before-its-notice
+  (match (unwrap-ok (require-real-rmap))
+    (skipped-in-generated-workflow (println skipped-real-ledger))
+    (present (let (root (setup "item")
+                   id (reported-research (clone root)))
+               (on-manager-send (clone root) (str "item close " id))
+               (let (output (unwrap-ok (run (clone root))))
+                 (assert (= (exit-code output) 0))
+                 (assert (contains? (rmap-log (clone root))
+                                    (as-str (str "rmap item notify " id))))
+                 (assert (contains? (stderr-text output)
+                                    (as-str (str "with item-closed "
+                                                 moot-text)))))))))
+
+(deftest shows-no-item-for-a-decision-whose-notice-fails
+  (match (unwrap-ok (require-real-rmap))
+    (skipped-in-generated-workflow (println skipped-real-ledger))
+    (present (let (root (setup "decision-failed")
+                   id (proposed-decision (clone root)))
+               (on-manager-send (clone root)
+                                (str "roadmap set fake-roadmap --manager other-manager"))
+               (let (output (unwrap-ok (run (clone root))))
+                 (assert (not= (exit-code output) 0))
+                 (assert (contains? (stderr-text output) "notice-not-manager"))
+                 (assert (not (contains? (rmap-log (clone root))
+                                         (as-str (str "rmap item show "
+                                                      id))))))))))
