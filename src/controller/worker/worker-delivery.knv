@@ -1,5 +1,5 @@
 (module
-  "Delivers a message to a worker session: reads its state from the runner, restarts it first when it exited or stopped with restarts left, then sends the message.")
+  "Delivers a message to a worker session: reads its state from the runner, restarts it first when it exited or stopped with restarts left and records the restart in the run ledger at once, then sends the message.")
 
 (use controller/log/item/item-printer print-session)
 (use controller/log/render/log-status log-status)
@@ -17,9 +17,14 @@
 (use controller/session/session-route runner-of
                                       session-route)
 
+(use controller/session/step/restart-limit counted-restarts)
 (use controller/session/step/restart-tally restart-tally)
+(use controller/session/step/watched-session watched-session)
 (use controller/session/turn/session-turn turn-role)
-(use controller/worker/hand-back-record revival)
+
+(use controller/worker/restart-ledger delivery-restarts
+                                      record-restart!)
+
 (use controller/worker/undelivered-notice delivery-fault)
 
 (use controller/worker/worker-revival revival-step
@@ -34,25 +39,31 @@
   :text string)
 
 (defenum delivery-outcome
-  (delivered revival)
-  (undelivered revival delivery-fault))
+  delivered
+  (undelivered delivery-fault))
 
 (type deliver-to-worker
   (fn ((ref session-route)
-       (ref restart-tally)
+       (ref (vec watched-session))
        (ref worker-message))
     delivery-outcome))
 
-(defn deliver-to-worker (route restarts message)
+(defn deliver-to-worker (route watched message)
   (match (read-session-view route)
     ((ok view)
      (reach-worker route message
                    (revival-step-of (listed-state (ref view) (:session message))
-                                    restarts
+                                    (ref (run-restarts watched))
                                     (as-str (:session message)))))
     ((err failure)
-     (delivery-outcome/undelivered revival/untouched
-                                   (delivery-fault/listing-failed failure)))))
+     (delivery-outcome/undelivered (delivery-fault/listing-failed failure)))))
+
+(type run-restarts
+  (fn ((ref (vec watched-session)))
+    restart-tally))
+
+(defn run-restarts (watched)
+  (counted-restarts watched (ref (delivery-restarts))))
 
 (type listed-state
   (fn ((ref session-view) (ref string))
@@ -69,11 +80,10 @@
 
 (defn reach-worker (route message step)
   (match step
-    (send (send-message route message revival/untouched))
+    (send (send-message route message))
     ((restart state) (restart-then-send route message state))
     ((refuse state)
-     (delivery-outcome/undelivered revival/untouched
-                                   (delivery-fault/restart-refused state)))))
+     (delivery-outcome/undelivered (delivery-fault/restart-refused state)))))
 
 (type restart-then-send
   (fn ((ref session-route) (ref worker-message) session-state)
@@ -84,26 +94,25 @@
                      (runner-request/restart (clone (:session message))))
     ((ok _)
      (do
+       (record-restart! (as-str (:session message)))
        (print-restart route message state)
-       (send-message route message revival/restarted)))
+       (send-message route message)))
     ((err failure)
-     (delivery-outcome/undelivered revival/untouched
-                                   (delivery-fault/restart-failed failure)))))
+     (delivery-outcome/undelivered (delivery-fault/restart-failed failure)))))
 
 (type send-message
-  (fn ((ref session-route) (ref worker-message) revival)
+  (fn ((ref session-route) (ref worker-message))
     delivery-outcome))
 
-(defn send-message (route message revival)
+(defn send-message (route message)
   (match (run-command route
                       (send-command-for (runner-of route)
                                         (->send-request :session (clone (:session
                                                                           message))
                                                         :message (clone (:text message)))))
-    ((ok _) (delivery-outcome/delivered revival))
+    ((ok _) delivery-outcome/delivered)
     ((err failure)
-     (delivery-outcome/undelivered revival
-                                   (delivery-fault/send-failed failure)))))
+     (delivery-outcome/undelivered (delivery-fault/send-failed failure)))))
 
 (type print-restart
   (fn ((ref session-route) (ref worker-message) session-state)
