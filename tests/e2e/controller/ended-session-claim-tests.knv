@@ -15,9 +15,13 @@
 
 (defstruct ended-item
   :id string
-  :fixture string)
+  :fixture string
+  :start-point string)
 
 (defn setup (name)
+  (setup-with-listing name (listing-fixture)))
+
+(defn setup-with-listing (name listing)
   (let (root (str "target/knave/controller-tests/claim-" name))
     (unwrap-ok (prepare-repo (as-str root)))
     (unwrap-ok (write-fakes (as-str root)
@@ -25,7 +29,9 @@
                                                 "next/next-ended.json")
                                               (ready-list->json (vec)))))
     (unwrap-ok (write-text (as-str (str root "/sessions.json"))
-                           (as-str (unwrap-ok (slurp "tests/fixtures/ringleader/list.json")))))
+                           (as-str listing)))
+    (unwrap-ok (write-text (as-str (str root "/remote-heads"))
+                           (as-str (unwrap-ok (slurp "tests/fixtures/git/remote-head.txt")))))
     (write-claimed root (dispatched-item))
     (write-claimed root (fixing-item))
     root))
@@ -36,11 +42,16 @@
 
 (defn dispatched-item ()
   (->ended-item :id (str "rm-dae9")
-                :fixture (str "claim/claimed-dispatched-item.json")))
+                :fixture (str "claim/claimed-dispatched-item.json")
+                :start-point (str "main")))
 
 (defn fixing-item ()
   (->ended-item :id (str "rm-5a92")
-                :fixture (str "claim/claimed-fixing-item.json")))
+                :fixture (str "claim/claimed-fixing-item.json")
+                :start-point (str "origin/build-rm-5a92")))
+
+(defn listing-fixture ()
+  (unwrap-ok (slurp "tests/fixtures/ringleader/list.json")))
 
 (defn rmap-fixture (name)
   (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/" name)))))
@@ -53,12 +64,14 @@
 (defn claims-then-starts? (root item)
   (let (sequence (sequence-text root))
     (< (command-position (ref sequence)
-                         (as-str (claim-line item)))
+                         (as-str (claim-line (:id item))))
        (command-position (ref sequence)
                          (as-str (start-line root item))))))
 
-(defn sequence-text (root)
-  (match (read-text (as-str (str root "/sequence")))
+(defn sequence-text (root) (text-of root "sequence"))
+
+(defn text-of (root name)
+  (match (read-text (as-str (str root "/" name)))
     ((ok text) text)
     ((err _) (str))))
 
@@ -67,8 +80,10 @@
 
 (defn start-line (root item)
   (unwrap-ok (session-start-line root
-                                 (as-str (str "build-" item))
-                                 " --agent fake-agent")))
+                                 (as-str (str "build-" (:id item)))
+                                 (as-str (str
+                                           " --agent fake-agent --base-branch "
+                                           (:start-point item))))))
 
 (deftest claims-a-dispatched-item-whose-session-ended-under-the-worker-session-name
   (let (root (setup "dispatched-claim")
@@ -77,11 +92,11 @@
     (assert (records-command? (sequence-text root)
                               (as-str (claim-line "rm-dae9"))))))
 
-(deftest starts-the-worker-of-a-dispatched-item-after-its-claim
+(deftest starts-the-worker-of-a-dispatched-item-from-its-session-base-when-origin-lacks-the-branch
   (let (root (setup "dispatched-start")
         output (unwrap-ok (run-once root)))
     (assert (= (exit-code output) 0))
-    (assert (claims-then-starts? root "rm-dae9"))))
+    (assert (claims-then-starts? root (dispatched-item)))))
 
 (deftest claims-a-fixing-item-whose-session-ended-under-the-worker-session-name
   (let (root (setup "fixing-claim")
@@ -90,11 +105,25 @@
     (assert (records-command? (sequence-text root)
                               (as-str (claim-line "rm-5a92"))))))
 
-(deftest starts-the-worker-of-a-fixing-item-after-its-claim
+(deftest starts-the-worker-of-a-fixing-item-from-the-origin-tip-of-its-branch
   (let (root (setup "fixing-start")
         output (unwrap-ok (run-once root)))
     (assert (= (exit-code output) 0))
-    (assert (claims-then-starts? root "rm-5a92"))))
+    (assert (claims-then-starts? root (fixing-item)))))
+
+(deftest fetches-the-branch-of-a-fixing-item-before-its-worker-starts
+  (let (root (setup "fixing-fetch")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? (text-of root "git.log")
+                              "git fetch --quiet origin build-rm-5a92"))))
+
+(deftest fills-the-brief-of-a-fixing-item-with-the-base-of-its-claimed-session
+  (let (root (setup "fixing-brief")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (text-of root "prompt")
+                       "item=rm-5a92 roadmap=fake-roadmap session=build-rm-5a92 branch=build-rm-5a92 base=release"))))
 
 (deftest keeps-the-ended-session-branch-and-base-in-the-claim
   (let (root (setup "branch")
