@@ -1,5 +1,12 @@
 (use controller/runner/runner session-state)
-(use controller/session/step/restart-limit restart-step)
+
+(use controller/session/step/restart-limit counted-restarts
+                                           restart-left?
+                                           restart-step)
+
+(use controller/session/step/restart-tally no-restarts
+                                           restarts-of
+                                           with-restarts)
 
 (use controller/session/step/session-step give-up-cause
                                           session-step)
@@ -26,24 +33,28 @@
 
 (deftest restarts-a-session-that-has-not-been-restarted
   (assert (= (restart-step (record-a (restart-standing/restarted 0))
-                           session-state/exited)
+                           session-state/exited
+                           (ref (no-restarts)))
              (session-step/restart (exited-a (restart-standing/restarted 1))))))
 
 (deftest a-restart-clears-the-idle-time
   (assert (= (restart-step (assoc (record-a (restart-standing/restarted 0))
                                   :idle-since (some 60))
-                           session-state/exited)
+                           session-state/exited
+                           (ref (no-restarts)))
              (session-step/restart (exited-a (restart-standing/restarted 1))))))
 
 (deftest plans-a-second-restart-after-the-first
   (assert (= (restart-step (record-a (restart-standing/restarted 1))
-                           session-state/exited)
+                           session-state/exited
+                           (ref (no-restarts)))
              (session-step/restart (exited-a (restart-standing/restarted 2))))))
 
 (deftest carries-unsent-notices-into-the-next-restart
   (let (record (assoc (record-a (restart-standing/restarted 1))
                       :unsent (vec (str "notice"))))
-    (assert (= (restart-step record session-state/exited)
+    (assert (= (restart-step record session-state/exited
+                             (ref (no-restarts)))
                (session-step/restart (assoc (a-stuck-turn)
                                             :record (assoc (record-a (restart-standing/restarted
                                                                        2))
@@ -52,11 +63,44 @@
 
 (deftest gives-up-after-the-second-restart
   (assert (= (restart-step (record-a (restart-standing/restarted 2))
-                           session-state/exited)
+                           session-state/exited
+                           (ref (no-restarts)))
              (session-step/give-up (exited-a restart-standing/given-up)
                                    give-up-cause/restart-limit))))
 
 (deftest keeps-a-given-up-session-without-acting
   (assert (= (restart-step (record-a restart-standing/given-up)
-                           session-state/exited)
+                           session-state/exited
+                           (ref (no-restarts)))
              (session-step/keep (record-a restart-standing/given-up)))))
+
+(deftest gives-up-when-a-delivery-restart-used-the-limit-first
+  (assert (= (restart-step (record-a (restart-standing/restarted 1))
+                           session-state/exited
+                           (ref (with-restarts (no-restarts) "build-a" 1)))
+             (session-step/give-up (exited-a restart-standing/given-up)
+                                   give-up-cause/restart-limit))))
+
+(deftest ignores-the-delivery-restarts-of-another-session
+  (assert (= (restart-step (record-a (restart-standing/restarted 1))
+                           session-state/exited
+                           (ref (with-restarts (no-restarts) "build-b" 2)))
+             (session-step/restart (exited-a (restart-standing/restarted 2))))))
+
+(deftest counts-the-turn-restarts-and-the-delivery-restarts-of-a-session
+  (let (counted (counted-restarts
+                  (ref (vec (record-a (restart-standing/restarted 1))))
+                  (ref (with-restarts (no-restarts) "build-a" 1))))
+    (assert (= (restarts-of (ref counted) "build-a") 2))))
+
+(deftest counts-a-given-up-session-at-the-limit
+  (let (counted (counted-restarts (ref (vec (record-a
+                                              restart-standing/given-up)))
+                                  (ref (no-restarts))))
+    (assert (not (restart-left? (ref counted) "build-a")))))
+
+(deftest leaves-a-restart-to-a-session-under-the-limit
+  (let (counted (counted-restarts (ref (vec (record-a (restart-standing/restarted
+                                                        1))))
+                                  (ref (no-restarts))))
+    (assert (restart-left? (ref counted) "build-a"))))
