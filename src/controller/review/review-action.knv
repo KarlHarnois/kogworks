@@ -21,6 +21,7 @@
                                         review-gate)
 
 (use controller/review/gate/closed-pr-notice tell-closed-pr)
+(use controller/review/gate/checkout-read branch-checkout)
 (use controller/rmap/controller-actions item-action)
 
 (use controller/worker/revived revived revived-map
@@ -96,8 +97,8 @@
 (defn gated-review-progress (route action start gated)
   (match (:gate gated)
     (review-gate/open (start-gated-review route action start))
-    ((review-gate/merged branch)
-     (start-merged-review route action start (clone branch)))
+    ((review-gate/merged checkout)
+     (seat-review-report route action start (clone checkout)))
     (review-gate/closed (ok (held-progress (tell-closed-pr (:context route)
                                                            (:target gated)))))
     ((review-gate/conflicted resolution)
@@ -116,14 +117,25 @@
                      :start-notes (vec)))
 
 (defn start-gated-review (route action start)
-  (seat-review-report route action
-                      (start-seat (:config (:context route)) start)
-                      (start-detail start)))
+  (match (branch-checkout (as-str (:repo (:context route)))
+                          (start-detail (ref start)))
+    ((ok checkout)
+     (seat-review-report route action start checkout))
+    ((err failure) (err (route-failure route failure)))))
 
-(defn start-merged-review (route action start branch)
-  (seat-review-report route action
-                      (start-seat (:config (:context route)) start)
-                      (assoc (clone (start-detail start)) :branch branch)))
+(defn seat-review-report (route action start checkout)
+  (let (seat (start-seat (:config (:context route)) start))
+    (review-report (route-manager route)
+                   action
+                   (start-review (:files (:settings (:context route)))
+                                 (:rmap (:settings (:context route)))
+                                 (as-str (:repo (:context route)))
+                                 (:config (:context route))
+                                 (:item action)
+                                 (ref seat)
+                                 (start-detail start)
+                                 (ref checkout))
+                   (clone (:review-mode seat)))))
 
 (defn start-seat (config start)
   (match start
@@ -133,20 +145,12 @@
      (reviewer-seat config review-mode/verify))
     ((review-start/design _) (design-seat config))))
 
+(type start-detail
+  (fn ((ref review-start))
+    (ref item-detail)))
+
 (defn start-detail (start)
   (match start
     ((review-start/review detail) detail)
     ((review-start/verify detail) detail)
     ((review-start/design detail) detail)))
-
-(defn seat-review-report (route action seat detail)
-  (review-report (route-manager route)
-                 action
-                 (start-review (:files (:settings (:context route)))
-                               (:rmap (:settings (:context route)))
-                               (as-str (:repo (:context route)))
-                               (:config (:context route))
-                               (:item action)
-                               (ref seat)
-                               (ref detail))
-                 (clone (:review-mode seat))))
