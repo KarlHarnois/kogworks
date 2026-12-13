@@ -1,15 +1,16 @@
 (module
-  "Reads the cache directory of the user from the environment and the name of the repository from git, and gives the scratch directory of a session from them.")
+  "Reads the cache directory and the user id from the environment and the common git directory of the repository, and gives the scratch directory of a session from them.")
 
 (use controller/session/scratch/session-scratch ->cache-environment
-                                                scratch-root
                                                 session-scratch)
 
-(use controller/process/path path-name)
-(use git-common-dir read-common-dir)
-(use init/repository-name common-dir->repository-name)
+(use controller/failure/failure controller-error)
 
-(export read-session-scratch)
+(use git-common-dir common-dir-failure
+                    common-dir-failure->message
+                    read-common-dir)
+
+(export read-brief-scratch read-session-scratch)
 
 (def environment-value
   (rust "std::env::var_os({0}).and_then(|value| value.into_string().ok())"
@@ -19,22 +20,38 @@
   (rust "std::env::temp_dir().to_string_lossy().into_owned()"
     (fn () string)))
 
+(def user-id
+  (rust "{{
+    unsafe extern \"C\" {{
+      fn getuid() -> u32;
+    }}
+    unsafe {{ getuid() }}.to_string()
+  }}"
+    (fn () string)))
+
+(type read-brief-scratch
+  (fn ((ref str) (ref str))
+    (result string controller-error)))
+
+(defn read-brief-scratch (repo session)
+  (map-err (read-session-scratch repo session)
+    (fn (failure)
+      (controller-error/unreadable-repo (str repo)
+                                        (common-dir-failure->message (ref failure))))))
+
+(type read-session-scratch
+  (fn ((ref str) (ref str))
+    (result string common-dir-failure)))
+
 (defn read-session-scratch (repo session)
-  (session-scratch (as-str (scratch-root (ref (read-cache-environment))))
-                   (as-str (read-repository-name repo))
-                   session))
-
-(defn read-repository-name (repo)
-  (unwrap-or (main-checkout-name repo)
-             (unwrap-or (path-name repo) (str))))
-
-(defn main-checkout-name (repo)
-  (match (read-common-dir repo)
-    ((ok common-dir)
-     (common-dir->repository-name (as-str common-dir)))
-    ((err _) none)))
+  (map-ok (read-common-dir repo)
+    (fn (common-dir)
+      (session-scratch (ref (read-cache-environment))
+                       (as-str common-dir)
+                       session))))
 
 (defn read-cache-environment ()
   (->cache-environment :cache-home (environment-value "XDG_CACHE_HOME")
                        :home (environment-value "HOME")
-                       :temp (temp-directory)))
+                       :temp (temp-directory)
+                       :user-id (user-id)))
