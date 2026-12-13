@@ -1,0 +1,84 @@
+(use support/recorded-commands records-command?)
+
+(use support/factories/rmap-items an-item-document
+                                  item-list->json ready-item
+                                  ready-list->json)
+
+(use support/factories/rmap-next item-entry next-action-of
+                                 next-list->json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes)
+
+(def skipped-line
+  "controller  skipped item list row rm-0009: `items[].closed_at` is not an RFC 3339 timestamp")
+
+(defn setup (name stop-after)
+  (let (root (str "target/knave/controller-tests/" name))
+    (let-try (_ (prepare-repo (as-str root))
+              _ (write-fakes (as-str root)
+                             (assoc (default-settings (wait-next) (build-ready))
+                                    :items-json (odd-item-list)
+                                    :stop-after stop-after)))
+      (ok root))))
+
+(defn wait-next ()
+  (next-list->json (vec (item-entry "rm-0002" "build"
+                                    (next-action-of "wait" "controller")))))
+
+(defn build-ready ()
+  (ready-list->json (vec (ready-item "rm-0001" "build"))))
+
+(defn odd-item-list ()
+  (item-list->json (vec (assoc (an-item-document)
+                               :id (str "rm-0008")
+                               :kind (str "epic")
+                               :status (str "merged")
+                               :closed-at none)
+                        (assoc (an-item-document)
+                               :id (str "rm-0009")
+                               :kind (str "build")
+                               :status (str "merged")
+                               :closed-at (some (str "yesterday")))
+                        (assoc (an-item-document)
+                               :id (str "rm-0002")
+                               :kind (str "build")
+                               :status (str "fixing")
+                               :closed-at none))))
+
+(defn run (root args)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  args))
+
+(defn sequence-text (root)
+  (unwrap-ok (read-text (as-str (str root "/sequence")))))
+
+(type count-of
+  (fn ((ref str) (ref str)) int))
+
+(defn count-of (text part)
+  (dec (len (collect (split text part)))))
+
+(deftest skips-an-unreadable-row-and-dispatches-the-ready-build
+  (let (root (unwrap-ok (setup "item-list-odd-rows" 0))
+        output (unwrap-ok (run root (vec (str "--once"))))
+        text (stderr-text output))
+    (assert (= (exit-code output) 0))
+    (assert (contains? text skipped-line))
+    (assert (not (contains? text "rm-0008:")))
+    (assert (records-command?
+              (sequence-text root)
+              "rmap item claim rm-0001 --session build-rm-0001"))))
+
+(deftest logs-a-skipped-row-once-across-passes
+  (let (root (unwrap-ok (setup "item-list-odd-rows-twice" 3))
+        output (unwrap-ok (run root
+                               (vec (str "--poll") (str "0"))))
+        text (stderr-text output))
+    (assert (= (count-of (as-str text) skipped-line) 1))))
