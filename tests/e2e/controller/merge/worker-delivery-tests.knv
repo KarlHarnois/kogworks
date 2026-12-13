@@ -5,6 +5,12 @@
 (use support/brief-reminder with-reminder)
 (use support/factories/value-files a-value-file)
 
+(use support/factories/rmap-items ready-item
+                                  ready-list->json)
+
+(use support/factories/rmap-next item-entry next-action-of
+                                 next-list->json)
+
 (use support/fixtures/controller-fixture exit-code read-text
                                          stderr-text
                                          write-fakes)
@@ -28,8 +34,20 @@
 (def failed-checks-head
   (str "2ad6e113812e227a72f1615a6d9f41368e5d3ab6"))
 
+(def approved-item (str "rm-54b5"))
+
+(def approved-worker (str "build-rm-54b5"))
+
+(def approved-head
+  (str "f77ab95198afb5e297f6e9cc78df8304e9d8801a"))
+
+(def busy-error "tests/fixtures/rmap/error/busy-error.json")
+
 (def undelivered-lead
   (str "ringleader send fake-manager merge: rm-7cab: the controller could not send the build back to build-rm-7cab: "))
+
+(def undelivered-lead-of-approved
+  (str "ringleader send fake-manager merge: rm-54b5: the controller could not send the build back to build-rm-54b5: "))
 
 (defn merging-settings ()
   (merge-settings "conflict/conflict-merging-next"
@@ -82,6 +100,29 @@
                       (str root "/notices/" merging-item "/delivery-failed")))
     ((ok _) true)
     ((err _) false)))
+
+(defn busy-claim-settings ()
+  (assoc (merge-settings "conflict/conflict-next"
+                         "conflict/conflict-items")
+         :next-json (next-list->json
+                      (vec (item-entry approved-item "build"
+                                       (next-action-of "merge" "controller"))))
+         :ready-json (ready-list->json (vec (ready-item "rm-0001" "build")))
+         :claim-exit 3
+         :claim-error (str (trim (as-str (unwrap-ok (read-text busy-error)))))))
+
+(defn approved-files ()
+  (vec (item-file approved-item "conflict/conflict-approved-item")
+       (view-file (str "91")
+                  (replace-text (gh-fixture "pr-view-93-failed-checks")
+                                failed-checks-head
+                                approved-head))
+       (item-log-file)
+       (assoc (a-value-file)
+              :name (str "sessions.json")
+              :text (replace-text (listing-with-worker "stopped")
+                                  (str "build-rm-7cab")
+                                  approved-worker))))
 
 (deftest restarts-a-stopped-worker-before-it-sends-the-build-back
   (let (root (setup-worker "delivery-stopped" "stopped"
@@ -167,3 +208,19 @@
     (assert (not (records-command? sequence (as-str (worker-send-line)))))
     (assert (not (records-command? sequence
                                    (as-str (fixing-line merging-item)))))))
+
+(deftest counts-a-restart-made-before-a-busy-stop-in-the-same-pass
+  (let (root (unwrap-ok (setup "delivery-busy-stop"
+                               (busy-claim-settings)
+                               (approved-files)))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 1))
+    (assert (contains? (as-str (stderr-text output)) "busy"))
+    (assert (= (count-command sequence
+                              (as-str (str "ringleader restart "
+                                           approved-worker)))
+               2))
+    (assert (records-command? sequence
+                              (as-str (str undelivered-lead-of-approved
+                                           "session build-rm-54b5 is stopped after 2 restarts"))))))
