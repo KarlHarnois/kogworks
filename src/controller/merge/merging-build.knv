@@ -1,7 +1,9 @@
 (module
   "Runs the step that merge-step chooses for one merging build, and reads how long the build has been merging when the step asks for it.")
 
-(use factory/factory-config factory-config)
+(use controller/worker/hand-back-route hand-back-route
+                                       route-config)
+
 (use controller/merge/pass/build-turn item-check merge-turn)
 
 (use controller/merge/pass/step-effect step-check
@@ -35,7 +37,7 @@
 (type check-merging-build
   (fn ((ref rmap-access)
        (ref str)
-       (ref factory-config)
+       (ref hand-back-route)
        (ref merge-settings)
        (ref string)
        (ref merge-target)
@@ -43,28 +45,27 @@
        merge-turn)
     (result item-check controller-error)))
 
-(defn check-merging-build (rmap repo config settings item target state turn)
+(defn check-merging-build (rmap repo route settings item target state turn)
   (let (build (->merging-build :item (clone item)
                                :target (clone target)
                                :state (clone state))
         step (build-step (ref build) merge-age/unread turn))
-    (let-try (effect (run-step rmap repo config settings (ref build) turn step))
+    (let-try (effect (run-step rmap repo route settings (ref build) turn step))
       (step-check effect target (:budget turn)))))
 
 (type run-step
   (fn ((ref rmap-access)
        (ref str)
-       (ref factory-config)
+       (ref hand-back-route)
        (ref merge-settings)
        (ref merging-build)
        merge-turn merge-step)
     (result step-effect controller-error)))
 
-(defn run-step (rmap repo config settings build turn step)
+(defn run-step (rmap repo route settings build turn step)
   (let (item (:item build)
         target (:target build)
-        state (:state build)
-        runner (:runner config))
+        state (:state build))
     (match step
       (close (map-ok (close-item rmap repo item)
                (fn (_) step-effect/closed)))
@@ -72,26 +73,26 @@
       (record-head (map-ok (record-merged-head rmap repo item target state)
                      (fn (_) step-effect/head-recorded)))
       (resolve-conflict
-        (map-ok (resolve-conflict rmap repo runner settings
+        (map-ok (resolve-conflict rmap repo route settings
                                   item target state)
                 (fn (resolution) (step-effect/conflict-resolved resolution))))
       (send-checks-back (map-ok
-                          (send-checks-back rmap repo runner item target state)
-                          (fn (back) (step-effect/checks-sent-back back))))
-      (read-age (run-aged-step rmap repo config settings build turn))
+                          (send-checks-back rmap repo route item target state)
+                          (fn (sent) (step-effect/checks-sent-back sent))))
+      (read-age (run-aged-step rmap repo route settings build turn))
       (time-out (send-timed-out-back rmap repo settings item target))
-      (merge (map-ok (run-merge rmap repo config item target)
+      (merge (map-ok (run-merge rmap repo (route-config route) item target)
                (fn (outcome) (step-effect/merge-ran outcome))))
-      (update-branch
-        (ok (step-effect/branch-updated
-              (update-branch rmap repo config settings item target))))
+      (update-branch (ok
+                       (step-effect/branch-updated
+                         (update-branch rmap repo route settings item target))))
       (wait (ok step-effect/waited)))))
 
-(defn run-aged-step (rmap repo config settings build turn)
+(defn run-aged-step (rmap repo route settings build turn)
   (let-try (start (merge-start-seconds rmap repo
                                        (:item build)
                                        (:target build)))
-    (run-step rmap repo config settings build turn
+    (run-step rmap repo route settings build turn
               (build-step build
                           (merge-age-of start (:clock turn) settings)
                           turn))))

@@ -1,0 +1,169 @@
+(use support/recorded-commands command-position
+                               count-command
+                               records-command?)
+
+(use support/brief-reminder with-reminder)
+(use support/factories/value-files a-value-file)
+
+(use support/fixtures/controller-fixture exit-code read-text
+                                         stderr-text
+                                         write-fakes)
+
+(use support/fixtures/hand-back-fixture fixing-line
+                                        gh-fixture item-file
+                                        item-log-file
+                                        merge-settings
+                                        replace-text run
+                                        sequence-text setup
+                                        view-file
+                                        write-items)
+
+(def merging-item (str "rm-7cab"))
+
+(def merging-worker (str "build-rm-7cab"))
+
+(def merging-head
+  (str "26bc33f1d9e790b7c452baa86dbc5c62c8731afa"))
+
+(def failed-checks-head
+  (str "2ad6e113812e227a72f1615a6d9f41368e5d3ab6"))
+
+(def undelivered-lead
+  (str "ringleader send fake-manager merge: rm-7cab: the controller could not send the build back to build-rm-7cab: "))
+
+(defn merging-settings ()
+  (merge-settings "conflict/conflict-merging-next"
+                  "conflict/conflict-merging-items"))
+
+(defn setup-worker (name state settings)
+  (unwrap-ok (setup name settings
+                    (failed-files (listing-with-worker state)))))
+
+(defn failed-files (listing)
+  (vec (item-file merging-item "conflict/conflict-merging-item")
+       (view-file (str "92")
+                  (replace-text (gh-fixture "pr-view-93-failed-checks")
+                                failed-checks-head
+                                merging-head))
+       (item-log-file)
+       (assoc (a-value-file)
+              :name (str "sessions.json")
+              :text listing)))
+
+(defn listing-with-worker (state)
+  (replace-text (replace-text (unwrap-ok (read-text "tests/fixtures/ringleader/list.json"))
+                              (str "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"stopped\"")
+                              (str "\"name\":\"build-rm-7cab\",\"repo\":\"kogworks\",\"state\":\""
+                                   state "\""))
+                (str "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"exited\"")
+                (str "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"working\"")))
+
+(defn worker-send-line ()
+  (str "ringleader send " merging-worker " "
+       (with-reminder merging-worker
+                      (str "fix checks: rm-7cab: PR 92 has failed checks on head 26bc33f"
+                           ": check, factory. Fix them, push, and record a fixed report"
+                           " with the new head. A fresh review is needed at the new head."))
+       "\n"))
+
+(defn notified-item ()
+  (assoc (item-file merging-item "conflict/conflict-merging-item")
+         :text (replace-text (:text (item-file
+                                      merging-item
+                                      "conflict/conflict-merging-item"))
+                             (str "\"proposals\":")
+                             (str "\"notices\": [{\"count\": 1, \"item_id\": \"rm-7cab\","
+                                  " \"kind\": \"delivery-failed\","
+                                  " \"notified_at\": \"2026-12-13T08:49:53.093Z\"}],"
+                                  " \"proposals\":"))))
+
+(defn notice-recorded? (root)
+  (match (read-text (as-str
+                      (str root "/notices/" merging-item "/delivery-failed")))
+    ((ok _) true)
+    ((err _) false)))
+
+(deftest restarts-a-stopped-worker-before-it-sends-the-build-back
+  (let (root (setup-worker "delivery-stopped" "stopped"
+                           (merging-settings))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (< (command-position sequence
+                                 (as-str (str "ringleader restart "
+                                              merging-worker)))
+               (command-position sequence (as-str (worker-send-line)))))
+    (assert (records-command? sequence
+                              (as-str (str (worker-send-line)
+                                           (fixing-line merging-item)))))
+    (assert (contains? (as-str (stderr-text output))
+                       "restarted build-rm-7cab · was stopped"))))
+
+(deftest restarts-an-exited-worker-before-it-sends-the-build-back
+  (let (root (setup-worker "delivery-exited" "exited" (merging-settings))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (< (command-position sequence
+                                 (as-str (str "ringleader restart "
+                                              merging-worker)))
+               (command-position sequence (as-str (worker-send-line)))))))
+
+(deftest sends-a-waiting-worker-the-build-without-a-restart
+  (let (root (setup-worker "delivery-waiting" "waiting"
+                           (merging-settings))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (not (records-command? sequence "ringleader restart")))
+    (assert (records-command? sequence
+                              (as-str (str (worker-send-line)
+                                           (fixing-line merging-item)))))))
+
+(deftest keeps-running-and-tells-the-manager-when-the-send-back-fails
+  (let (root (setup-worker "delivery-send-fails" "waiting"
+                           (assoc (merging-settings) :send-failures 1))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? sequence
+                              (as-str (str undelivered-lead
+                                           "the message to session build-rm-7cab failed"))))
+    (assert (not (records-command? sequence
+                                   (as-str (fixing-line merging-item)))))
+    (assert (notice-recorded? root))
+    (assert (contains? (as-str (stderr-text output))
+                       "message to build-rm-7cab failed · message sent to fake-manager"))))
+
+(deftest tells-the-manager-once-and-retries-the-send-back-on-a-later-pass
+  (let (root (setup-worker "delivery-told-once" "waiting"
+                           (assoc (merging-settings) :send-failures 1))
+        first-run (unwrap-ok (run root))
+        _fakes (unwrap-ok (write-fakes (as-str root)
+                                       (assoc (merging-settings)
+                                              :send-failures 3)))
+        _notified (unwrap-ok (write-items root (vec (notified-item))))
+        second-run (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code first-run) 0))
+    (assert (= (exit-code second-run) 0))
+    (assert (= (count-command sequence (as-str (worker-send-line)))
+               2))
+    (assert (= (count-command sequence (as-str undelivered-lead)) 1))
+    (assert (contains?
+              (as-str (stderr-text second-run))
+              "message to build-rm-7cab failed · fake-manager told earlier"))))
+
+(deftest keeps-running-and-tells-the-manager-when-the-restart-fails
+  (let (root (setup-worker "delivery-restart-fails"
+                           "stopped"
+                           (assoc (merging-settings) :restart-exit 1))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? sequence
+                              (as-str (str undelivered-lead
+                                           "the restart of session build-rm-7cab failed"))))
+    (assert (not (records-command? sequence (as-str (worker-send-line)))))
+    (assert (not (records-command? sequence
+                                   (as-str (fixing-line merging-item)))))))

@@ -1,0 +1,121 @@
+(module
+  "Delivers a message to a worker session: reads its state from the runner, restarts it first when it exited or stopped with restarts left, then sends the message.")
+
+(use controller/log/item/item-printer print-session)
+(use controller/log/render/log-status log-status)
+
+(use controller/runner/runner ->send-request repo-sessions
+                              runner-request
+                              send-command-for session-state
+                              session-view state->text)
+
+(use controller/session/session-check-input read-session-view)
+
+(use controller/session/session-command run-command
+                                        run-runner runner-of
+                                        session-route)
+
+(use controller/session/step/restart-tally restart-tally)
+(use controller/session/turn/session-turn turn-role)
+(use controller/worker/hand-back-record revival)
+(use controller/worker/undelivered-notice delivery-fault)
+
+(use controller/worker/worker-revival revival-step
+                                      revival-step-of)
+
+(export ->worker-message deliver-to-worker delivery-outcome
+        worker-message)
+
+(defstruct worker-message
+  :item string
+  :session string
+  :text string)
+
+(defenum delivery-outcome
+  (delivered revival)
+  (undelivered revival delivery-fault))
+
+(type deliver-to-worker
+  (fn ((ref session-route)
+       (ref restart-tally)
+       (ref worker-message))
+    delivery-outcome))
+
+(defn deliver-to-worker (route restarts message)
+  (match (read-session-view route)
+    ((ok view)
+     (reach-worker route message
+                   (revival-step-of (listed-state (ref view) (:session message))
+                                    restarts
+                                    (as-str (:session message)))))
+    ((err failure)
+     (delivery-outcome/undelivered revival/untouched
+                                   (delivery-fault/listing-failed failure)))))
+
+(type listed-state
+  (fn ((ref session-view) (ref string))
+    (option session-state)))
+
+(defn listed-state (view session)
+  (map-some (find (repo-sessions view)
+              (fn (listed) (= (:name listed) session)))
+            (fn (listed) (clone (:state listed)))))
+
+(type reach-worker
+  (fn ((ref session-route) (ref worker-message) revival-step)
+    delivery-outcome))
+
+(defn reach-worker (route message step)
+  (match step
+    (send (send-message route message revival/untouched))
+    ((restart state) (restart-then-send route message state))
+    ((refuse state)
+     (delivery-outcome/undelivered revival/untouched
+                                   (delivery-fault/restart-refused state)))))
+
+(type restart-then-send
+  (fn ((ref session-route) (ref worker-message) session-state)
+    delivery-outcome))
+
+(defn restart-then-send (route message state)
+  (match (run-runner route
+                     (runner-request/restart (clone (:session message))))
+    ((ok _)
+     (do
+       (print-restart route message state)
+       (send-message route message revival/restarted)))
+    ((err failure)
+     (delivery-outcome/undelivered revival/untouched
+                                   (delivery-fault/restart-failed failure)))))
+
+(type send-message
+  (fn ((ref session-route) (ref worker-message) revival)
+    delivery-outcome))
+
+(defn send-message (route message revival)
+  (match (run-command route
+                      (send-command-for (runner-of route)
+                                        (->send-request :session (clone (:session
+                                                                          message))
+                                                        :message (clone (:text message)))))
+    ((ok _) (delivery-outcome/delivered revival))
+    ((err failure)
+     (delivery-outcome/undelivered revival
+                                   (delivery-fault/send-failed failure)))))
+
+(type print-restart
+  (fn ((ref session-route) (ref worker-message) session-state)
+    unit))
+
+(defn print-restart (route message state)
+  (let (_mark (print-session (:rmap route)
+                             (as-str (:repo route))
+                             (:remote route)
+                             (:item message)
+                             turn-role/worker
+                             log-status/restarted
+                             (str "restarted "
+                                  (:session message)
+                                  " · was "
+                                  (state->text state))))
+    (do)))
