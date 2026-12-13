@@ -1,11 +1,11 @@
 (module
-  "Watches the GitHub outages of a pass: names each action that starts to retry, and stops the controller once an outage outlasts the network patience.")
+  "Watches the GitHub outages of a pass: names each action that starts to retry, and each outage that outlasts the network patience.")
 
-(use controller/failure/action-failure ->action-failure
-                                       command-effect)
-
-(use controller/failure/failure controller-error)
 (use controller/outage/github-outage action-outage)
+
+(use controller/outage/lasting-outage ->lasting-outage
+                                      lasting-outage)
+
 (use controller/run/run-mode run-mode)
 
 (use controller/outage/outage-memory outage-memory
@@ -18,7 +18,7 @@
 (defstruct outage-verdict
   :remembered outage-memory
   :retrying (vec outage-retry)
-  :stop (option controller-error))
+  :lasting (vec lasting-outage))
 
 (defstruct outage-retry
   :outage action-outage
@@ -40,11 +40,12 @@
   (let (watched (reduce outages
                         (->outage-verdict :remembered (clone memory)
                                           :retrying (vec)
-                                          :stop none)
+                                          :lasting (vec))
                         (fn (verdict outage)
                           (with-watched verdict clock outage))))
     (assoc watched
-           :stop (first-lasting (ref (:remembered watched)) clock outages))))
+           :lasting (lasting-outages (ref (:remembered watched))
+                                     clock outages))))
 
 (type with-watched
   (fn (outage-verdict (ref outage-clock) (ref action-outage))
@@ -74,53 +75,41 @@
 (defn with-retry (retrying retry)
   (do (push! retrying retry) retrying))
 
-(type first-lasting
+(type lasting-outages
   (fn ((ref outage-memory)
        (ref outage-clock)
        (ref (vec action-outage)))
-    (option controller-error)))
+    (vec lasting-outage)))
 
-(defn first-lasting (memory clock outages)
-  (reduce outages none
-    (fn (found outage) (or-lasting found memory clock outage))))
+(defn lasting-outages (memory clock outages)
+  (reduce outages (vec)
+    (fn (lasting outage)
+      (with-lasting lasting memory clock outage))))
 
-(type or-lasting
-  (fn ((option controller-error)
+(type with-lasting
+  (fn ((vec lasting-outage)
        (ref outage-memory)
        (ref outage-clock)
        (ref action-outage))
-    (option controller-error)))
+    (vec lasting-outage)))
 
-(defn or-lasting (found memory clock outage)
-  (match found
-    ((some _) found)
-    (none (lasting-error memory clock outage))))
-
-(type lasting-error
-  (fn ((ref outage-memory)
-       (ref outage-clock)
-       (ref action-outage))
-    (option controller-error)))
-
-(defn lasting-error (memory clock outage)
+(defn with-lasting (lasting memory clock outage)
   (let (retried (- (:now clock)
                    (unwrap-or (since-of (:current memory) outage)
                               (:now clock))))
-    (if (> retried (:patience clock))
-      (some (outage->error outage retried))
-      none)))
+    (if (and (> retried (:patience clock))
+             (not (listed? (ref lasting) outage)))
+      (do
+        (push! lasting
+               (->lasting-outage :outage (clone outage) :retried retried))
+        lasting)
+      lasting)))
 
-(type outage->error
-  (fn ((ref action-outage) int) controller-error))
+(type listed?
+  (fn ((ref (vec lasting-outage))
+       (ref action-outage))
+    bool))
 
-(defn outage->error (found retried)
-  (let (outage (:outage found))
-    (controller-error/command-failed
-      (->action-failure
-        :effect command-effect/no-ledger-change
-        :action (clone (:action found))
-        :item (some (clone (:item outage)))
-        :command (clone (:command outage))
-        :code (:code outage)
-        :detail (str (:detail outage) " (retried for " retried " seconds)")
-        :rmap-error none))))
+(defn listed? (lasting outage)
+  (any? (iter lasting)
+    (fn (found) (= (:outage found) outage))))
