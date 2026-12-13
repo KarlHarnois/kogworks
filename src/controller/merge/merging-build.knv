@@ -27,6 +27,9 @@
 (use controller/merge/check/merge-target-record merge-target)
 (use controller/rmap/program/rmap-access rmap-access)
 
+(use controller/worker/revived revived revived-map
+                               unrevived)
+
 (export check-merging-build)
 
 (defstruct merging-build
@@ -43,15 +46,18 @@
        (ref merge-target)
        (ref merge-state)
        merge-turn)
-    (result item-check controller-error)))
+    (revived (result item-check controller-error))))
 
 (defn check-merging-build (rmap repo route settings item target state turn)
   (let (build (->merging-build :item (clone item)
                                :target (clone target)
                                :state (clone state))
-        step (build-step (ref build) merge-age/unread turn))
-    (let-try (effect (run-step rmap repo route settings (ref build) turn step))
-      (step-check effect target (:budget turn)))))
+        step (build-step (ref build) merge-age/unread turn)
+        budget (:budget turn))
+    (revived-map (run-step rmap repo route settings (ref build) turn step)
+      (fn (effect)
+        (then-ok effect
+          (fn (found) (step-check found target budget)))))))
 
 (type run-step
   (fn ((ref rmap-access)
@@ -60,42 +66,53 @@
        (ref merge-settings)
        (ref merging-build)
        merge-turn merge-step)
-    (result step-effect controller-error)))
+    (revived (result step-effect controller-error))))
 
 (defn run-step (rmap repo route settings build turn step)
   (let (item (:item build)
         target (:target build)
         state (:state build))
     (match step
-      (close (map-ok (close-item rmap repo item)
-               (fn (_) step-effect/closed)))
-      (fail-closed (ok (step-effect/found-closed (clone item))))
-      (record-head (map-ok (record-merged-head rmap repo item target state)
-                     (fn (_) step-effect/head-recorded)))
+      (close (unrevived (map-ok (close-item rmap repo item)
+                          (fn (_) step-effect/closed))))
+      (fail-closed (unrevived (ok (step-effect/found-closed (clone item)))))
+      (record-head (unrevived (map-ok
+                                (record-merged-head rmap repo item target state)
+                                (fn (_) step-effect/head-recorded))))
       (resolve-conflict
-        (map-ok (resolve-conflict rmap repo route settings
-                                  item target state)
-                (fn (resolution) (step-effect/conflict-resolved resolution))))
-      (send-checks-back (map-ok
-                          (send-checks-back rmap repo route item target state)
-                          (fn (sent) (step-effect/checks-sent-back sent))))
+        (revived-map
+          (resolve-conflict rmap repo route settings item
+                            target state)
+          (fn (resolved)
+            (map-ok resolved
+              (fn (resolution) (step-effect/conflict-resolved resolution))))))
+      (send-checks-back
+        (revived-map (send-checks-back rmap repo route item target state)
+          (fn (sent)
+            (map-ok sent
+              (fn (outcome) (step-effect/checks-sent-back outcome))))))
       (read-age (run-aged-step rmap repo route settings build turn))
-      (time-out (send-timed-out-back rmap repo settings item target))
-      (merge (map-ok (run-merge rmap repo (route-config route) item target)
-               (fn (outcome) (step-effect/merge-ran outcome))))
-      (update-branch (ok
-                       (step-effect/branch-updated
-                         (update-branch rmap repo route settings item target))))
-      (wait (ok step-effect/waited)))))
+      (time-out (unrevived
+                  (send-timed-out-back rmap repo settings item target)))
+      (merge (unrevived (map-ok
+                          (run-merge rmap repo (route-config route) item target)
+                          (fn (outcome) (step-effect/merge-ran outcome)))))
+      (update-branch (revived-map
+                       (update-branch rmap repo route settings item target)
+                       (fn (outcome)
+                         (ok (step-effect/branch-updated outcome)))))
+      (wait (unrevived (ok step-effect/waited))))))
 
 (defn run-aged-step (rmap repo route settings build turn)
-  (let-try (start (merge-start-seconds rmap repo
-                                       (:item build)
-                                       (:target build)))
-    (run-step rmap repo route settings build turn
-              (build-step build
-                          (merge-age-of start (:clock turn) settings)
-                          turn))))
+  (match (merge-start-seconds rmap repo
+                              (:item build)
+                              (:target build))
+    ((ok start)
+     (run-step rmap repo route settings build turn
+               (build-step build
+                           (merge-age-of start (:clock turn) settings)
+                           turn)))
+    ((err failure) (unrevived (err failure)))))
 
 (defn build-step (build age turn)
   (merge-step-of (ref (:target build))

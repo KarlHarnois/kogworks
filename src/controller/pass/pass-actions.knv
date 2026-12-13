@@ -1,32 +1,33 @@
 (module
   "Takes the controller actions that rmap lists, in order, then dispatches the first ready item.")
 
-(use controller/pass/action-progress ->action-progress
-                                     action-progress
-                                     held-outcome?
+(use controller/pass/action-progress action-progress
                                      idle-progress
-                                     items-output
-                                     pass-outcome
-                                     with-earlier-items
-                                     with-held-output
                                      with-optional-note)
 
+(use controller/pass/held/held-actions after-held-actions
+                                       held-action?
+                                       no-held-actions
+                                       with-held-action)
+
 (use controller/pass/context/action-route action-route)
+
+(use controller/worker/revived revived revived-after
+                               revived-map unrevived)
+
 (use controller/controller-action take-controller-action)
 (use controller/session/name/session-name worker-session-name)
 (use controller/pass/failed-action settle-refusal settled)
 (use controller/failure/skip/skipped-action with-skip-marks)
-(use controller/worker/ready-dispatch dispatch-item)
+
+(use controller/worker/ready-dispatch dispatch-item
+                                      read-ready-items)
 
 (use controller/worker/dispatch-step dispatch-step
                                      dispatch-step-of)
 
 (use controller/session/clash/name-clash clear-session-name)
-
-(use controller/pass/pass-failures pass-stop
-                                   stop-without-held)
-
-(use controller/rmap/rmap-poll poll-ready)
+(use controller/pass/pass-failures pass-stop)
 
 (use controller/rmap/controller-actions ->item-action
                                         controller-actions-skipping)
@@ -41,60 +42,69 @@
   (fn ((ref action-route)
        (ref (vec next-line))
        (vec string))
-    (result action-progress pass-stop)))
+    (revived (result action-progress pass-stop))))
 
 (defn take-pass-actions (route lines skipped)
   (let (actions (controller-actions-skipping lines skipped))
     (loop (index 0
            passed skipped
-           held (items-output (vec)))
-      (let (outcome (action-outcome-at route (clone passed) actions index))
-        (if (held-outcome? (ref outcome))
+           held (no-held-actions))
+      (let (taken (action-outcome-at route (clone passed) actions index))
+        (if (held-action? (ref taken))
           (recur (inc index)
                  (with-unique-id passed
                                  (:item (:action (at actions index))))
-                 (with-held-output held (ref outcome)))
-          (with-earlier-items held
-                              (finish-actions route passed outcome)))))))
+                 (with-held-action held (ref taken)))
+          (after-held-actions (ref held)
+                              (finish-actions route passed taken)))))))
 
 (defn action-outcome-at (route skipped actions index)
   (if (>= index (len actions))
     none
     (some (settled-action-outcome route skipped (at actions index)))))
 
-(defn finish-actions (route skipped outcome)
-  (match outcome
+(type finish-actions
+  (fn ((ref action-route)
+       (vec string)
+       (option (revived (result action-progress pass-stop))))
+    (revived (result action-progress pass-stop))))
+
+(defn finish-actions (route skipped taken)
+  (match taken
     ((some progress) progress)
     (none (dispatch-ready-item route skipped))))
 
 (defn settled-action-outcome (route skipped stepped)
-  (go-on-after route skipped
-               (settle-refusal route
-                               (:action stepped)
-                               (take-controller-action route stepped))))
+  (let (taken (take-controller-action route stepped)
+        restarted (clone (:restarted taken)))
+    (revived-after restarted
+                   (go-on-after route skipped
+                                (settle-refusal route
+                                                (:action stepped)
+                                                (clone (:value taken)))))))
 
 (type go-on-after
   (fn ((ref action-route) (vec string) settled)
-    (result action-progress pass-stop)))
+    (revived (result action-progress pass-stop))))
 
 (defn go-on-after (route skipped settled)
   (match settled
-    ((finished result) result)
+    ((finished result) (unrevived result))
     ((skipped skip)
-     (with-skip-marks (ref skip)
-                      (take-pass-actions route
-                                         (ref (:lines skip))
-                                         (with-unique-id skipped
-                                                         (:item skip)))))))
+     (revived-map (take-pass-actions route
+                                     (ref (:lines skip))
+                                     (with-unique-id skipped (:item skip)))
+                  (fn (result)
+                    (with-skip-marks (ref skip) result))))))
 
 (defn dispatch-ready-item (route skipped)
   (match (read-ready-items route)
-    ((err stop) (err stop))
+    ((err stop) (unrevived (err stop)))
     ((ok items) (dispatch-first route skipped items))))
 
 (defn dispatch-first (route skipped items)
   (match (first-dispatch-skipping items skipped)
-    (none (ok (idle-progress)))
+    (none (unrevived (ok (idle-progress))))
     ((some item)
      (dispatch-unless-kept route skipped items item))))
 
@@ -105,12 +115,16 @@
                                                          (:kind item)
                                                          (:id item)))))
     ((dispatch note)
-     (with-optional-note note
-                         (dispatch-checked route skipped item)))
+     (noted-dispatch note (dispatch-checked route skipped item)))
     ((skip note)
-     (with-optional-note note
-                         (dispatch-next route skipped items item)))
-    (idle (ok (idle-progress)))))
+     (noted-dispatch note
+                     (dispatch-next route skipped items item)))
+    (idle (unrevived (ok (idle-progress))))))
+
+(defn noted-dispatch (note dispatched)
+  (revived-map dispatched
+    (fn (result)
+      (with-optional-note (clone note) result))))
 
 (defn dispatch-next (route skipped items item)
   (dispatch-first route
@@ -123,12 +137,6 @@
                                (->item-action :item (clone (:id item))
                                               :kind action-kind/dispatch)
                                (dispatch-item route item))))
-
-(defn read-ready-items (route)
-  (map-err (poll-ready (:rmap (:settings (:context route)))
-                       (as-str (:repo (:context route)))
-                       (:config (:context route)))
-           stop-without-held))
 
 (type with-unique-id
   (fn ((vec string) (ref string))

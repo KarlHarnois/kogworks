@@ -18,6 +18,10 @@
 (use controller/merge/check/merge-state-record merge-state)
 (use controller/process/outcome command-detail successful?)
 (use controller/worker/hand-back-route hand-back-route)
+
+(use controller/worker/revived revived revived-map
+                               unrevived)
+
 (use controller/merge/refresh/update-refusal refused-update-text)
 (use controller/merge/merge-outcome conflict-resolution)
 (use controller/worker/hand-back-record hand-back-reason)
@@ -48,7 +52,7 @@
        (ref string)
        (ref merge-target)
        (ref merge-state))
-    (result conflict-resolution controller-error)))
+    (revived (result conflict-resolution controller-error))))
 
 (defn resolve-conflict (rmap repo route settings item target state)
   (let (command (update-branch-command (:pull-request target))
@@ -58,8 +62,8 @@
        (record-updated-head rmap repo route settings item
                             target state))
       ((transient-outcome? outcome)
-       (after-change "merge"
-                     (err (github-failure item command outcome))))
+       (unrevived (after-change "merge"
+                                (err (github-failure item command outcome)))))
       (else (send-refused-back rmap repo route item target
                                state outcome)))))
 
@@ -77,17 +81,24 @@
       (ok (some state)))))
 
 (defn record-updated-head (rmap repo route settings item target state)
-  (let-try (moved (after-change "merge"
-                                (read-moved-head repo settings item target 1)))
-    (match moved
-      ((some moved)
-       (map-ok (run-rmap-merge-step rmap repo item
-                                    (record-head-command item (:head moved)))
-               (fn (_) conflict-resolution/updated)))
-      (none (send-conflict-back rmap repo route item target
-                                (->branch-conflict
-                                  :base (clone (:base state))
-                                  :failure update-failure/stalled))))))
+  (match (after-change "merge"
+                       (read-moved-head repo settings item target 1))
+    ((ok moved)
+     (record-moved-or-send-back rmap repo route item target
+                                state moved))
+    ((err failure) (unrevived (err failure)))))
+
+(defn record-moved-or-send-back (rmap repo route item target state moved)
+  (match moved
+    ((some moved)
+     (unrevived (map-ok (run-rmap-merge-step
+                          rmap repo item
+                          (record-head-command item (:head moved)))
+                        (fn (_) conflict-resolution/updated))))
+    (none (send-conflict-back rmap repo route item target
+                              (->branch-conflict
+                                :base (clone (:base state))
+                                :failure update-failure/stalled)))))
 
 (defn wait-for-head (repo settings item target read)
   (if (>= read head-reads)
@@ -103,14 +114,17 @@
        (ref string)
        (ref merge-target)
        branch-conflict)
-    (result conflict-resolution controller-error)))
+    (revived (result conflict-resolution controller-error))))
 
 (defn send-conflict-back (rmap repo route item target conflict)
-  (map-ok (send-build-back rmap repo route item target
-                           (->hand-back-request
-                             :reason (hand-back-reason/conflict (clone (:base conflict)))
-                             :message (rebase-message item target conflict)))
-          (fn (sent) (conflict-resolution/handed-back sent))))
+  (revived-map (send-build-back
+                 rmap repo route item target
+                 (->hand-back-request
+                   :reason (hand-back-reason/conflict (clone (:base conflict)))
+                   :message (rebase-message item target conflict)))
+               (fn (sent)
+                 (map-ok sent
+                   (fn (outcome) (conflict-resolution/handed-back outcome))))))
 
 (defn rebase-message (item target conflict)
   (str "rebase: " item ": PR "

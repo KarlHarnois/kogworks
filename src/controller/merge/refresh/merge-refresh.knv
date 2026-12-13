@@ -34,6 +34,9 @@
 (use controller/merge/check/merge-target read-merge-target)
 (use controller/rmap/program/rmap-access rmap-access)
 
+(use controller/worker/revived revived revived-map
+                               unrevived)
+
 (export refresh-builds refresh-candidate-ids refresh-outcome
         update-branch)
 
@@ -60,18 +63,19 @@
        (ref merge-settings)
        (ref string)
        (ref merge-target))
-    refresh-outcome))
+    (revived refresh-outcome)))
 
 (defn update-branch (rmap repo route settings item target)
   (let (command (update-branch-command (:pull-request target))
         outcome (execute-github repo command))
     (cond
       ((successful? outcome)
-       (record-moved-head rmap repo settings item target))
+       (unrevived (record-moved-head rmap repo settings item target)))
       ((transient-outcome? outcome)
-       (refresh-outcome/failed (after-change-failure
-                                 "merge"
-                                 (github-failure item command outcome))))
+       (unrevived (refresh-outcome/failed
+                    (after-change-failure
+                      "merge"
+                      (github-failure item command outcome)))))
       (else (send-back-if-conflicting rmap repo route item
                                       target outcome)))))
 
@@ -91,18 +95,19 @@
        (ref hand-back-route)
        (ref merge-settings)
        (ref string))
-    refresh-outcome))
+    (revived refresh-outcome)))
 
 (defn refresh-build (rmap repo route settings item)
   (match (read-merge-target rmap repo item)
     ((ok target)
      (refresh-target rmap repo route settings item target))
-    ((err _) refresh-outcome/skipped)))
+    ((err _) (unrevived refresh-outcome/skipped))))
 
 (defn refresh-target (rmap repo route settings item target)
   (if (approved-build? target)
-    (skip-outage (update-branch rmap repo route settings item target))
-    refresh-outcome/skipped))
+    (revived-map (update-branch rmap repo route settings item target)
+                 skip-outage)
+    (unrevived refresh-outcome/skipped)))
 
 (defn approved-build? (target)
   (match (refresh-rule-of (:item-status target))
@@ -127,17 +132,17 @@
     ((ok state)
      (send-back-conflicting rmap repo route item target
                             state outcome))
-    ((err _) refresh-outcome/skipped)))
+    ((err _) (unrevived refresh-outcome/skipped))))
 
 (defn send-back-conflicting (rmap repo route item target state outcome)
   (if (conflicting? state)
-    (resolution->outcome target
-                         (send-refused-back rmap repo route
-                                            item target
-                                            state outcome))
-    (tell-refused-update rmap repo
-                         (route-config route)
-                         target
-                         (->update-refusal :base (clone (:base state))
-                                           :code (:code outcome)
-                                           :detail (command-detail outcome)))))
+    (revived-map (send-refused-back rmap repo route item
+                                    target state outcome)
+                 (fn (resolution) (resolution->outcome target resolution)))
+    (unrevived (tell-refused-update rmap repo
+                                    (route-config route)
+                                    target
+                                    (->update-refusal
+                                      :base (clone (:base state))
+                                      :code (:code outcome)
+                                      :detail (command-detail outcome))))))
