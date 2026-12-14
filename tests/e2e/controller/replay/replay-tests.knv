@@ -12,11 +12,16 @@
                                          write-fakes
                                          write-text)
 
-(def replay-ids
-  (vec (str "rm-6141")
-       (str "rm-08da")
-       (str "rm-2ac1")
-       (str "rm-c521")))
+(def active-ledger
+  (->replay-ledger :folder (str "replay")
+                   :ids (vec (str "rm-6141")
+                             (str "rm-08da")
+                             (str "rm-2ac1")
+                             (str "rm-c521"))))
+
+(def dropped-ledger
+  (->replay-ledger :folder (str "replay-dropped")
+                   :ids (vec (str "rm-c96b") (str "rm-e349"))))
 
 (def replayed-lines
   (vec (str "20:31:05  rm-2ac1  build ▸ review ↺ merge ○  fixing (2)          Branch the worker brief on the item kind")
@@ -28,18 +33,22 @@
        (str "rm-08da reviewing")
        (str "rm-6141 building")))
 
+(defstruct replay-ledger
+  :folder string
+  :ids (vec string))
+
 (defn no-items ()
   (item-list->json (vec)))
 
 (defn setup (name items-json)
-  (setup-with name
+  (setup-with name active-ledger
               (assoc (default-settings (wait-next) (empty-ready))
                      :items-json items-json)))
 
-(defn setup-interrupted (name)
-  (setup-with name
+(defn setup-interrupted (name ledger)
+  (setup-with name ledger
               (assoc (default-settings (wait-next) (empty-ready))
-                     :items-json (replay-fixture "items")
+                     :items-json (replay-fixture ledger "items")
                      :next-signal (str "INT"))))
 
 (defn wait-next ()
@@ -49,29 +58,31 @@
 (defn empty-ready ()
   (ready-list->json (vec)))
 
-(defn setup-with (name settings)
+(defn setup-with (name ledger settings)
   (let (root (str "target/knave/controller-tests/" name))
     (let-try (_ (prepare-repo (as-str root))
               _ (write-fakes (as-str root) settings)
               _ (write-text (as-str (str root "/log-start.json"))
-                            (as-str (replay-fixture "log")))
-              _ (write-item-shows (as-str root)))
+                            (as-str (replay-fixture ledger "log")))
+              _ (write-item-shows (as-str root) ledger))
       (ok root))))
 
-(defn write-item-shows (root)
+(defn write-item-shows (root ledger)
   (loop (index 0)
-    (if (>= index (len replay-ids))
+    (if (>= index (len (:ids ledger)))
       (ok (do))
-      (match (write-item-show root (at replay-ids index))
+      (match (write-item-show root ledger (at (:ids ledger) index))
         ((ok _) (recur (inc index)))
         ((err reason) (err reason))))))
 
-(defn write-item-show (root id)
+(defn write-item-show (root ledger id)
   (write-text (as-str (str root "/item-" id ".json"))
-              (as-str (replay-fixture (str "item-" id)))))
+              (as-str (replay-fixture ledger (str "item-" id)))))
 
-(defn replay-fixture (name)
-  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/replay/" name ".json")))))
+(defn replay-fixture (ledger name)
+  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/"
+                                 (:folder ledger)
+                                 "/" name ".json")))))
 
 (defn run (root)
   (run-controller (as-str (str root "/bin"))
@@ -111,7 +122,8 @@
     (str (at words 3) " " (at words 4))))
 
 (deftest replays-the-latest-line-of-each-active-item-before-the-banner
-  (let (root (unwrap-ok (setup "replay-active" (replay-fixture "items"))))
+  (let (root (unwrap-ok (setup "replay-active"
+                               (replay-fixture active-ledger "items"))))
     (let (output (unwrap-ok (run root)))
       (assert (= (exit-code output) 0))
       (assert (= (lines-before-banner (stderr-text output))
@@ -127,12 +139,14 @@
       (assert (contains? (stderr-text output) "· 0/1 active")))))
 
 (deftest prints-no-replayed-line-twice
-  (let (root (unwrap-ok (setup "replay-once" (replay-fixture "items"))))
+  (let (root (unwrap-ok (setup "replay-once"
+                               (replay-fixture active-ledger "items"))))
     (let (output (unwrap-ok (run root)))
       (assert (= (item-line-count (stderr-text output) "  rm-2ac1  ") 1)))))
 
 (deftest stops-before-the-banner-when-the-start-log-fails
-  (let (root (unwrap-ok (setup "replay-log-fails" (replay-fixture "items"))))
+  (let (root (unwrap-ok (setup "replay-log-fails"
+                               (replay-fixture active-ledger "items"))))
     (unwrap-ok (write-text (as-str (str root "/log-start.json"))
                            "not json"))
     (let (output (unwrap-ok (run root)))
@@ -141,7 +155,16 @@
       (assert (not (contains? (stderr-text output) "controller started"))))))
 
 (deftest lists-items-running-at-start-in-the-stop-block
-  (let (root (unwrap-ok (setup-interrupted "replay-running-stop")))
+  (let (root (unwrap-ok (setup-interrupted "replay-running-stop"
+                                           active-ledger)))
     (let (output (unwrap-ok (run root)))
       (assert (= (exit-code output) 130))
       (assert (= (running-statuses (stderr-text output)) running-at-start)))))
+
+(deftest leaves-a-dropped-item-out-of-the-stop-block
+  (let (root (unwrap-ok (setup-interrupted "replay-dropped-stop"
+                                           dropped-ledger)))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 130))
+      (assert (= (running-statuses (stderr-text output))
+                 (vec (str "rm-c96b building")))))))
