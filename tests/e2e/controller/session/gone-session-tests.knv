@@ -1,0 +1,169 @@
+(use support/recorded-commands command-position
+                               records-command?)
+
+(use support/runner/session-starts session-start-line)
+(use support/factories/rmap-items ready-list->json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(def pushed-heads
+  "2259261c0981f8aff61a9e3636649995738ade43\trefs/heads/build-rm-5a92\n3370372d1a92f9b0f72b4a7747a7d00a849bf540\trefs/heads/build-rm-dae9\n")
+
+(defstruct gone-item
+  :id string
+  :old-session string
+  :fixture string
+  :start-point string)
+
+(defn setup (name)
+  (setup-with name (gone-settings)))
+
+(defn setup-with (name settings)
+  (setup-listing name settings (listing-without-workers)))
+
+(defn setup-listing (name settings listing)
+  (let (root (str "target/knave/controller-tests/gone-" name))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root) settings))
+    (unwrap-ok (write-text (as-str (str root "/sessions.json"))
+                           (as-str listing)))
+    (unwrap-ok (write-text (as-str (str root "/remote-heads"))
+                           pushed-heads))
+    (write-item root (dispatched-item))
+    (write-item root (fixing-item))
+    root))
+
+(defn gone-settings ()
+  (default-settings (rmap-fixture "next/next-fix.json")
+                    (ready-list->json (vec))))
+
+(defn write-item (root item)
+  (unwrap-ok (write-text (as-str (str root "/item-" (:id item) ".json"))
+                         (as-str (rmap-fixture (:fixture item))))))
+
+(defn dispatched-item ()
+  (->gone-item :id (str "rm-dae9")
+               :old-session (str "build-a")
+               :fixture (str "claim/claimed-dispatched-item.json")
+               :start-point (str "origin/build-rm-dae9")))
+
+(defn fixing-item ()
+  (->gone-item :id (str "rm-5a92")
+               :old-session (str "build-b")
+               :fixture (str "claim/claimed-fixing-item.json")
+               :start-point (str "origin/build-rm-5a92")))
+
+(defn listing-without-workers ()
+  (replace-text (listing-without-work)
+                "\"name\":\"build-b\""
+                "\"name\":\"build-x\""))
+
+(defn listing-without-work ()
+  (replace-text (listing-fixture)
+                "\"name\":\"build-a\""
+                "\"name\":\"build-y\""))
+
+(defn listing-fixture ()
+  (unwrap-ok (slurp "tests/fixtures/ringleader/list.json")))
+
+(defn replace-text (text old new)
+  (-> text as-str (split old) collect (join new)))
+
+(defn rmap-fixture (name)
+  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/" name)))))
+
+(defn run-once (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--once"))))
+
+(defn ends-claims-then-starts? (root item)
+  (let (sequence (sequence-text root)
+        ended (command-position (ref sequence)
+                                (as-str (end-line item)))
+        claimed (command-position (ref sequence)
+                                  (as-str (claim-line item)))
+        started (command-position (ref sequence)
+                                  (as-str (start-line root item))))
+    (and (< ended claimed) (< claimed started))))
+
+(defn sequence-text (root)
+  (match (read-text (as-str (str root "/sequence")))
+    ((ok text) text)
+    ((err _) (str))))
+
+(defn end-line (item)
+  (str "rmap session end "
+       (:old-session item)
+       " --reason abandoned"))
+
+(defn claim-line (item)
+  (str "rmap item claim "
+       (:id item)
+       " --session build-"
+       (:id item)))
+
+(defn start-line (root item)
+  (unwrap-ok (session-start-line root
+                                 (as-str (str "build-" (:id item)))
+                                 (as-str (str
+                                           " --agent fake-agent --base-branch "
+                                           (:start-point item))))))
+
+(deftest replaces-the-gone-session-of-a-fixing-item-from-its-branch-tip
+  (let (root (setup "fixing")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (ends-claims-then-starts? root (fixing-item)))))
+
+(deftest replaces-the-gone-session-of-a-dispatched-item-from-its-pushed-branch-tip
+  (let (root (setup "dispatched")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (ends-claims-then-starts? root (dispatched-item)))))
+
+(deftest fills-the-brief-of-a-replaced-work-session-with-its-claimed-base
+  (let (root (setup-listing "brief"
+                            (gone-settings)
+                            (listing-without-work))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (unwrap-ok (read-text (as-str (str root "/prompt"))))
+                       "item=rm-dae9 roadmap=fake-roadmap session=build-rm-dae9 branch=build-rm-dae9 base=main"))))
+
+(deftest tells-the-manager-the-item-the-old-session-and-the-new-session
+  (let (root (setup "notice")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? (sequence-text root)
+                              "ringleader send fake-manager fix: rm-5a92: the controller started session build-rm-5a92 on its branch in place of session build-b, which had ended or was gone from the runner. Send the fix list for rm-5a92 to build-rm-5a92."))
+    (assert (contains? (stderr-text output)
+                       "replaced build-b with build-rm-5a92 · message sent to fake-manager"))))
+
+(deftest tells-the-manager-that-the-claim-failed-and-starts-nothing
+  (let (root (setup-with "claim-refused"
+                         (assoc (gone-settings) :claim-exit 3))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? (sequence-text root)
+                              "ringleader send fake-manager fix: rm-5a92: the claim of ended session build-b failed"))
+    (assert (not (records-command? (sequence-text root)
+                                   "ringleader new --name build-rm-5a92")))))
+
+(deftest hands-a-gone-send-fixes-session-over-to-the-manager-without-ending-it
+  (let (root (setup-with "send-fixes"
+                         (default-settings (rmap-fixture
+                                             "next/next-send-fixes.json")
+                                           (ready-list->json (vec))))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? (sequence-text root)
+                              "ringleader send fake-manager send-fixes: rm-b74c: session build-rm-b74c is gone from the runner. Do not send it the fix list."))
+    (assert (not (records-command? (sequence-text root) "rmap session end")))))

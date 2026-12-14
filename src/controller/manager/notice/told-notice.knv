@@ -1,0 +1,116 @@
+(module
+  "Holds a notice the controller told the manager about, with what happened to it, and builds its waiting line.")
+
+(use controller/log/log-send ->moot-record moot-record
+                             notice-record notice-wait
+                             send-outcome)
+
+(use controller/log/log-notice ->waiting-notice
+                               notice-source waiting-notice)
+
+(use controller/failure/action-failure action-failure)
+(use controller/failure/rmap-error rmap-error)
+
+(use controller/manager/notice/notice-step notice-step
+                                           step-action)
+
+(use controller/manager/notice/notice-subject decision-show-text
+                                              item-show-text
+                                              notice-subject)
+
+(use controller/manager/notice/waiting-action waiting-action)
+
+(export ->told-notice notice-outcome told->waiting-notice
+        told-notice unrecorded-outcome)
+
+(defstruct told-notice
+  :step notice-step
+  :outcome notice-outcome)
+
+(defstruct notice-heading
+  :id string
+  :title string
+  :show-command string
+  :source notice-source)
+
+(defenum notice-outcome
+  sent
+  (sent-unrecorded action-failure)
+  (sent-moot moot-record)
+  skipped
+  (failed string))
+
+(type unrecorded-outcome
+  (fn (action-failure) notice-outcome))
+
+(defn unrecorded-outcome (failure)
+  (match (clone (:rmap-error failure))
+    ((some (ledger-moved code))
+     (notice-outcome/sent-moot (->moot-record :command (clone (:command
+                                                                failure))
+                                              :code code)))
+    (_ (notice-outcome/sent-unrecorded failure))))
+
+(type told->waiting-notice
+  (fn ((ref told-notice) (ref str))
+    waiting-notice))
+
+(defn told->waiting-notice (told manager)
+  (let (action (step-action (:step told))
+        heading (action->notice-heading action))
+    (->waiting-notice :id (clone (:id heading))
+                      :title (clone (:title heading))
+                      :show-command (clone (:show-command heading))
+                      :source (clone (:source heading))
+                      :owner (clone (:owner action))
+                      :manager (str manager)
+                      :send (outcome->send-outcome (:outcome told))
+                      :wait (notice-wait-of (:step told))
+                      :record (notice-record-of (:outcome told)))))
+
+(defn outcome->send-outcome (outcome)
+  (match outcome
+    (sent send-outcome/sent)
+    ((sent-unrecorded _) send-outcome/sent)
+    ((sent-moot _) send-outcome/sent)
+    (skipped send-outcome/skipped)
+    ((failed reason) (send-outcome/failed (clone reason)))))
+
+(defn notice-record-of (outcome)
+  (match outcome
+    ((sent-unrecorded failure)
+     (notice-record/failed (record-failure-text failure)))
+    ((sent-moot found) (notice-record/moot (clone found)))
+    (_ notice-record/recorded)))
+
+(defn record-failure-text (failure)
+  (str "`"
+       (:command failure)
+       "` exited "
+       (:code failure)
+       ": "
+       (:detail failure)))
+
+(defn notice-wait-of (step)
+  (match step
+    ((announce _) notice-wait/first)
+    ((repeat _ number) (notice-wait/repeated number))
+    ((repeat-unnumbered _) notice-wait/repeated-unnumbered)))
+
+(type action->notice-heading
+  (fn ((ref waiting-action)) notice-heading))
+
+(defn action->notice-heading (action)
+  (match (:subject action)
+    ((notice-subject/item id detail)
+     (->notice-heading :id (clone id)
+                       :title (clone (:title detail))
+                       :show-command (item-show-text id)
+                       :source (notice-source/item (clone (:kind detail))
+                                                   (clone (:status detail))
+                                                   (clone (:kind action)))))
+    ((notice-subject/decision id title)
+     (->notice-heading :id (clone id)
+                       :title (clone title)
+                       :show-command (decision-show-text id)
+                       :source notice-source/decision))))

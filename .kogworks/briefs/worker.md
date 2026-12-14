@@ -6,12 +6,14 @@
 - Your branch is `{{branch}}`.
 - The base branch is `{{base}}`.
 <!-- /build -->
+- The scratch directory is `{{scratch}}`. It lies outside the repository and its worktrees, and the controller deletes it with the session.
 
 ## Start
 
 1. Read the description and acceptance criteria with `rmap item show {{item}}`.
 2. Invoke the `writing-knave` skill.
 3. Read `AGENTS.md`.
+4. Make the scratch directory with `mkdir -p "{{scratch}}"`.
 
 ## Rulings
 
@@ -53,7 +55,7 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 
 **Use `knave-commandant` for command-line work.** NEVER hand-roll argument parsing.
 
-**Keep the help description of a command to one line.**
+**Keep the summary of a command to one line.** Keep the longer description of a command's help to at most 3 sentences. NEVER add a sentence to the help of a command to describe a behavior: tests and item criteria describe behavior.
 
 **Follow the gate in `AGENTS.md`.** If a command fails, fix the cause and rerun it at most twice. If the command still fails, record a question report and stop.
 
@@ -63,14 +65,13 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 
 **If the change reads rmap output, check the change against a scratch ledger.**
 
-1. Make the scratch directory with `mkdir -p target/scratch`.
-2. Make the ledger with `rmap init --db target/scratch/<name>.db`.
-3. Put the ledger in each state the change handles, with real rmap commands that each pass `--db target/scratch/<name>.db`.
-4. Run the change against the output of those rmap commands.
+1. Make the ledger with `rmap init --db "{{scratch}}/<name>.db"`.
+2. Put the ledger in each state the change handles, with real rmap commands that each pass `--db "{{scratch}}/<name>.db"`.
+3. Run the change against the output of those rmap commands.
 
-**NEVER run an rmap command for this check without `--db target/scratch/<name>.db`:** without `--db`, the command writes to the repository's own ledger.
+**NEVER run an rmap command for this check without `--db "{{scratch}}/<name>.db"`:** without `--db`, the command writes to the repository's own ledger.
 
-**If the change reads `gh` or `{{runner}}` output, capture a real sample of that output under `target/scratch/`.** Capture the sample with a command that changes no pull request and no session. If no real sample can be captured, state why in the report body.
+**If the change reads `gh` or `{{runner}}` output, capture a real sample of that output in `{{scratch}}`.** Capture the sample with a command that changes no pull request and no session. If no real sample can be captured, state why in the report body.
 
 **Build each test fixture from captured real output.** NEVER write a fixture from the format the change expects.
 
@@ -108,10 +109,10 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 git push -u origin {{branch}}
 ```
 
-**Open the pull request with the `describing-prs` skill and `gh pr create`.** Invoke the `describing-prs` skill to draft the title and body for `{{branch}}`. If the `describing-prs` skill is unavailable, record a question report and stop. Save the drafted title to `target/scratch/pr-title.txt` and the drafted body to `target/scratch/pr-body.md`. Then run:
+**Open the pull request with the `describing-prs` skill and `gh pr create`.** Invoke the `describing-prs` skill to draft the title and body for `{{branch}}`. If the `describing-prs` skill is unavailable, record a question report and stop. Save the drafted title to `{{scratch}}/pr-title.txt` and the drafted body to `{{scratch}}/pr-body.md`. Then run:
 
 ```sh
-gh pr create --base {{base}} --assignee @me --title "$(cat target/scratch/pr-title.txt)" --body-file target/scratch/pr-body.md
+gh pr create --base {{base}} --assignee @me --title "$(cat "{{scratch}}/pr-title.txt")" --body-file "{{scratch}}/pr-body.md"
 ```
 
 **Use the drafted title and body in the command.** If `gh pr create` fails, fix the cause and rerun it at most twice. If it still fails, record a question report and stop.

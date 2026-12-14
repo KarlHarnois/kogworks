@@ -1,0 +1,123 @@
+(module
+  "Reads a build's pull request state before a review starts: a merged one opens on its merged head, a closed one goes to the manager, and a conflicting one goes back to its worker.")
+
+(use controller/failure/failure controller-error)
+(use controller/outage/outage-failure with-outage-action)
+(use controller/item/notice-kind notice-kind)
+(use controller/merge/check/merge-conflict resolve-conflict)
+
+(use controller/merge/check/merge-state-record merge-state
+                                               mergeable)
+
+(use controller/worker/hand-back-route hand-back-route)
+(use controller/merge/merge-outcome conflict-resolution)
+(use controller/merge/merge-settings merge-settings)
+(use controller/merge/check/merge-target-record merge-target)
+(use controller/review/gate/pull-request-read read-pull-request)
+
+(use controller/review/gate/review-path pr-state->review-path
+                                        review-path)
+
+(use controller/review/gate/merged-checkout fetch-merged-checkout)
+(use controller/review/gate/review-checkout review-checkout)
+(use controller/rmap/program/rmap-access rmap-access)
+
+(use controller/worker/revived revived revived-map
+                               unrevived)
+
+(export ->gated-review check-review-gate closed-notice
+        gated-review review-gate)
+
+(defstruct gated-review
+  :gate review-gate
+  :target merge-target)
+
+(defenum review-gate
+  open
+  (merged review-checkout)
+  (closed closed-notice)
+  (conflicted conflict-resolution)
+  pending)
+
+(defenum closed-notice
+  due
+  sent)
+
+(type check-review-gate
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref hand-back-route)
+       (ref merge-settings)
+       (ref string))
+    (revived (result gated-review controller-error))))
+
+(defn check-review-gate (rmap repo route settings item)
+  (revived-map (read-review-gate rmap repo route settings item)
+    (fn (gated) (map-err gated review-failure))))
+
+(defn review-failure (failure)
+  (match failure
+    ((command-failed found)
+     (controller-error/command-failed (assoc found :action (str "review"))))
+    (other (with-outage-action "review" other))))
+
+(type read-review-gate
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref hand-back-route)
+       (ref merge-settings)
+       (ref string))
+    (revived (result gated-review controller-error))))
+
+(defn read-review-gate (rmap repo route settings item)
+  (match (read-pull-request rmap repo item)
+    ((ok read)
+     (gated-in-state rmap repo route settings item read))
+    ((err failure) (unrevived (err failure)))))
+
+(defn gated-in-state (rmap repo route settings item read)
+  (revived-map (gate-for-state rmap repo route settings item
+                               (ref (:target read))
+                               (ref (:state read)))
+               (fn (gate)
+                 (map-ok gate
+                   (fn (found)
+                     (->gated-review :gate found
+                                     :target (clone (:target read))))))))
+
+(type gate-for-state
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref hand-back-route)
+       (ref merge-settings)
+       (ref string)
+       (ref merge-target)
+       (ref merge-state))
+    (revived (result review-gate controller-error))))
+
+(defn gate-for-state (rmap repo route settings item target state)
+  (match (pr-state->review-path (:state state))
+    (review-path/merged-head
+      (unrevived (map-ok (fetch-merged-checkout repo item
+                                                (ref (:pull-request target)))
+                         (fn (checkout) (review-gate/merged checkout)))))
+    (review-path/closed (unrevived (ok (closed-gate target))))
+    (review-path/build-branch
+      (open-gate rmap repo route settings item target state))))
+
+(defn closed-gate (target)
+  (review-gate/closed
+    (if (contains? (:notice-kinds target) notice-kind/pr-closed)
+      closed-notice/sent closed-notice/due)))
+
+(defn open-gate (rmap repo route settings item target state)
+  (match (:mergeable state)
+    (mergeable/clean (unrevived (ok review-gate/open)))
+    (mergeable/unknown (unrevived (ok review-gate/pending)))
+    (mergeable/conflicting
+      (revived-map
+        (resolve-conflict rmap repo route settings item
+                          target state)
+        (fn (resolved)
+          (map-ok resolved
+            (fn (resolution) (review-gate/conflicted resolution))))))))

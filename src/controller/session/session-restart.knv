@@ -4,31 +4,31 @@
 (use controller/log/log-mark last-line later-line)
 
 (use controller/manager/manager-notice ->unsent-report
-                                       notify-manager
                                        retry-unsent
                                        unsent-report)
 
-(use controller/session/missing-session-start start-session)
+(use controller/session/start/listed-claim claim-listed-session
+                                           give-up-claim)
+
+(use controller/session/start/missing-session-start start-session)
 
 (use controller/session/session-revival nudge-session
                                         restart-session)
 
-(use controller/session/session-command session-route)
+(use controller/session/session-route session-route)
 (use controller/runner/runner session-view)
 (use controller/session/step/session-plan plan-session-steps)
-
-(use controller/session/step/session-step give-up-cause
-                                          missing-turn
-                                          session-step
-                                          stuck-turn)
-
+(use controller/session/step/start-limit successor-record)
+(use controller/session/step/session-step session-step)
+(use controller/session/step/restart-tally restart-tally)
 (use controller/session/step/stall-nudge idle-clock)
 (use controller/session/step/watched-session watched-session)
 (use controller/session/turn/session-turn session-turn)
 (use controller/run/signal stop-pending?)
 
-(use controller/manager/turn-notice give-up-notice
-                                    missing-notice)
+(use controller/session/manager-hand-off give-up-session
+                                         give-up-start
+                                         hand-over-session)
 
 (export restart-stuck restarted-sessions)
 
@@ -45,18 +45,33 @@
        (ref (vec watched-session))
        (ref (vec session-turn))
        (ref session-view)
-       (ref idle-clock))
+       (ref idle-clock)
+       (ref restart-tally))
     restarted-sessions))
 
-(defn restart-stuck (route previous turns view clock)
-  (let (taken (collect (map (plan-session-steps previous turns view clock)
+(defn restart-stuck (route previous turns view clock delivered)
+  (let (steps (plan-session-steps previous turns view clock delivered)
+        taken (collect (map steps
                          (fn (step) (take-step route step)))))
     (->restarted-sessions
-      :watched (collect (map taken
-                          (fn (step) (clone (:record step)))))
+      :watched (with-successors (collect (map taken
+                                           (fn (step) (clone (:record step)))))
+                                (ref steps))
       :last-line (reduce taken last-line/silent
                    (fn (mark step)
                      (later-line mark (clone (:last-line step))))))))
+
+(type with-successors
+  (fn ((vec watched-session)
+       (ref (vec session-step)))
+    (vec watched-session)))
+
+(defn with-successors (records steps)
+  (reduce steps records
+    (fn (kept step)
+      (match (successor-record step)
+        ((some successor) (do (push! kept successor) kept))
+        (none kept)))))
 
 (type take-step
   (fn ((ref session-route) (ref session-step))
@@ -96,31 +111,11 @@
      (give-up-session route stuck cause unsent))
     ((give-up-start missing)
      (give-up-start route missing unsent))
+    ((claim record) (claim-listed-session route record unsent))
+    ((give-up-claim record) (give-up-claim route record unsent))
+    ((hand-over record) (hand-over-session route record unsent))
     ((keep _)
      (->unsent-report :unsent unsent :last-line last-line/silent))))
-
-(type give-up-session
-  (fn ((ref session-route)
-       (ref stuck-turn)
-       (ref give-up-cause)
-       (vec string))
-    unsent-report))
-
-(defn give-up-session (route stuck cause unsent)
-  (let (turn (:turn (:record stuck)))
-    (notify-manager route turn
-                    (give-up-notice turn (:state stuck) cause)
-                    unsent)))
-
-(type give-up-start
-  (fn ((ref session-route)
-       (ref missing-turn)
-       (vec string))
-    unsent-report))
-
-(defn give-up-start (route missing unsent)
-  (let (turn (:turn (:record missing)))
-    (notify-manager route turn (missing-notice turn) unsent)))
 
 (type step-record
   (fn ((ref session-step)) watched-session))
@@ -132,4 +127,7 @@
     ((start missing) (clone (:record missing)))
     ((give-up stuck _) (clone (:record stuck)))
     ((give-up-start missing) (clone (:record missing)))
+    ((claim record) (clone record))
+    ((give-up-claim record) (clone record))
+    ((hand-over record) (clone record))
     ((keep record) (clone record))))
