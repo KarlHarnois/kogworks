@@ -20,6 +20,7 @@
 (use support/factories/idle-clocks an-idle-clock)
 (use support/factories/stuck-turns a-stuck-turn)
 (use support/factories/missing-turns a-missing-turn)
+(use support/factories/start-retries a-start-retries)
 
 (defn steps-for-a (previous state)
   (steps-for-a-at previous state 0))
@@ -35,7 +36,14 @@
   (assoc (an-idle-clock) :now now :stall 900))
 
 (defn steps-with-nothing-listed (previous turn)
-  (steps-without-turn-state previous (vec turn) (vec)))
+  (steps-with-nothing-listed-at previous turn 0))
+
+(defn steps-with-nothing-listed-at (previous turn now)
+  (plan-session-steps (ref previous)
+                      (ref (vec turn))
+                      (ref (view-of (vec)))
+                      (ref (clock-at now))
+                      (ref (no-restarts))))
 
 (defn steps-without-turn-state (previous turns sessions)
   (plan-session-steps (ref previous)
@@ -62,12 +70,22 @@
          :nudges nudges
          :idle-since idle-since))
 
+(defn start-a (first-try retries)
+  (session-step/start (missing-of
+                        (started-record (build-a-work) first-try retries)
+                        start-kind/replace)))
+
 (defn missing-of (record kind)
   (assoc (a-missing-turn) :record record :start-kind kind))
 
-(defn started-record (turn count)
+(defn started-record (turn first-try retries)
   (assoc (fresh-record turn)
-         :starts (start-standing/started count)))
+         :starts (retrying-since first-try retries)))
+
+(defn retrying-since (first-try retries)
+  (start-standing/retrying (assoc (a-start-retries)
+                                  :first-try first-try
+                                  :retries retries)))
 
 (defn ended-a-work ()
   (assoc (build-a-work) :claim session-claim/ended))
@@ -156,27 +174,27 @@
                (vec)
                (vec (build-a-work))
                (vec (listed "build-a" "other-repo" session-state/exited)))
-             (vec (session-step/start (missing-of (started-record (build-a-work)
-                                                                  1)
-                                                  start-kind/replace))))))
+             (vec (session-step/start (missing-of
+                                        (started-record (build-a-work) 0 0)
+                                        start-kind/replace))))))
 
 (deftest plans-a-first-start-for-a-missing-work-session
   (assert (= (steps-with-nothing-listed (vec) (build-a-work))
-             (vec (session-step/start (missing-of (started-record (build-a-work)
-                                                                  1)
-                                                  start-kind/replace))))))
+             (vec (session-step/start (missing-of
+                                        (started-record (build-a-work) 0 0)
+                                        start-kind/replace))))))
 
 (deftest plans-a-first-start-for-a-missing-live-reviewer
   (assert (= (steps-with-nothing-listed (vec) (review-b-review))
-             (vec (session-step/start (missing-of (started-record (review-b-review)
-                                                                  1)
-                                                  start-kind/review))))))
+             (vec (session-step/start (missing-of
+                                        (started-record (review-b-review) 0 0)
+                                        start-kind/review))))))
 
 (deftest plans-a-replace-for-a-missing-fix-session
   (assert (= (steps-with-nothing-listed (vec) (build-b-fix))
-             (vec (session-step/start (missing-of (started-record (build-b-fix)
-                                                                  1)
-                                                  start-kind/replace))))))
+             (vec (session-step/start (missing-of
+                                        (started-record (build-b-fix) 0 0)
+                                        start-kind/replace))))))
 
 (deftest plans-a-hand-over-for-a-missing-send-fixes-session
   (assert (= (steps-with-nothing-listed (vec) (build-b-send-fixes))
@@ -194,7 +212,7 @@
                                         (build-a-work))
              (vec (session-step/start
                     (missing-of (assoc (record-a (restart-standing/restarted 1))
-                                       :starts (start-standing/started 1))
+                                       :starts (retrying-since 0 0))
                                 start-kind/replace))))))
 
 (deftest keeps-the-restart-count-of-a-waiting-session
@@ -212,26 +230,56 @@
 
 (deftest plans-a-claim-for-a-work-turn-whose-session-ended
   (assert (= (steps-with-nothing-listed (vec) (ended-a-work))
-             (vec (session-step/start (missing-of (started-record (ended-a-work)
-                                                                  1)
-                                                  start-kind/claim))))))
+             (vec (session-step/start (missing-of
+                                        (started-record (ended-a-work) 0 0)
+                                        start-kind/claim))))))
 
 (deftest plans-a-claim-for-a-fix-turn-whose-session-ended
   (assert (= (steps-with-nothing-listed (vec) (ended-b-fix))
-             (vec (session-step/start (missing-of (started-record (ended-b-fix)
-                                                                  1)
-                                                  start-kind/claim))))))
+             (vec (session-step/start (missing-of
+                                        (started-record (ended-b-fix) 0 0)
+                                        start-kind/claim))))))
 
 (deftest plans-only-a-claim-for-an-ended-session-the-runner-still-lists
   (assert (= (steps-without-turn-state
                (vec)
                (vec (ended-a-work))
                (vec (listed "build-a" "kogworks" session-state/exited)))
-             (vec (session-step/claim (started-record (ended-a-work) 1))))))
+             (vec (session-step/claim (started-record (ended-a-work) 0 0))))))
 
 (deftest gives-up-a-claim-at-the-start-limit
-  (assert (= (steps-with-nothing-listed (vec (started-record (ended-a-work) 2))
+  (assert (= (steps-with-nothing-listed (vec
+                                          (started-record (ended-a-work) 0 5))
                                         (ended-a-work))
              (vec (session-step/give-up-start (missing-of (assoc (fresh-record (ended-a-work))
                                                                  :starts start-standing/given-up)
                                                           start-kind/claim))))))
+
+(deftest waits-for-the-retry-of-a-failed-start
+  (assert (= (steps-with-nothing-listed-at
+               (vec (started-record (build-a-work) 0 0))
+               (build-a-work)
+               30)
+             (vec (session-step/keep (started-record (build-a-work) 0 0))))))
+
+(deftest clears-the-starts-of-a-session-the-runner-lists-again
+  (assert (= (steps-for-a-at (vec (started-record (build-a-work) 0 2))
+                             session-state/working 150)
+             (vec (session-step/keep (fresh-record (build-a-work)))))))
+
+(deftest retries-a-start-that-fails-twice-until-it-succeeds
+  (assert (= (steps-with-nothing-listed-at (vec) (build-a-work) 0)
+             (vec (start-a 0 0))))
+  (assert (= (steps-with-nothing-listed-at
+               (vec (started-record (build-a-work) 0 0))
+               (build-a-work)
+               60)
+             (vec (start-a 0 1))))
+  (assert (= (steps-with-nothing-listed-at
+               (vec (started-record (build-a-work) 0 1))
+               (build-a-work)
+               120)
+             (vec (start-a 0 2))))
+  (assert (= (steps-for-a-at (vec (started-record (build-a-work) 0 2))
+                             session-state/working 150)
+             (vec (session-step/keep (fresh-record (build-a-work)))))))
