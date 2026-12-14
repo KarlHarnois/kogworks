@@ -1,7 +1,7 @@
 (use support/recorded-commands count-command
                                records-command?)
 
-(use support/session-starts session-start-line)
+(use support/runner/session-starts session-start-line)
 (use support/factories/rmap-items ready-list->json)
 
 (use support/fixtures/controller-fixture default-settings
@@ -401,25 +401,29 @@
       (assert (contains? (stderr-text output)
                          "nudged build-a · idle 0m, prompt failed · message sent to fake-manager")))))
 
-(deftest starts-a-missing-worker-session-with-its-brief
+(deftest replaces-a-missing-worker-session-with-its-brief
   (let (root (setup-missing "missing-worker"
                             (settings-for "next/next-work.json")
                             "build-a" "rm-dae9"
-                            "dispatch/claimed-item.json")
+                            "claim/claimed-dispatched-item.json")
         output (unwrap-ok (run-once root)))
     (assert (= (exit-code output) 0))
     (assert (records-command? (sequence-text root)
+                              "rmap session end build-a --reason abandoned"))
+    (assert (records-command?
+              (sequence-text root)
+              "rmap item claim rm-dae9 --session build-rm-dae9"))
+    (assert (records-command? (sequence-text root)
                               (as-str (unwrap-ok (session-start-line
                                                    root
-                                                   "build-a"
-                                                   " --agent fake-agent")))))
+                                                   "build-rm-dae9"
+                                                   " --agent fake-agent --base-branch main")))))
     (assert (contains? (prompt-text root)
-                       "item=rm-dae9 roadmap=fake-roadmap session=build-a branch=build-a base=main"))
-    (assert (not (records-command? (sequence-text root) "rmap item claim")))
+                       "item=rm-dae9 roadmap=fake-roadmap session=build-rm-dae9 branch=build-rm-dae9 base=main"))
     (assert (not (records-command? (sequence-text root)
                                    "ringleader restart build-a")))
     (assert (contains? (stderr-text output)
-                       "worker  started build-a · was missing"))))
+                       "replaced build-a with build-rm-dae9 · message sent to fake-manager"))))
 
 (deftest starts-a-missing-behavior-reviewer-with-its-brief
   (let (root (setup-missing "missing-reviewer"
@@ -500,11 +504,11 @@
                             (assoc (settings-for "next/next-work.json")
                                    :stop-after 5)
                             "build-a" "rm-dae9"
-                            "dispatch/claimed-item.json")
+                            "claim/claimed-dispatched-item.json")
         output (unwrap-ok (run-passes root 0)))
     (assert (contains? (stderr-text output) "poll limit"))
     (assert (= (count-command (sequence-text root)
-                              "ringleader new --name build-a ")
+                              "ringleader new --name build-rm-dae9 ")
                2))
     (assert (= (count-command (sequence-text root)
                               "ringleader send fake-manager work: rm-dae9: session build-a is still missing after 2 starts, so the controller leaves it")
@@ -513,17 +517,61 @@
               (stderr-text output)
               "build-a still missing · message sent to fake-manager"))))
 
+(deftest gives-up-after-two-replacements-while-each-claim-changes-the-turn
+  (let (root (setup-missing "replace-limit"
+                            (assoc (settings-for "next/next-work.json")
+                                   :stop-after 5)
+                            "build-a" "rm-dae9"
+                            "claim/claimed-dispatched-item.json"))
+    (write-rmap-log-call root "rm-dae9" 1
+                         (rmap-fixture "log/log-replaced-1.json"))
+    (write-rmap-log-call root "rm-dae9" 2
+                         (rmap-fixture "log/log-replaced-2.json"))
+    (write-rmap-log-call root "rm-dae9" 3
+                         (rmap-fixture "log/log-replaced-3.json"))
+    (write-rmap-log-call root "rm-dae9" 4
+                         (rmap-fixture "log/log-replaced-4.json"))
+    (let (output (unwrap-ok (run-passes root 0)))
+      (assert (contains? (stderr-text output) "poll limit"))
+      (assert (= (count-command (sequence-text root)
+                                "rmap session end build-a --reason abandoned")
+                 2))
+      (assert (= (count-command (sequence-text root)
+                                "ringleader send fake-manager work: rm-dae9: session build-a is still missing after 2 starts, so the controller leaves it")
+                 1)))))
+
+(deftest gives-up-after-two-replacements-when-the-fresh-session-has-a-new-name
+  (let (root (setup-missing "renamed-limit"
+                            (assoc (settings-for "next/next-work.json")
+                                   :later-next-json (rmap-fixture "next/next-work-renamed.json")
+                                   :stop-after 5)
+                            "build-a" "rm-dae9"
+                            "claim/claimed-dispatched-item.json"))
+    (write-rmap-log root "rm-dae9"
+                    (rmap-fixture "log/log-renamed.json"))
+    (let (output (unwrap-ok (run-passes root 0)))
+      (assert (contains? (stderr-text output) "poll limit"))
+      (assert (= (count-command (sequence-text root)
+                                "rmap session end build-a --reason abandoned")
+                 1))
+      (assert (= (count-command
+                   (sequence-text root)
+                   "rmap session end build-rm-dae9 --reason abandoned")
+                 1))
+      (assert (= (count-command (sequence-text root)
+                                "ringleader send fake-manager work: rm-dae9: session build-rm-dae9 is still missing after 2 starts, so the controller leaves it")
+                 1)))))
+
 (deftest tells-the-manager-when-a-start-fails-and-keeps-running
   (let (root (setup-missing "start-fails"
                             (assoc (settings-for "next/next-work.json")
                                    :new-exit 4)
                             "build-a" "rm-dae9"
-                            "dispatch/claimed-item.json")
+                            "claim/claimed-dispatched-item.json")
         output (unwrap-ok (run-once root)))
     (assert (= (exit-code output) 0))
     (assert (records-command? (sequence-text root)
-                              "ringleader send fake-manager work: rm-dae9: the start of missing session build-a failed: `ringleader new --name build-a"))
-    (assert (not (records-command? (sequence-text root) "rmap session end")))
+                              "ringleader send fake-manager work: rm-dae9: the start of missing session build-a failed: `ringleader new --name build-rm-dae9"))
     (assert (contains? (stderr-text output)
                        "build-a start failed · message sent to fake-manager"))))
 
@@ -543,7 +591,7 @@
   (let (root (setup-missing "start-signal"
                             (settings-for "next/next-work.json")
                             "build-a" "rm-dae9"
-                            "dispatch/claimed-item.json"))
+                            "claim/claimed-dispatched-item.json"))
     (unwrap-ok (write-text (as-str (str root "/new-signal")) "INT"))
     (let (output (unwrap-ok (run-once root)))
       (assert (= (exit-code output) 130))
