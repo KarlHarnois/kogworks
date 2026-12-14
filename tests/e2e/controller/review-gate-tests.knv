@@ -1,14 +1,29 @@
 (use support/fixtures/controller-fixture exit-code
                                          outage-waiting-exit-code
+                                         read-text
                                          run-controller
                                          stderr-text)
+
+(use support/recorded-commands records-command?)
 
 (use support/fixtures/hand-back-fixture fixing-line
                                         gh-fixture item-file
                                         item-log-file
-                                        merge-settings run
+                                        merge-settings
+                                        occurrences run
                                         sequence-text setup
-                                        view-file)
+                                        view-file view-line)
+
+(use support/factories/value-files a-value-file)
+
+(def closed-notice
+  (str "ringleader send fake-manager review: " review-item
+       ": PR 7 was closed without merging, so the controller starts no review."
+       " Reopen #7 or close the item. Read rmap item show "
+       review-item ".\n"))
+
+(def merge-commit
+  (str "8bbd3016e8f05a9916d1dcbb5ced22a5f7ddf1cf"))
 
 (def review-item (str "rm-63bd"))
 
@@ -27,6 +42,14 @@
   :log string
   :sequence string)
 
+(defn advance-line (status)
+  (str "rmap item advance " review-item " " status))
+
+(defn view-failure-notice (outcome)
+  (str "ringleader send fake-manager review: " review-item
+       ": `gh pr view 7 --json state,headRefOid,mergeStateStatus,mergeable,baseRefName,statusCheckRollup` exited "
+       outcome))
+
 (defn run-gate (name view)
   (let (root (unwrap-ok (setup name (review-settings) (review-files view))))
     (let (output (unwrap-ok (run root)))
@@ -43,7 +66,7 @@
   (run-controller (as-str (str root "/bin"))
                   (as-str (str root "/repo"))
                   (vec (str "--poll")
-                       (str "0")
+                       (str "1")
                        (str "--network-patience")
                        (str "1"))))
 
@@ -58,23 +81,41 @@
        (view-file (str "7") (gh-fixture view))
        (item-log-file)))
 
+(defn item-log (id fixture-name)
+  (assoc (item-file id fixture-name)
+         :name (str "log-" id ".json")))
+
 (defn review-started? (run)
-  (contains? (as-str (:sequence run)) "rmap review start"))
+  (records-command? (:sequence run) "rmap review start"))
+
+(defn merged-files ()
+  (let (files (review-files "pr-view-251-merged"))
+    (push! files
+           (assoc (a-value-file)
+                  :name (str "merge-commit-7.json")
+                  :text (gh-fixture "pr-view-251-merge-commit")))
+    files))
+
+(defn prompt-text (root)
+  (unwrap-ok (read-text (as-str (str root "/prompt")))))
+
+(defn git-log-text (root)
+  (unwrap-ok (read-text (as-str (str root "/git.log")))))
 
 (deftest hands-back-a-conflicting-build-instead-of-reviewing-it
   (let (run (run-gate "review-gate-conflicting"
                       "pr-view-114-conflicting"))
     (assert (= (:code run) 0))
-    (assert (contains? (as-str (:sequence run))
-                       (as-str (str "gh pr update-branch 7\n"
-                                    "ringleader send "
-                                    worker " rebase: "
-                                    review-item
-                                    ": PR 7 has merge conflicts"))))
-    (assert (contains? (as-str (:sequence run))
-                       (as-str (fixing-line review-item))))
+    (assert (records-command?
+              (:sequence run)
+              (as-str (str "gh pr update-branch 7\n"
+                           "ringleader send " worker
+                           " rebase: " review-item
+                           ": PR 7 has merge conflicts"))))
+    (assert (records-command? (:sequence run)
+                              (as-str (fixing-line review-item))))
     (assert (not (review-started? run)))
-    (assert (not (contains? (as-str (:sequence run)) "ringleader new")))
+    (assert (not (records-command? (:sequence run) "ringleader new")))
     (assert (contains? (as-str (:log run)) "conflicts with main"))
     (assert (contains? (as-str (:log run))
                        (as-str (str "message sent to " worker))))))
@@ -83,36 +124,61 @@
   (let (run (run-gate "review-gate-unknown" "pr-view-97-unknown"))
     (assert (= (:code run) 0))
     (assert (not (review-started? run)))
-    (assert (not (contains? (as-str (:sequence run)) "update-branch")))
-    (assert (not (contains? (as-str (:sequence run)) "ringleader send")))
-    (assert (not (contains? (as-str (:sequence run)) "fixing")))))
+    (assert (not (records-command? (:sequence run) "gh pr update-branch")))
+    (assert (not (records-command? (:sequence run) "ringleader send")))
+    (assert (not (records-command? (:sequence run)
+                                   (as-str (advance-line "fixing")))))))
 
 (deftest reviews-a-mergeable-build
   (let (run (run-gate "review-gate-mergeable" "pr-view-113-mergeable"))
     (assert (= (:code run) 0))
-    (assert (contains? (as-str (:sequence run))
-                       (as-str (str "rmap review start "
-                                    review-item
-                                    " --session review-rm-63bd-1111111 --kind behavior\n"
-                                    "ringleader new --name review-rm-63bd-1111111"))))
-    (assert (not (contains? (as-str (:sequence run)) "update-branch")))
-    (assert (not (contains? (as-str (:sequence run)) "fixing")))))
+    (assert (records-command? (:sequence run)
+                              (as-str (str "rmap review start "
+                                           review-item
+                                           " --session review-rm-63bd-1111111 --kind behavior\n"
+                                           "ringleader new --name review-rm-63bd-1111111"))))
+    (assert (not (records-command? (:sequence run) "gh pr update-branch")))
+    (assert (not (records-command? (:sequence run)
+                                   (as-str (advance-line "fixing")))))))
+
+(deftest reviews-a-build-that-no-session-claims
+  (let (root (unwrap-ok
+               (setup "review-gate-unclaimed"
+                      (review-settings)
+                      (vec (item-file review-item
+                                      "review/unclaimed-review-item")
+                           (item-log review-item "review/unclaimed-review-log")
+                           (view-file (str "7")
+                                      (gh-fixture "pr-view-113-mergeable"))))))
+    (let (output (unwrap-ok (run root)))
+      (assert (= (exit-code output) 0))
+      (assert (not (contains? (as-str (stderr-text output))
+                              "is not an object")))
+      (assert (records-command? (sequence-text root)
+                                (as-str (str "rmap review start "
+                                             review-item
+                                             " --session review-rm-63bd-1111111 --kind behavior\n"
+                                             "ringleader new --name review-rm-63bd-1111111 --repo"))))
+      (assert (contains? (as-str (sequence-text root))
+                         " --base-branch origin/build-rm-63bd ")))))
 
 (deftest names-the-review-in-an-outage-that-outlasts-the-patience
   (let (root (unwrap-ok (setup "review-gate-outage"
-                               (review-outage-settings)
+                               (assoc (review-outage-settings) :stop-after 4)
                                (vec (item-file review-item
                                                "review/review-gate-item")
                                     (item-log-file))))
-        output (unwrap-ok (run-past-patience root))
-        sequence (sequence-text root))
-    (assert (= (exit-code output) 1))
-    (assert (contains? (as-str sequence)
-                       (as-str (str "ringleader send fake-manager review: "
-                                    review-item
-                                    ": `gh pr view 7 --json "))))
-    (assert (contains? (as-str sequence)
-                       "TLS handshake timeout (retried for "))))
+        output (unwrap-ok (run-past-patience root)))
+    (assert (contains? (as-str (stderr-text output)) "poll limit"))
+    (assert (records-command? (sequence-text root)
+                              (as-str (view-failure-notice (str
+                                                             "1: "
+                                                             gate-network-error
+                                                             ". GitHub has failed this action for ")))))
+    (assert (records-command? (sequence-text root)
+                              (as-str (str "rmap item notify "
+                                           review-item
+                                           " --session fake-manager --notice github-outage-review --json"))))))
 
 (deftest stops-on-a-failed-mergeable-read-before-a-review
   (let (settings (assoc (review-settings)
@@ -125,13 +191,9 @@
     (let (output (unwrap-ok (run root))
           sequence (sequence-text root))
       (assert (= (exit-code output) 1))
-      (assert (contains? (as-str sequence)
-                         (as-str (str "ringleader send fake-manager review: "
-                                      review-item
-                                      ": `gh pr view 7 --json "))))
-      (assert (contains? (as-str sequence)
-                         "exited 4: HTTP 502: Server Error"))
-      (assert (not (contains? (as-str sequence) "rmap review start"))))))
+      (assert (records-command? sequence
+                                (as-str (view-failure-notice (str "4: HTTP 502: Server Error")))))
+      (assert (not (records-command? sequence "rmap review start"))))))
 
 (deftest prints-one-retrying-line-for-a-review-gate-outage
   (let (root (unwrap-ok (setup "review-gate-retrying"
@@ -146,3 +208,57 @@
                                     "          rm-63bd  ├─ error  "
                                     gate-network-error "\n"
                                     "          rm-63bd  ╰─ next   retrying at the next run\n"))))))
+
+(deftest reviews-a-merged-build-on-its-pull-ref
+  (let (root (unwrap-ok (setup "review-gate-merged"
+                               (review-settings)
+                               (merged-files)))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (as-str (git-log-text root))
+                       (as-str (str "git fetch origin +refs/pull/7/head:refs/remotes/origin/pull/7/head +"
+                                    merge-commit
+                                    ":refs/remotes/origin/pull/7/merge\n"))))
+    (assert (records-command? sequence
+                              "gh pr view 7 --json mergeCommit"))
+    (assert (records-command? sequence
+                              (as-str (str "rmap review start "
+                                           review-item
+                                           " --session review-rm-63bd-1111111 --kind behavior\n"))))
+    (assert (contains? (as-str sequence)
+                       "--base-branch origin/pull/7/head --prompt <filled>\n"))
+    (assert (contains? (as-str (prompt-text root))
+                       " base=pull/7/merge~1 "))
+    (assert (not (records-command? sequence "gh pr update-branch")))))
+
+(deftest tells-the-manager-of-a-closed-pull-request-instead-of-reviewing-it
+  (let (run (run-gate "review-gate-closed" "pr-view-68-closed"))
+    (assert (= (:code run) 0))
+    (assert (records-command? (:sequence run) (as-str closed-notice)))
+    (assert (= (occurrences (:sequence run) (str "ringleader send"))
+               1))
+    (assert (records-command? (:sequence run)
+                              (as-str (str "rmap item notify "
+                                           review-item
+                                           " --session fake-manager --notice pr-closed"))))
+    (assert (not (review-started? run)))
+    (assert (not (records-command? (:sequence run) "ringleader new")))
+    (assert (contains? (as-str (:log run))
+                       "PR 7 was closed without merging"))))
+
+(deftest sends-no-second-notice-for-a-closed-pull-request
+  (let (root (unwrap-ok (setup "review-gate-closed-told"
+                               (review-settings)
+                               (vec (item-file review-item
+                                               "review/closed-notified-item")
+                                    (view-file (str "7")
+                                               (gh-fixture "pr-view-68-closed"))
+                                    (item-log-file))))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? sequence
+                              (as-str (view-line (str "7")))))
+    (assert (not (records-command? sequence "ringleader send")))
+    (assert (not (records-command? sequence "rmap review start")))))

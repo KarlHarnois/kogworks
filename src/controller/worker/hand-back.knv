@@ -1,35 +1,27 @@
 (module
-  "Sends a build back to its worker session with a message, then moves the item to fixing.")
+  "Sends a build back to its worker session with a message, then moves the item to fixing, or reports a message that did not reach the worker.")
 
-(use controller/event/log/event-log latest-id)
-
-(use controller/event/log/event-log-document event-error->message
-                                             parse-event-log)
-
+(use controller/event/log/event-id event-id)
 (use controller/failure/failure controller-error)
 (use controller/failure/merge-error merge-error)
-
-(use controller/merge/merge-commands fixing-command
-                                     log-command)
-
-(use controller/rmap/program/rmap-program run-rmap)
-(use controller/runner/runner ->send-request runner)
-(use controller/runner/adapter/runner-command send-command-for)
+(use controller/merge/merge-commands fixing-command)
+(use controller/rmap/program/rmap-access rmap-access)
+(use controller/worker/latest-event read-latest-event)
 
 (use controller/worker/hand-back-record ->hand-back
-                                        hand-back
+                                        hand-back-outcome
                                         hand-back-reason)
 
-(use controller/failure/merge-failure invalid-output
-                                      merge-command-failure
-                                      rmap-merge-failure)
+(use controller/worker/hand-back-route hand-back-route)
+(use controller/worker/revived ->revived revived unrevived)
+(use controller/worker/undelivered-report report-undelivered)
+
+(use controller/worker/worker-delivery ->worker-message
+                                       deliver-to-worker
+                                       delivery-outcome)
 
 (use controller/merge/check/merge-target-record merge-target)
-
-(use controller/merge/merge-command-run run-merge-step
-                                        run-rmap-merge-step)
-
-(use controller/rmap/program/rmap-command rmap-command->label)
+(use controller/merge/merge-command-run run-rmap-merge-step)
 
 (export ->hand-back-request hand-back-request
         send-build-back)
@@ -38,48 +30,98 @@
   :reason hand-back-reason
   :message string)
 
+(defstruct addressed-hand-back
+  :item string
+  :worker string
+  :reason hand-back-reason
+  :message string
+  :after (option event-id))
+
 (type send-build-back
-  (fn ((ref str)
-       runner
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref hand-back-route)
        (ref string)
        (ref merge-target)
        hand-back-request)
-    (result hand-back controller-error)))
+    (revived (result hand-back-outcome controller-error))))
 
-(defn send-build-back (repo runner item target request)
+(defn send-build-back (rmap repo route item target request)
   (match (clone (:session target))
-    (none (err (no-worker-error item)))
-    ((some worker) (send-back repo runner item request worker))))
+    (none (unrevived (err (no-worker-error item))))
+    ((some worker)
+     (send-back rmap repo route target request worker))))
 
-(defn send-back (repo runner item request worker)
-  (let-try (after (read-latest-event repo item)
-            _ (run-merge-step repo item
-                              (send-command-for runner
-                                                (->send-request :session (clone worker)
-                                                                :message (clone
-                                                                           (:message
-                                                                             request))))
-                              merge-command-failure)
-            _ (run-rmap-merge-step repo item (fixing-command item)))
-    (ok (->hand-back :reason (clone (:reason request))
-                     :session worker
-                     :after after))))
+(type send-back
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref hand-back-route)
+       (ref merge-target)
+       hand-back-request string)
+    (revived (result hand-back-outcome controller-error))))
 
-(defn read-latest-event (repo item)
-  (let (command (log-command item))
-    (match (run-rmap repo (ref command))
-      ((ok text) (latest-event-of item command text))
-      ((err failure)
-       (err (rmap-merge-failure item (ref failure)))))))
+(defn send-back (rmap repo route target request worker)
+  (match (read-latest-event rmap repo (:id target))
+    ((err failure) (unrevived (err failure)))
+    ((ok after)
+     (deliver-back rmap repo route target
+                   (->addressed-hand-back :item (clone (:id target))
+                                          :worker worker
+                                          :reason (clone (:reason request))
+                                          :message (clone (:message request))
+                                          :after after)))))
 
-(defn latest-event-of (item command text)
-  (match (parse-event-log text)
-    ((ok log) (ok (latest-id log)))
-    ((err failure)
-     (err (invalid-output item
-                          (ref (rmap-command->label command))
-                          (str "invalid event log JSON")
-                          (event-error->message failure))))))
+(type deliver-back
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref hand-back-route)
+       (ref merge-target)
+       addressed-hand-back)
+    (revived (result hand-back-outcome controller-error))))
+
+(defn deliver-back (rmap repo route target back)
+  (let (attempt (deliver-to-worker (:session route)
+                                   (:restarts route)
+                                   (ref (->worker-message
+                                          :item (clone (:item back))
+                                          :session (clone (:worker back))
+                                          :text (clone (:message back))))))
+    (->revived :value (settle-delivery rmap repo route
+                                       target back
+                                       (clone (:value attempt)))
+               :restarted (clone (:restarted attempt)))))
+
+(type settle-delivery
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref hand-back-route)
+       (ref merge-target)
+       addressed-hand-back delivery-outcome)
+    (result hand-back-outcome controller-error)))
+
+(defn settle-delivery (rmap repo route target back outcome)
+  (match outcome
+    (delivered (move-to-fixing rmap repo back))
+    ((undelivered fault)
+     (do
+       (report-undelivered (:session route)
+                           target
+                           (ref (:worker back))
+                           (ref fault))
+       (ok hand-back-outcome/undelivered)))))
+
+(type move-to-fixing
+  (fn ((ref rmap-access) (ref str) addressed-hand-back)
+    (result hand-back-outcome controller-error)))
+
+(defn move-to-fixing (rmap repo back)
+  (let-try (_ (run-rmap-merge-step rmap repo
+                                   (:item back)
+                                   (fixing-command (:item back))))
+    (ok (hand-back-outcome/handed-back (->hand-back
+                                         :reason (clone (:reason back))
+                                         :session (clone (:worker back))
+                                         :after (clone (:after back)))))))
 
 (defn no-worker-error (item)
   (controller-error/merge-failed (merge-error/no-worker (clone item))))

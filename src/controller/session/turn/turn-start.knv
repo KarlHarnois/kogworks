@@ -1,97 +1,58 @@
 (module
-  "Finds the rmap log event that started a session turn.")
+  "Finds the rmap log event that started a session turn, where a work turn starts at the claim that dispatched its item, whether a fix turn starts with a fresh context, and the session that ended last on an item.")
 
-(use controller/rmap/json json json-array json-field)
-
-(use controller/session/turn/log-event-fields change-text
-                                              event-changes
-                                              event-id
-                                              text-at)
+(use controller/rmap/json json)
+(use controller/session/turn/fix-round-start fix-round-started?)
 
 (use controller/session/turn/session-turn session-turn
                                           turn-context
                                           turn-kind)
 
-(export with-turn-start)
+(use controller/session/turn/turn-event event-kind
+                                        event-status
+                                        turn-event
+                                        turn-events)
 
-(defstruct turn-event
-  :id int
-  :kind event-kind
-  :status (option event-status)
-  :moved-from (option event-status)
-  :session (option string))
-
-(defenum event-kind
-  item-claimed
-  item-advanced
-  review-started
-  (other string))
-
-(defenum event-status
-  fixing
-  in-review
-  (other string))
+(export last-ended-session with-turn-start)
 
 (type with-turn-start
   (fn (session-turn (ref json)) session-turn))
 
 (defn with-turn-start (turn log)
-  (let (start (turn-start (turn-events log) (ref turn)))
+  (let (start (turn-start (ref (turn-events log))
+                          (ref turn)))
     (assoc turn
            :started (map-some (clone start)
                       (fn (event) (:id event)))
-           :context (context-of start))))
+           :worker-context (context-of log start))))
 
-(defn context-of (start)
+(type last-ended-session
+  (fn ((ref json)) (option string)))
+
+(defn last-ended-session (log)
+  (reduce (turn-events log) none
+    (fn (found event)
+      (if (= (:kind event) event-kind/session-ended)
+        (clone (:session event))
+        found))))
+
+(type context-of
+  (fn ((ref json) (option turn-event))
+    turn-context))
+
+(defn context-of (log start)
   (match start
-    ((some event) (event-context event))
+    ((some event) (event-context log event))
     (none turn-context/kept)))
 
-(defn event-context (event)
-  (if (= (:moved-from event) (some event-status/in-review))
+(defn event-context (log event)
+  (if (and (= (:moved-from event) (some event-status/in-review))
+           (not (fix-round-started? log (:id event))))
     turn-context/fresh turn-context/kept))
 
-(defn turn-events (log)
-  (-> (json-field log "events")
-      (then-some (fn (events) (json-array events)))
-      (unwrap-or (vec))
-      (reduce (vec) with-event)))
-
-(defn with-event (events value)
-  (match (turn-event-of value)
-    ((some event) (do (push! events event) events))
-    (none events)))
-
-(defn turn-event-of (value)
-  (let (changes (event-changes value))
-    (then-some (event-id value)
-      (fn (id)
-        (map-some (text-at value "type")
-          (fn (kind)
-            (->turn-event :id id
-                          :kind (event-kind-of kind)
-                          :status (map-some (change-text changes "status" "new")
-                                            event-status-of)
-                          :moved-from (map-some
-                                        (change-text changes "status" "old")
-                                        event-status-of)
-                          :session (change-text changes "session" "new"))))))))
-
-(defn event-kind-of (text)
-  (cond
-    ((= text (str "item-claimed")) event-kind/item-claimed)
-    ((= text (str "item-advanced")) event-kind/item-advanced)
-    ((= text (str "review-started")) event-kind/review-started)
-    (else (event-kind/other text))))
-
-(defn event-status-of (text)
-  (cond
-    ((= text (str "fixing")) event-status/fixing)
-    ((= text (str "in_review")) event-status/in-review)
-    (else (event-status/other text))))
-
 (type turn-start
-  (fn ((vec turn-event) (ref session-turn))
+  (fn ((ref (vec turn-event))
+       (ref session-turn))
     (option turn-event)))
 
 (defn turn-start (events turn)
@@ -107,7 +68,8 @@
 
 (defn starts-turn? (event turn)
   (match (:kind turn)
-    (turn-kind/work (= (:kind event) event-kind/item-claimed))
+    (turn-kind/work (and (= (:kind event) event-kind/item-claimed)
+                         (= (:status event) (some event-status/dispatched))))
     (turn-kind/fix (and (= (:kind event) event-kind/item-advanced)
                         (= (:status event) (some event-status/fixing))))
     (turn-kind/review (and (= (:kind event) event-kind/review-started)

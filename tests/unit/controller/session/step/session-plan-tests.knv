@@ -1,5 +1,6 @@
 (use controller/runner/runner session-state)
 (use controller/session/step/session-plan plan-session-steps)
+(use controller/session/step/restart-tally no-restarts)
 
 (use controller/session/step/session-step session-step
                                           start-kind)
@@ -9,7 +10,9 @@
                                              restart-standing
                                              start-standing)
 
-(use controller/session/turn/session-turn turn-kind)
+(use controller/session/turn/session-turn session-claim
+                                          turn-kind)
+
 (use support/factories/runner-sessions a-runner-session)
 (use support/factories/session-turns a-session-turn)
 (use support/factories/session-views a-session-view)
@@ -24,7 +27,8 @@
   (plan-session-steps (ref previous)
                       (ref (vec (build-a-work)))
                       (ref (view-of (vec (listed "build-a" "kogworks" state))))
-                      (ref (clock-at now))))
+                      (ref (clock-at now))
+                      (ref (no-restarts))))
 
 (defn clock-at (now)
   (assoc (an-idle-clock) :now now :stall 900))
@@ -36,7 +40,8 @@
   (plan-session-steps (ref previous)
                       (ref turns)
                       (ref (view-of sessions))
-                      (ref (clock-at 0))))
+                      (ref (clock-at 0))
+                      (ref (no-restarts))))
 
 (defn view-of (sessions)
   (assoc (a-session-view)
@@ -63,8 +68,18 @@
   (assoc (fresh-record turn)
          :starts (start-standing/started count)))
 
+(defn ended-a-work ()
+  (assoc (build-a-work) :claim session-claim/ended))
+
+(defn ended-b-fix ()
+  (assoc (build-b-fix) :claim session-claim/ended))
+
 (defn build-a-work ()
   (turn-of "rm-dae9" turn-kind/work "build-a"))
+
+(defn build-b-send-fixes ()
+  (assoc (build-b-fix)
+         :claim session-claim/waiting-on-manager))
 
 (defn build-b-fix ()
   (turn-of "rm-5a92" turn-kind/fix "build-b"))
@@ -77,6 +92,7 @@
          :item (str item)
          :kind kind
          :session (str session)
+         :claim session-claim/held
          :started none))
 
 (defn listed (name repo state)
@@ -139,13 +155,13 @@
                (vec (listed "build-a" "other-repo" session-state/exited)))
              (vec (session-step/start (missing-of (started-record (build-a-work)
                                                                   1)
-                                                  start-kind/work))))))
+                                                  start-kind/replace))))))
 
 (deftest plans-a-first-start-for-a-missing-work-session
   (assert (= (steps-with-nothing-listed (vec) (build-a-work))
              (vec (session-step/start (missing-of (started-record (build-a-work)
                                                                   1)
-                                                  start-kind/work))))))
+                                                  start-kind/replace))))))
 
 (deftest plans-a-first-start-for-a-missing-live-reviewer
   (assert (= (steps-with-nothing-listed (vec) (review-b-review))
@@ -153,8 +169,21 @@
                                                                   1)
                                                   start-kind/review))))))
 
-(deftest plans-nothing-for-a-missing-fix-session
-  (assert (empty? (steps-with-nothing-listed (vec) (build-b-fix)))))
+(deftest plans-a-replace-for-a-missing-fix-session
+  (assert (= (steps-with-nothing-listed (vec) (build-b-fix))
+             (vec (session-step/start (missing-of (started-record (build-b-fix)
+                                                                  1)
+                                                  start-kind/replace))))))
+
+(deftest plans-a-hand-over-for-a-missing-send-fixes-session
+  (assert (= (steps-with-nothing-listed (vec) (build-b-send-fixes))
+             (vec (session-step/hand-over (fresh-record (build-b-send-fixes)))))))
+
+(deftest plans-nothing-for-a-listed-send-fixes-session
+  (assert (empty? (steps-without-turn-state
+                    (vec)
+                    (vec (build-b-send-fixes))
+                    (vec (listed "build-b" "kogworks" session-state/exited))))))
 
 (deftest keeps-the-restart-count-when-a-restarted-session-goes-missing
   (assert (= (steps-with-nothing-listed (vec (record-a (restart-standing/restarted
@@ -163,7 +192,7 @@
              (vec (session-step/start
                     (missing-of (assoc (record-a (restart-standing/restarted 1))
                                        :starts (start-standing/started 1))
-                                start-kind/work))))))
+                                start-kind/replace))))))
 
 (deftest keeps-the-restart-count-of-a-waiting-session
   (assert (= (steps-for-a-at (vec (record-a (restart-standing/restarted 1)))
@@ -177,3 +206,29 @@
     (= (steps-for-a-at (vec (waiting-a (nudge-standing/nudged 1) (some 960)))
                        session-state/working 1200)
        (vec (session-step/keep (waiting-a (nudge-standing/nudged 1) none))))))
+
+(deftest plans-a-claim-for-a-work-turn-whose-session-ended
+  (assert (= (steps-with-nothing-listed (vec) (ended-a-work))
+             (vec (session-step/start (missing-of (started-record (ended-a-work)
+                                                                  1)
+                                                  start-kind/claim))))))
+
+(deftest plans-a-claim-for-a-fix-turn-whose-session-ended
+  (assert (= (steps-with-nothing-listed (vec) (ended-b-fix))
+             (vec (session-step/start (missing-of (started-record (ended-b-fix)
+                                                                  1)
+                                                  start-kind/claim))))))
+
+(deftest plans-only-a-claim-for-an-ended-session-the-runner-still-lists
+  (assert (= (steps-without-turn-state
+               (vec)
+               (vec (ended-a-work))
+               (vec (listed "build-a" "kogworks" session-state/exited)))
+             (vec (session-step/claim (started-record (ended-a-work) 1))))))
+
+(deftest gives-up-a-claim-at-the-start-limit
+  (assert (= (steps-with-nothing-listed (vec (started-record (ended-a-work) 2))
+                                        (ended-a-work))
+             (vec (session-step/give-up-start (missing-of (assoc (fresh-record (ended-a-work))
+                                                                 :starts start-standing/given-up)
+                                                          start-kind/claim))))))

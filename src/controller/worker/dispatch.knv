@@ -1,33 +1,20 @@
 (module
-  "Claims a ready build item and starts its worker session, and builds the start of a worker session that rmap already holds.")
-
-(use controller/brief/worker-values ->worker-values
-                                    worker-brief)
-
-(use controller/brief/brief-template fill-brief)
+  "Claims a ready build item and starts its worker session.")
 
 (use controller/failure/action-failure ->action-failure
                                        ->session-start-failure
-                                       command-effect)
+                                       command-effect
+                                       session-cleanup)
 
-(use controller/failure/failure controller-error
-                                runner-failure)
+(use controller/failure/failure claim-failed
+                                controller-error)
 
 (use controller/process execute)
 (use controller/process/outcome successful?)
-(use controller/process/path join-path)
-(use controller/rmap/program/rmap-program run-rmap)
+(use controller/rmap/program/rmap-access run-rmap)
 
-(use controller/failure/action-failure ->failed-action
-                                       rmap-failure->action-failure)
-
-(use controller/runner/adapter/runner-command command-for
-                                              runner-program)
-
-(use controller/repo default-branch)
-
-(use controller/runner/runner ->start-request
-                              runner-request)
+(use controller/worker/worker-start start-command
+                                    worker-prompt)
 
 (use controller/session/session abandon-command
                                 failed-start-detail)
@@ -35,39 +22,20 @@
 (use controller/session/name/session-name worker-session-name)
 (use controller/rmap/program/rmap-command ->rmap-command)
 
-(export dispatch worker-prompt worker-start-command)
+(export dispatch)
 
-(defn dispatch (repo config item)
+(defn dispatch (files rmap repo config item)
   (let (session (worker-session-name (:kind item) (:id item)))
     (let (branch (clone session))
-      (let-try (prompt (worker-prompt repo config item session branch))
-        (claim-and-start repo config item session branch prompt)))))
+      (let-try (prompt (worker-prompt files repo config item session branch))
+        (claim-and-start rmap repo config item session
+                         branch prompt)))))
 
-(defn worker-start-command (repo config item session branch)
-  (let-try (prompt (worker-prompt repo config item session branch))
-    (start-command repo config session branch prompt)))
-
-(defn worker-prompt (repo config item session branch)
-  (let-try (base (default-branch repo))
-    (fill-worker-brief repo config item session branch base)))
-
-(defn fill-worker-brief (repo config item session branch base)
-  (let (path (join-path repo
-                        (as-str (:brief (:worker config)))))
-    (let (values (->worker-values :item (clone (:id item))
-                                  :roadmap (clone (:roadmap config))
-                                  :session (clone session)
-                                  :branch (clone branch)
-                                  :base (clone base)
-                                  :kind (clone (:kind item))
-                                  :runner-program (runner-program (:runner
-                                                                    config))))
-      (fill-brief (as-str path) (worker-brief values)))))
-
-(defn claim-and-start (repo config item session branch prompt)
+(defn claim-and-start (rmap repo config item session branch prompt)
   (let (claim (claim-command item session branch))
-    (match (run-rmap repo (ref claim))
-      ((ok _) (start-session repo config item session prompt))
+    (match (run-rmap rmap repo (ref claim))
+      ((ok _)
+       (start-session rmap repo config item session prompt))
       ((err failure)
        (err (claim-failed (str "dispatch")
                           (clone (:id item))
@@ -82,18 +50,18 @@
                              (str "--branch")
                              (clone branch))))
 
-(defn start-session (repo config item session prompt)
-  (let-try (start (start-command repo config session session prompt))
+(defn start-session (rmap repo config item session prompt)
+  (let-try (start (start-command repo config session session none prompt))
     (let (outcome (execute repo start))
       (if (successful? outcome)
         (ok (clone session))
-        (abandon-and-fail repo
+        (abandon-and-fail rmap repo
                           (clone (:id item))
                           session start outcome)))))
 
-(defn abandon-and-fail (repo item session start outcome)
+(defn abandon-and-fail (rmap repo item session start outcome)
   (let (abandon (abandon-command session))
-    (let (ended (run-rmap repo (ref abandon)))
+    (let (ended (run-rmap rmap repo (ref abandon)))
       (err (controller-error/start-failed
              (->session-start-failure
                :failure (->action-failure
@@ -104,24 +72,5 @@
                           :code (:code outcome)
                           :detail (failed-start-detail outcome ended)
                           :rmap-error none)
-               :session (clone session)))))))
-
-(defn start-command (repo config session branch prompt)
-  (let (agent (:agent (:worker config)))
-    (let (request (->start-request :session (clone session)
-                                   :branch (clone branch)
-                                   :base-branch none
-                                   :agent (clone agent)
-                                   :repo (str repo)
-                                   :prompt (clone prompt)))
-      (map-err (command-for (:runner config)
-                            (runner-request/start request))
-               runner-failure))))
-
-(defn claim-failed (action item failure)
-  (controller-error/command-failed (rmap-failure->action-failure
-                                     failure
-                                     (->failed-action
-                                       :effect command-effect/ledger-change
-                                       :action action
-                                       :item (some item)))))
+               :session (clone session)
+               :cleanup session-cleanup/abandoned))))))

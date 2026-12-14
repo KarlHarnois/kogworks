@@ -17,13 +17,18 @@
 (use controller/merge/check/merge-state read-merge-state)
 (use controller/merge/check/merge-state-record merge-state)
 (use controller/process/outcome command-detail successful?)
-(use controller/runner/runner runner)
+(use controller/worker/hand-back-route hand-back-route)
+
+(use controller/worker/revived revived revived-map
+                               unrevived)
+
 (use controller/merge/refresh/update-refusal refused-update-text)
 (use controller/merge/merge-outcome conflict-resolution)
 (use controller/worker/hand-back-record hand-back-reason)
 (use controller/merge/merge-settings merge-settings)
 (use controller/merge/check/merge-target-record merge-target)
 (use controller/merge/merge-command-run run-rmap-merge-step)
+(use controller/rmap/program/rmap-access rmap-access)
 
 (export read-moved-head resolve-conflict send-refused-back)
 
@@ -40,27 +45,30 @@
   stalled)
 
 (type resolve-conflict
-  (fn ((ref str)
-       runner
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref hand-back-route)
        (ref merge-settings)
        (ref string)
        (ref merge-target)
        (ref merge-state))
-    (result conflict-resolution controller-error)))
+    (revived (result conflict-resolution controller-error))))
 
-(defn resolve-conflict (repo runner settings item target state)
+(defn resolve-conflict (rmap repo route settings item target state)
   (let (command (update-branch-command (:pull-request target))
         outcome (execute-github repo command))
     (cond
       ((successful? outcome)
-       (record-updated-head repo runner settings item target state))
+       (record-updated-head rmap repo route settings item
+                            target state))
       ((transient-outcome? outcome)
-       (after-change "merge"
-                     (err (github-failure item command outcome))))
-      (else (send-refused-back repo runner item target state outcome)))))
+       (unrevived (after-change "merge"
+                                (err (github-failure item command outcome)))))
+      (else (send-refused-back rmap repo route item target
+                               state outcome)))))
 
-(defn send-refused-back (repo runner item target state outcome)
-  (send-conflict-back repo runner item target
+(defn send-refused-back (rmap repo route item target state outcome)
+  (send-conflict-back rmap repo route item target
                       (->branch-conflict :base (clone (:base state))
                                          :failure (update-failure/refused
                                                     (:code outcome)
@@ -72,18 +80,25 @@
       (wait-for-head repo settings item target read)
       (ok (some state)))))
 
-(defn record-updated-head (repo runner settings item target state)
-  (let-try (moved (after-change "merge"
-                                (read-moved-head repo settings item target 1)))
-    (match moved
-      ((some moved)
-       (map-ok (run-rmap-merge-step repo item
-                                    (record-head-command item (:head moved)))
-               (fn (_) conflict-resolution/updated)))
-      (none (send-conflict-back repo runner item target
-                                (->branch-conflict
-                                  :base (clone (:base state))
-                                  :failure update-failure/stalled))))))
+(defn record-updated-head (rmap repo route settings item target state)
+  (match (after-change "merge"
+                       (read-moved-head repo settings item target 1))
+    ((ok moved)
+     (record-moved-or-send-back rmap repo route item target
+                                state moved))
+    ((err failure) (unrevived (err failure)))))
+
+(defn record-moved-or-send-back (rmap repo route item target state moved)
+  (match moved
+    ((some moved)
+     (unrevived (map-ok (run-rmap-merge-step
+                          rmap repo item
+                          (record-head-command item (:head moved)))
+                        (fn (_) conflict-resolution/updated))))
+    (none (send-conflict-back rmap repo route item target
+                              (->branch-conflict
+                                :base (clone (:base state))
+                                :failure update-failure/stalled)))))
 
 (defn wait-for-head (repo settings item target read)
   (if (>= read head-reads)
@@ -93,19 +108,23 @@
       (read-moved-head repo settings item target (inc read)))))
 
 (type send-conflict-back
-  (fn ((ref str)
-       runner
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref hand-back-route)
        (ref string)
        (ref merge-target)
        branch-conflict)
-    (result conflict-resolution controller-error)))
+    (revived (result conflict-resolution controller-error))))
 
-(defn send-conflict-back (repo runner item target conflict)
-  (map-ok (send-build-back repo runner item target
-                           (->hand-back-request
-                             :reason (hand-back-reason/conflict (clone (:base conflict)))
-                             :message (rebase-message item target conflict)))
-          (fn (back) (conflict-resolution/handed-back back))))
+(defn send-conflict-back (rmap repo route item target conflict)
+  (revived-map (send-build-back
+                 rmap repo route item target
+                 (->hand-back-request
+                   :reason (hand-back-reason/conflict (clone (:base conflict)))
+                   :message (rebase-message item target conflict)))
+               (fn (sent)
+                 (map-ok sent
+                   (fn (outcome) (conflict-resolution/handed-back outcome))))))
 
 (defn rebase-message (item target conflict)
   (str "rebase: " item ": PR "

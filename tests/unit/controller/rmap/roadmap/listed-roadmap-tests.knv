@@ -1,0 +1,91 @@
+(use support/factories/rmap-roadmaps a-roadmap-document
+                                     roadmap-list->json)
+
+(use controller/rmap/fields field-error)
+(use controller/rmap/json parse-json)
+(use controller/rmap/roadmap/listed-roadmap parse-listed-roadmap)
+
+(defn uncapped-roadmaps () (roadmaps-capped-at none))
+
+(defn fractional-cap-roadmaps ()
+  (replace-text (capped-roadmaps)
+                "\"max_active\":3" "\"max_active\":2.5"))
+
+(defn text-cap-roadmaps ()
+  (replace-text (capped-roadmaps)
+                "\"max_active\":3" "\"max_active\":\"3\""))
+
+(defn capped-roadmaps ()
+  (roadmaps-capped-at (some 3)))
+
+(defn roadmaps-capped-at (max-active)
+  (roadmap-list->json (vec (assoc (a-roadmap-document)
+                                  :name (str "capped")
+                                  :max-active max-active)
+                           (assoc (a-roadmap-document)
+                                  :id (str "rm-dd86")
+                                  :name (str "open")
+                                  :max-active none))))
+
+(defn replace-text (text old new)
+  (join (collect (split (as-str text) old))
+        new))
+
+(defn max-active-from (text roadmap)
+  (map-ok (listed-from text roadmap)
+    (fn (listed) (:max-active listed))))
+
+(defn manager-from (text roadmap)
+  (map-ok (listed-from text roadmap)
+    (fn (listed) (clone (:manager listed)))))
+
+(defn listed-from (text roadmap)
+  (parse-listed-roadmap (unwrap-ok (parse-json (as-str text)))
+                        roadmap))
+
+(defn unmanaged-roadmaps ()
+  (replace-text (managed-roadmaps)
+                "\"manager\":\"capped-manager\""
+                "\"manager\":null"))
+
+(defn managed-roadmaps ()
+  (roadmap-list->json (vec (assoc (a-roadmap-document)
+                                  :name (str "capped")
+                                  :manager (str "capped-manager")
+                                  :max-active none))))
+
+(defn non-whole-number? (outcome)
+  (match outcome
+    ((err (non-whole-number-field path _))
+     (= path (str "roadmaps[name=capped].max_active")))
+    (_ false)))
+
+(deftest listed-roadmap-reads-the-named-roadmap-cap
+  (assert (= (max-active-from (capped-roadmaps) "capped")
+             (ok (some 3)))))
+
+(deftest listed-roadmap-is-none-for-a-cleared-cap
+  (assert (= (max-active-from (capped-roadmaps) "open")
+             (ok none)))
+  (assert (= (max-active-from (uncapped-roadmaps) "capped")
+             (ok none))))
+
+(deftest listed-roadmap-rejects-a-missing-roadmap
+  (assert (= (max-active-from (capped-roadmaps) "missing")
+             (err (field-error/missing-field (str "roadmaps[name=missing]"))))))
+
+(deftest listed-roadmap-rejects-a-fractional-cap
+  (assert (non-whole-number? (max-active-from (fractional-cap-roadmaps)
+                                              "capped"))))
+
+(deftest listed-roadmap-rejects-a-text-cap
+  (assert (= (max-active-from (text-cap-roadmaps) "capped")
+             (err (field-error/non-number-field (str "roadmaps[name=capped].max_active"))))))
+
+(deftest listed-roadmap-reads-the-named-roadmap-manager
+  (assert (= (manager-from (managed-roadmaps) "capped")
+             (ok (str "capped-manager")))))
+
+(deftest listed-roadmap-rejects-a-manager-that-is-not-text
+  (assert (= (manager-from (unmanaged-roadmaps) "capped")
+             (err (field-error/non-text-field (str "roadmaps[name=capped].manager"))))))

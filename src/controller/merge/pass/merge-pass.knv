@@ -1,5 +1,5 @@
 (module
-  "Ends one merge pass: what it leaves for the rest of the controller pass, or the failure that stops the controller pass.")
+  "Ends one merge pass: what it leaves for the rest of the controller pass, with the workers it restarted, or the failure that stops the controller pass.")
 
 (use controller/failure/refusal ledger-refusal)
 (use controller/merge/pass/merge-tally merge-tally)
@@ -12,6 +12,7 @@
                                  stop-after-merges)
 
 (use controller/pass/pass-failures pass-failures)
+(use controller/worker/revived joined-sessions revived)
 (use controller/worker/sent-back sent-back)
 
 (export finished-pass merge-pass)
@@ -21,24 +22,49 @@
   :merged int
   :refused (vec ledger-refusal)
   :sent-back (vec sent-back)
+  :restarted (vec string)
   :failures pass-failures)
 
 (type finished-pass
   (fn ((vec string)
        (ref merge-tally)
-       (vec refresh-outcome))
+       (vec (revived refresh-outcome)))
     (result merge-pass merge-stop)))
 
-(defn finished-pass (skip-ids tally outcomes)
-  (let (found (with-refresh-failure (clone (:failures tally))
+(defn finished-pass (skip-ids tally refreshed)
+  (let (outcomes (refreshed-outcomes (ref refreshed))
+        restarted (refreshed-restarts (clone (:restarted tally))
+                                      (ref refreshed))
+        found (with-refresh-failure (clone (:failures tally))
                                     (ref outcomes))
         sent-back (with-refreshed (clone (:sent-back tally))
                                   (ref outcomes)))
     (match (:stopping found)
       ((some failure)
-       (err (stop-after-merges (ref found) (clone failure) sent-back)))
+       (err (stop-after-merges (ref found)
+                               (clone failure)
+                               sent-back restarted)))
       (none (ok (->merge-pass :skip-ids skip-ids
                               :merged (len (:merged tally))
                               :refused (clone (:refused tally))
                               :sent-back sent-back
+                              :restarted restarted
                               :failures (clone found)))))))
+
+(type refreshed-outcomes
+  (fn ((ref (vec (revived refresh-outcome))))
+    (vec refresh-outcome)))
+
+(defn refreshed-outcomes (refreshed)
+  (collect (map (iter refreshed)
+             (fn (found) (clone (:value found))))))
+
+(type refreshed-restarts
+  (fn ((vec string)
+       (ref (vec (revived refresh-outcome))))
+    (vec string)))
+
+(defn refreshed-restarts (restarted refreshed)
+  (reduce refreshed restarted
+    (fn (all found)
+      (joined-sessions all (ref (:restarted found))))))

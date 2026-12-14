@@ -1,5 +1,5 @@
 (module
-  "Prints the actions that a pass's failure plan starts to retry, and prints and sends the failures it reports before the stop line.")
+  "Prints the actions that a pass's failure plan starts to retry, tells the manager of each outage that outlasted the network patience and each action that stayed stale for the notice limit and prints how that went, and prints and sends the failures it reports before the stop line.")
 
 (use controller/failure/failure error->message)
 (use controller/failure/failure-report manager-contact)
@@ -13,14 +13,21 @@
 (use controller/failure/failure-plan failure-plan)
 (use controller/log/log-mark last-line later-line)
 (use controller/process execute)
-(use controller/runner/runner ->send-request)
-(use controller/runner/adapter/runner-command send-command-for)
+(use controller/manager/notice-send ->notice-route)
+(use controller/outage/outage-notice-send tell-lasting-outages)
+(use controller/failure/skip/stale-notice-send tell-stale-notices)
+
+(use controller/runner/runner ->send-request
+                              send-command-for)
+
+(use controller/rmap/program/rmap-access rmap-access)
 
 (export ->failure-route failure-route manager-session
         report-plan send-to-manager)
 
 (defstruct failure-route
   :repo string
+  :rmap rmap-access
   :remote (option string)
   :manager (option manager-contact))
 
@@ -29,9 +36,19 @@
     last-line))
 
 (defn report-plan (route plan)
-  (let (retrying-line (print-retries route plan))
+  (let (notices (->notice-route :repo (clone (:repo route))
+                                :rmap (clone (:rmap route))
+                                :remote (clone (:remote route)))
+        retrying-line (print-retries route plan)
+        outage-line (tell-lasting-outages (ref notices)
+                                          (ref (:manager route))
+                                          (ref (:lasting plan)))
+        notice-line (tell-stale-notices (ref notices)
+                                        (ref (:manager route))
+                                        (ref (:stale-notices plan))))
     (report-failures route plan)
-    retrying-line))
+    (later-line (later-line retrying-line outage-line)
+                notice-line)))
 
 (defn manager-session (manager)
   (map-some (clone manager)
@@ -51,7 +68,8 @@
   (reduce (:retrying plan) last-line/silent
     (fn (latest retry)
       (later-line latest
-                  (print-retrying (as-str (:repo route))
+                  (print-retrying (:rmap route)
+                                  (as-str (:repo route))
                                   (:remote route)
                                   retry)))))
 
@@ -77,7 +95,8 @@
     (send-to-manager (:repo route)
                      (:manager route)
                      (error->message (logged-failure->error logged)))
-    (print-failure (as-str (:repo route))
+    (print-failure (:rmap route)
+                   (as-str (:repo route))
                    (:remote route)
                    (manager-session (:manager route))
                    logged)

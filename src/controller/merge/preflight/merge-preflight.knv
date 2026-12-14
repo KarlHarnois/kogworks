@@ -1,0 +1,100 @@
+(module
+  "Checks before a merge that the repository requires a status check on main, through its rulesets or its classic branch protection.")
+
+(use controller/failure/failure controller-error)
+(use controller/failure/merge-error merge-error)
+(use controller/failure/merge-failure invalid-output)
+
+(use controller/merge/merge-commands repo-view-command
+                                     required-checks-command
+                                     ruleset-checks-command)
+
+(use controller/merge/preflight/ruleset-checks ruleset-check-count)
+(use controller/outage/outage-failure lasting-failure)
+
+(use controller/outage/github-command execute-github
+                                      github-failure)
+
+(use controller/process/outcome successful?)
+
+(export preflight)
+
+(def unprotected-branch-error "Branch not protected")
+
+(defn preflight (repo item)
+  (let-try (slug (repo-slug repo item)
+            ruleset-checks (ruleset-check-total repo item slug))
+    (if (> ruleset-checks 0)
+      (ok (do))
+      (required-status-checked repo item slug))))
+
+(defn repo-slug (repo item)
+  (let (command (repo-view-command))
+    (let (outcome (execute-github repo command))
+      (if (successful? outcome)
+        (map-err (slug-from-text item (trim (:stdout outcome)))
+                 lasting-failure)
+        (err (github-failure item command outcome))))))
+
+(defn slug-from-text (item text)
+  (if (empty? text)
+    (err (settings-refused-error (clone item)
+                                 (str "the repository slug is empty")))
+    (ok (str text))))
+
+(defn ruleset-check-total (repo item slug)
+  (let (command (ruleset-checks-command slug)
+        outcome (execute-github repo command))
+    (if (successful? outcome)
+      (map-err (ruleset-check-count (:stdout outcome))
+        (fn (reason)
+          (lasting-failure (invalid-rules-output item command reason))))
+      (err (github-failure item command outcome)))))
+
+(defn invalid-rules-output (item command reason)
+  (invalid-output item
+                  (ref (:label command))
+                  (str "invalid branch rules JSON")
+                  reason))
+
+(defn required-status-checked (repo item slug)
+  (let (command (required-checks-command slug)
+        outcome (execute-github repo command))
+    (cond
+      ((successful? outcome)
+       (map-err (checked-required-count item command
+                                        (trim (:stdout outcome)))
+                lasting-failure))
+      ((unprotected-branch? outcome)
+       (err (lasting-failure (no-required-check-error item))))
+      (else (err (github-failure item command outcome))))))
+
+(defn unprotected-branch? (outcome)
+  (contains? (clone (:stderr outcome))
+             unprotected-branch-error))
+
+(defn no-required-check-error (item)
+  (settings-refused-error (clone item)
+                          (str "main has no required status check: its rulesets name none"
+                               " and it has no branch protection")))
+
+(defn checked-required-count (item command text)
+  (match (the (result int parse-int-error) (parse text))
+    ((ok count) (positive-required-count item command count))
+    ((err _)
+     (err (settings-refused-error (clone item)
+                                  (str "`"
+                                       (:label command)
+                                       "` printed `" text
+                                       "`, not a count"))))))
+
+(defn positive-required-count (item command count)
+  (if (> count 0)
+    (ok (do))
+    (err (settings-refused-error (clone item)
+                                 (str "`"
+                                      (:label command)
+                                      "` reports no required status check")))))
+
+(defn settings-refused-error (item detail)
+  (controller-error/merge-failed (merge-error/settings-refused item detail)))

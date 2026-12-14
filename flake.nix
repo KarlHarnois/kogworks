@@ -11,12 +11,12 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
 
-        knaveVersion = "0.22.0";
+        knaveVersion = "0.22.1";
 
         knaveSource = pkgs.fetchCrate {
           pname = "knave";
           version = knaveVersion;
-          hash = "sha256-2tR3Z2PYIzOzjZwG5WrRIK1ABjLsAveiffUOHE3rs8c=";
+          hash = "sha256-tFD3ho/WRBp10vI6nFbfdnaloakfoGqnybbQDA1bw+s=";
         };
 
         knave = pkgs.rustPlatform.buildRustPackage {
@@ -47,6 +47,10 @@
           lockFile = ./Cargo.lock;
         };
 
+        cliVersion =
+          builtins.head (builtins.match ''.*:version "([^"]+)".*''
+            (builtins.readFile ./src/cli.knv));
+
         versionSuffix =
           if self ? shortRev then "-g${self.shortRev}"
           else if self ? dirtyShortRev then "-g${self.dirtyShortRev}"
@@ -54,9 +58,13 @@
 
         kogworks = pkgs.stdenv.mkDerivation {
           pname = "kogworks";
-          version = "0.1.0${versionSuffix}";
+          version = "${cliVersion}${versionSuffix}";
           src = ./.;
           nativeBuildInputs = [ knave pkgs.cargo pkgs.rustc pkgs.rustfmt ];
+          postPatch = ''
+            substituteInPlace src/cli.knv \
+              --replace-fail ':version "${cliVersion}"' ':version "${cliVersion}${versionSuffix}"'
+          '';
           buildPhase = ''
             export HOME=$TMPDIR
             export CARGO_HOME=$TMPDIR/cargo
@@ -79,8 +87,9 @@
             knave build
           '';
           installPhase = ''
-            install -Dm755 target/knave/kogworks/kogworks $out/bin/kogworks
+            install -Dm755 target/knave/kogworks/kogworks $out/bin/kog
           '';
+          meta.mainProgram = "kog";
         };
       in
       {

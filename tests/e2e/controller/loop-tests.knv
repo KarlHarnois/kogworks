@@ -1,4 +1,6 @@
+(use support/runner/listed-workers write-listed-worker)
 (use support/brief-reminder with-reminder)
+(use support/recorded-commands records-command?)
 
 (use support/factories/rmap-events added-change
                                    an-event-document
@@ -24,7 +26,8 @@
                                          absolute-path
                                          brief-store-written?
                                          default-settings
-                                         exit-code make-dir
+                                         exit-code fake-log
+                                         fake-show make-dir
                                          prepare-repo
                                          read-text
                                          run-controller
@@ -145,6 +148,11 @@
                                          (added-change "session_kind"
                                                        (rmap-value/text (str "review"))))))))
 
+(defn setup-listing-worker (name settings)
+  (let-try (root (setup name settings)
+            _ (write-listed-worker root "build-rm-0002"))
+    (ok root)))
+
 (defn setup (name settings)
   (let (root (str "target/knave/controller-tests/" name))
     (let-try (_ (prepare-repo (as-str root))
@@ -185,13 +193,13 @@
   (unwrap-ok (read-text (as-str (str root "/sequence")))))
 
 (defn starts-a-design-reviewer? (root)
-  (contains? (sequence-text root)
-             (as-str (str "rmap review start " review-item
-                          " --session design-"))))
+  (records-command?
+    (sequence-text root)
+    (as-str (str "rmap review start " review-item " --session design-"))))
 
 (defn no-runner-command? (root)
   (match (read-text (as-str (str root "/sequence")))
-    ((ok text) (not (contains? text "ringleader")))
+    ((ok text) (not (records-command? text "ringleader")))
     ((err _) true)))
 
 (defn stderr-has? (output text)
@@ -298,7 +306,8 @@
                          ": `ringleader new --name "
                          review-session " --repo " repo
                          " --agent fake-reviewer-agent"
-                         " --base-branch " review-branch
+                         " --base-branch origin/"
+                         review-branch
                          " --prompt <filled brief>` "
                          "exited 4: cannot start session"))
          "rmap item show " review-item " --json\n"
@@ -308,9 +317,7 @@
   (str (review-preface) (reviewer-start-line root)))
 
 (defn verify-sequence (root)
-  (str (next-line (str "fake-roadmap"))
-       (review-gate-lines)
-       (review-start-lines)
+  (str (review-preface)
        (reviewer-start-line root)
        "rmap item show " review-item " --json\n"))
 
@@ -318,11 +325,6 @@
   (str (next-line (str "fake-roadmap"))
        (show-line)
        (review-gate-lines)
-       "rmap review start " review-item " --session "
-       review-session " --kind behavior\n"))
-
-(defn review-start-lines ()
-  (str (show-line)
        "rmap review start " review-item " --session "
        review-session " --kind behavior\n"))
 
@@ -418,7 +420,7 @@
   (let (repo (absolute-repo-of root))
     (str "ringleader new --name " review-session " --repo "
          repo " --agent fake-reviewer-agent"
-         " --base-branch " review-branch
+         " --base-branch origin/" review-branch
          " --prompt <filled>\n")))
 
 (defn absolute-repo-of (root)
@@ -493,14 +495,14 @@
                          (as-str (str (unwrap-ok (absolute-path nested))
                                       "/.kogworks/factory.json"))))
       (assert (contains? (stderr-text output)
-                         "rerun  kogworks controller --once"))
+                         "rerun  kog controller --once"))
       (assert (not (contains? (stderr-text output) "--repo"))))))
 
 (deftest reports-an-unreadable-item-after-a-dispatch
   (let (root (unwrap-ok (setup "dispatch-show-fails"
-                               (default-settings (ignored-next)
-                                                 (build-ready)))))
-    (unwrap-ok (write-text (as-str (str root "/show-fail")) ""))
+                               (assoc (default-settings (ignored-next)
+                                                        (build-ready))
+                                      :show-behavior fake-show/failed))))
     (let (output (unwrap-ok (run root (vec (str "--once"))))
           text (stderr-text output))
       (assert (= (exit-code output) 0))
@@ -555,12 +557,12 @@
                                                  (build-ready)))))
     (let (output (unwrap-ok (run root (vec (str "--once")))))
       (assert (= (exit-code output) 0))
-      (assert (contains? (sequence-text root)
-                         (as-str (str "ringleader send fake-manager "
-                                      (with-reminder "fake-manager"
-                                                     send-fixes-notice)
-                                      "\n"))))
-      (assert (not (contains? (prompt-text root) "kogworks brief"))))))
+      (assert (records-command? (sequence-text root)
+                                (as-str (str "ringleader send fake-manager "
+                                             (with-reminder "fake-manager"
+                                                            send-fixes-notice)
+                                             "\n"))))
+      (assert (not (contains? (prompt-text root) "kog brief"))))))
 
 (deftest dispatches-a-research-item
   (let (root (unwrap-ok (setup "dispatch-research"
@@ -604,8 +606,9 @@
       (assert (= (exit-code output) 0))
       (assert (starts-with? (as-str (sequence-text root))
                             (as-str (new-failure-sequence root))))
-      (assert (contains? (sequence-text root)
-                         "rmap item claim rm-0002 --session build-rm-0002"))
+      (assert (records-command?
+                (sequence-text root)
+                "rmap item claim rm-0002 --session build-rm-0002"))
       (assert (contains? (stderr-text output) "building"))
       (assert (contains? (stderr-text output) "cannot start session"))
       (assert (not (contains? (stderr-text output) "controller stopped"))))))
@@ -615,8 +618,8 @@
                                (assoc (default-settings (ignored-next)
                                                         (build-ready))
                                       :claim-exit 4
-                                      :claim-error (str "cannot claim")))))
-    (unwrap-ok (write-text (as-str (str root "/log-fail-later")) ""))
+                                      :claim-error (str "cannot claim")
+                                      :log-behavior fake-log/fail-later))))
     (let (output (unwrap-ok (run root (vec (str "--once")))))
       (assert (= (exit-code output) 1))
       (assert (contains? (stderr-text output) "controller  log failed"))
@@ -626,11 +629,11 @@
 
 (deftest explains-the-empty-track-of-an-unreadable-failed-item
   (let (root (unwrap-ok (setup "new-fails-show-fails"
-                               (assoc
-                                 (default-settings (ignored-next) (build-ready))
-                                 :new-exit 4
-                                 :new-error (str "cannot start session")))))
-    (unwrap-ok (write-text (as-str (str root "/show-fail")) ""))
+                               (assoc (default-settings (ignored-next)
+                                                        (build-ready))
+                                      :new-exit 4
+                                      :new-error (str "cannot start session")
+                                      :show-behavior fake-show/failed))))
     (let (output (unwrap-ok (run root (vec (str "--once"))))
           text (stderr-text output))
       (assert (= (exit-code output) 0))
@@ -719,8 +722,9 @@
       (assert (= (exit-code output) 1))
       (assert (= (sequence-text root)
                  (review-refusal-sequence (str "review-already-live"))))
-      (assert (not (contains? (sequence-text root) "ringleader new")))
-      (assert (not (contains? (sequence-text root) "session end"))))))
+      (assert (not (records-command? (sequence-text root) "ringleader new")))
+      (assert (not (records-command? (sequence-text root)
+                                     "rmap session end"))))))
 
 (deftest ends-the-review-session-when-ringleader-new-fails
   (let (root (unwrap-ok
@@ -760,8 +764,8 @@
     (let (output (unwrap-ok (run root (vec (str "--once")))))
       (assert (= (exit-code output) 1))
       (assert (= (sequence-text root) (missing-detail-sequence)))
-      (assert (not (contains? (sequence-text root) "review start")))
-      (assert (not (contains? (sequence-text root) "ringleader new"))))))
+      (assert (not (records-command? (sequence-text root) "rmap review start")))
+      (assert (not (records-command? (sequence-text root) "ringleader new"))))))
 
 (deftest stops-when-the-claim-is-refused
   (let (root (unwrap-ok (setup "claim-refused"
@@ -772,8 +776,9 @@
     (let (output (unwrap-ok (run root (vec (str "--once")))))
       (assert (= (exit-code output) 1))
       (assert (= (sequence-text root) (claim-refusal-sequence)))
-      (assert (not (contains? (sequence-text root) "ringleader new")))
-      (assert (not (contains? (sequence-text root) "session end"))))))
+      (assert (not (records-command? (sequence-text root) "ringleader new")))
+      (assert (not (records-command? (sequence-text root)
+                                     "rmap session end"))))))
 
 (deftest polls-when-no-action-exists
   (let (root (unwrap-ok (setup "poll"
@@ -784,14 +789,15 @@
                                  (vec (str "--poll") (str "0")))))
       (assert (= (exit-code output) 1))
       (assert (= (sequence-text root) (poll-sequence)))
-      (assert (not (contains? (sequence-text root) "ringleader new")))
-      (assert (not (contains? (sequence-text root) "item claim"))))))
+      (assert (not (records-command? (sequence-text root) "ringleader new")))
+      (assert (not (records-command? (sequence-text root)
+                                     "rmap item claim"))))))
 
 (deftest notifies-the-manager-once-for-each-waiting-action
-  (let (root (unwrap-ok (setup "notice-once"
-                               (assoc (default-settings (waiting-next)
-                                                        (empty-ready))
-                                      :stop-after 3))))
+  (let (root (unwrap-ok (setup-listing-worker "notice-once"
+                                              (assoc (default-settings (waiting-next)
+                                                                       (empty-ready))
+                                                     :stop-after 3))))
     (let (output (unwrap-ok (run root
                                  (vec (str "--poll") (str "0")))))
       (assert (= (exit-code output) 1))
@@ -801,10 +807,10 @@
                          "accept report · message sent to fake-manager")))))
 
 (deftest sends-a-notice-again-when-the-stall-time-has-passed
-  (let (root (unwrap-ok (setup "notice-repeat"
-                               (assoc (default-settings (waiting-next)
-                                                        (empty-ready))
-                                      :stop-after 3))))
+  (let (root (unwrap-ok (setup-listing-worker "notice-repeat"
+                                              (assoc (default-settings (waiting-next)
+                                                                       (empty-ready))
+                                                     :stop-after 3))))
     (let (output (unwrap-ok (run root
                                  (vec (str "--poll")
                                       (str "0")
@@ -817,11 +823,11 @@
                          "send fixes · notice 2 · message sent again to fake-manager")))))
 
 (deftest sends-a-notice-again-on-the-pass-after-a-failed-send
-  (let (root (unwrap-ok (setup "notice-retry"
-                               (assoc (default-settings (waiting-next)
-                                                        (empty-ready))
-                                      :stop-after 3
-                                      :send-failures 1))))
+  (let (root (unwrap-ok (setup-listing-worker "notice-retry"
+                                              (assoc (default-settings (waiting-next)
+                                                                       (empty-ready))
+                                                     :stop-after 3
+                                                     :send-failures 1))))
     (let (output (unwrap-ok (run root
                                  (vec (str "--poll") (str "0")))))
       (assert (= (exit-code output) 1))
@@ -844,7 +850,7 @@
       (assert (= (exit-code output) 0))
       (assert (starts-with? (as-str text)
                             "Run the factory loop for a repository\n\n"))
-      (assert (contains? text "Examples:\n  kogworks controller\n")))))
+      (assert (contains? text "Examples:\n  kog controller\n")))))
 
 (deftest notifies-the-manager-when-the-factory-is-incomplete
   (let (root (unwrap-ok (setup "factory-incomplete"
@@ -905,4 +911,5 @@
       (assert (stderr-has? output (str "worker")))
       (assert (stderr-has? output (str "stranger")))
       (assert (stderr-has? output (str "fake-agent")))
-      (assert (not (contains? (sequence-text root) "rmap next --roadmap"))))))
+      (assert (not (records-command? (sequence-text root)
+                                     "rmap next --roadmap"))))))

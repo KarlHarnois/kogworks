@@ -1,8 +1,8 @@
 (module
-  "Settles the failures of a pass against the merge failure limit: reports the kept ones, counts them, and halts on the one that stops the run.")
+  "Settles the failures of a pass against the merge failure limit: reports the kept ones, counts them, and halts on the one that stops the run or when the wall clock cannot be read.")
 
-(use controller/controller-settings controller-settings)
-(use factory/factory-config factory-config)
+(use controller/pass/context/pass-context pass-context
+                                          pass-remote)
 
 (use controller/failure/kept-failure ->failure-route
                                      report-plan)
@@ -10,10 +10,8 @@
 (use controller/manager/manager-report configured-manager
                                        report-to-manager)
 
-(use controller/outage/outage-watch ->outage-clock)
-
-(use controller/run/run-clock elapsed-seconds
-                              quiet-after-mark)
+(use controller/run/run-clock quiet-after-mark)
+(use controller/outage/outage-clock-read read-outage-clock)
 
 (use controller/failure/failure-plan ->failure-tally
                                      failure-plan
@@ -36,46 +34,38 @@
 
 (export halted-on settle-failures)
 
-(defn halted-on (repo config settings state step)
+(defn halted-on (context state step)
   (map-err step
-    (fn (broken)
-      (halted-by-break repo config settings state broken))))
+    (fn (broken) (halted-by-break context state broken))))
 
 (type settle-failures
-  (fn ((ref str)
-       (ref factory-config)
-       (ref controller-settings)
+  (fn ((ref pass-context)
        (ref run-state)
        (ref pass-failures)
        pass-carry)
     (result run-state halted-pass)))
 
-(defn settle-failures (repo config settings state failures carry)
+(defn settle-failures (context state failures carry)
   (match (read-stop-signal)
     ((some signal)
      (err (signalled-pass state failures signal
                           (clone (:items carry)))))
-    (none (settled-plan repo config settings state
-                        (plan-of settings state failures)
-                        carry))))
+    (none (then-ok (planned context state failures (clone carry))
+            (fn (plan) (settled-plan context state plan carry))))))
 
 (type halted-by-break
-  (fn ((ref str)
-       (ref factory-config)
-       (ref controller-settings)
-       (ref run-state)
-       pass-break)
+  (fn ((ref pass-context) (ref run-state) pass-break)
     halted-pass))
 
-(defn halted-by-break (repo config settings state broken)
+(defn halted-by-break (context state broken)
   (match broken
     ((signalled signal items)
      (->halted-pass :halt (pass-halt/signalled signal items)
                     :state (clone state)))
     ((stopped stop carry)
-     (halted-by-stop repo config settings state stop carry))))
+     (halted-by-stop context state stop carry))))
 
-(defn halted-by-stop (repo config settings state stop carry)
+(defn halted-by-stop (context state stop carry)
   (let (failures (pass-stop->failures stop)
         halt-carry (with-stop-items carry (ref stop)))
     (match (read-stop-signal)
@@ -84,9 +74,20 @@
                        (ref failures)
                        signal
                        (clone (:items halt-carry))))
-      (none (stopped-by-plan repo config settings state
-                             (plan-of settings state (ref failures))
-                             stop halt-carry)))))
+      (none (stopped-by-planned
+              context state
+              (planned context state (ref failures) (clone halt-carry))
+              stop halt-carry)))))
+
+(defn stopped-by-planned (context state planned stop carry)
+  (match planned
+    ((ok plan) (stopped-by-plan context state plan stop carry))
+    ((err halted) halted)))
+
+(defn planned (context state failures carry)
+  (map-err (plan-of (:settings context) state failures)
+    (fn (failure)
+      (halted-by context failure (clone state) carry))))
 
 (type with-stop-items
   (fn (pass-carry (ref pass-stop)) pass-carry))
@@ -96,51 +97,53 @@
          :items (joined-items (clone (:items carry))
                               (:items stop))))
 
-(defn stopped-by-plan (repo config settings state plan stop carry)
-  (halted-by config
+(defn stopped-by-plan (context state plan stop carry)
+  (halted-by context
              (stopping-failure (ref plan) stop)
-             (reported-state repo config settings state (ref plan))
+             (reported-state context state (ref plan))
              carry))
 
-(defn settled-plan (repo config settings state plan carry)
-  (let (next (reported-state repo config settings state (ref plan)))
+(defn settled-plan (context state plan carry)
+  (let (next (reported-state context state (ref plan)))
     (match (clone (:stop-failure plan))
       (none (ok next))
-      ((some failure) (err (halted-by config failure next carry))))))
+      ((some failure)
+       (err (halted-by context failure next carry))))))
 
 (defn plan-of (settings state failures)
-  (plan-failures (ref (->failure-tally :counted (:counted-failures state)
-                                       :limit (:max-merge-failures settings)
-                                       :outages (clone (:outage-memory state))
-                                       :clock (outage-clock-of settings)))
-                 failures))
-
-(defn outage-clock-of (settings)
-  (->outage-clock :now (elapsed-seconds (:started settings))
-                  :patience (:network-patience-seconds settings)
-                  :run-mode (clone (:run-mode settings))))
+  (map-ok (read-outage-clock settings)
+    (fn (clock)
+      (plan-failures (ref (->failure-tally
+                            :counted (:counted-failures state)
+                            :limit (:max-merge-failures settings)
+                            :outages (clone (:outage-memory state))
+                            :clock clock
+                            :stale-memory (clone (:stale-memory state))))
+                     failures))))
 
 (type reported-state
-  (fn ((ref str)
-       (ref factory-config)
-       (ref controller-settings)
+  (fn ((ref pass-context)
        (ref run-state)
        (ref failure-plan))
     run-state))
 
-(defn reported-state (repo config settings state plan)
-  (let (mark (report-plan (->failure-route :repo (str repo)
-                                           :remote (clone (:remote (:merge-wait
-                                                                     settings)))
-                                           :manager (configured-manager config))
+(defn reported-state (context state plan)
+  (let (mark (report-plan (->failure-route
+                            :repo (clone (:repo context))
+                            :rmap (clone (:rmap (:settings context)))
+                            :remote (pass-remote context)
+                            :manager (configured-manager (:config context)))
                           plan))
     (assoc (clone state)
            :quiet (quiet-after-mark (clone (:quiet state))
                                     mark
-                                    (:started settings))
+                                    (:started (:settings context)))
            :counted-failures (:counted plan)
-           :outage-memory (clone (:outages plan)))))
+           :outage-memory (clone (:outages plan))
+           :stale-memory (clone (:stale-memory plan)))))
 
-(defn halted-by (config failure state carry)
-  (->halted-pass :halt (failure-halt (report-to-manager config failure) carry)
+(defn halted-by (context failure state carry)
+  (->halted-pass :halt (failure-halt (report-to-manager (:config context)
+                                                        failure)
+                                     carry)
                  :state state))
