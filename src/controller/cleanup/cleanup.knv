@@ -7,35 +7,33 @@
                                        with-notice-unsent)
 
 (use controller/cleanup/cleanup-plan ->cleanup-scope
-                                     cleanup-delete
                                      cleanup-requests)
 
-(use controller/cleanup/cleanup-notice cleanup-error
+(use controller/cleanup/cleanup-notice ->refused-delete
+                                       cleanup-error
                                        cleanup-error->message
+                                       cleanup-refusal
+                                       refused-delete
                                        refused-message)
 
 (use controller/cleanup/cleanup-pass cleanup-pass
                                      fresh-refusal
                                      quiet-pass
-                                     with-delete-outcome)
+                                     with-delete-outcome
+                                     with-told-refusal)
 
 (use controller/cleanup/cleanup-candidates candidate-names)
 
 (use controller/cleanup/planned-delete planned-delete
                                        planned-for)
 
-(use controller/item/notice-kind notice-kind
-                                 notice-kind->text)
-
-(use controller/manager/notice-send ->item-notice
-                                    send-item-notice)
-
+(use controller/cleanup/kept-session-notice tell-kept-session)
 (use controller/cleanup/session-delete delete-session)
 (use controller/merge/merge-time read-clock)
 (use controller/cleanup/cleanup-ledger read-ledger)
 (use controller/cleanup/cleanup-route cleanup-route)
 (use controller/cleanup/manager-message tell-manager)
-(use controller/runner/runner session-view)
+(use controller/runner/runner delete-request session-view)
 (use controller/run/signal stop-pending?)
 
 (export clean-sessions)
@@ -63,7 +61,7 @@
 
 (type planned-deletes
   (fn ((ref cleanup-route) (vec string))
-    (result (vec cleanup-delete) cleanup-error)))
+    (result (vec delete-request) cleanup-error)))
 
 (defn planned-deletes (route listed)
   (let-try (now (map-err (read-clock)
@@ -86,27 +84,26 @@
 (defn with-deleted-session (route pass plan)
   (let (session (clone (:session (:request plan)))
         outcome (delete-session route plan))
-    (tell-refusal route plan
-                  (fresh-refusal (:memory pass)
-                                 (as-str session)
-                                 (ref outcome)))
-    (with-delete-outcome pass (as-str session) (ref outcome))))
+    (match (fresh-refusal (:memory pass)
+                          (as-str session)
+                          (ref outcome))
+      ((some refusal)
+       (with-told-refusal pass
+                          (told-refusal route session refusal)))
+      (none (with-delete-outcome pass (as-str session) (ref outcome))))))
 
-(defn tell-refusal (route plan refusal)
-  (match refusal
-    (none (do))
-    ((some refused)
-     (send-item-notice (ref (kept-notice route plan (ref refused))))
-     (do))))
+(type told-refusal
+  (fn ((ref cleanup-route) string cleanup-refusal)
+    refused-delete))
 
-(defn kept-notice (route plan refused)
-  (->item-notice :repo (clone (:repo route))
-                 :rmap (clone (:rmap route))
-                 :runner (clone (:runner route))
-                 :manager (clone (:manager route))
-                 :item (clone (:item plan))
-                 :kind (notice-kind->text notice-kind/session-kept)
-                 :message (refused-message refused)))
+(defn told-refusal (route session refusal)
+  (let (notice (tell-kept-session route
+                                  (clone session)
+                                  (refused-message (as-str session)
+                                                   (ref refusal))))
+    (->refused-delete :session session
+                      :refusal refusal
+                      :notice notice)))
 
 (defn failed-cleanup (route memory failure)
   (if (stop-pending?)
