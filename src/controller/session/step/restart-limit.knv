@@ -14,8 +14,8 @@
 (use controller/session/step/watched-session restart-standing
                                              watched-session)
 
-(export counted-restarts max-restarts restart-left?
-        restart-step)
+(export counted-restart counted-restarts max-restarts
+        restart-left? restart-step session-restart-left?)
 
 (def max-restarts 2)
 
@@ -24,13 +24,31 @@
     session-step))
 
 (defn restart-step (record state delivered)
-  (let (earlier (restarts-of delivered
-                             (as-str (:session (:turn record))))
-        awake (assoc record :idle-since none))
+  (let (awake (assoc record :idle-since none))
     (match (:standing awake)
-      ((restarted count)
-       (restart-or-give-up awake state count earlier))
+      ((restarted _) (restart-or-give-up awake state delivered))
       (given-up (session-step/keep awake)))))
+
+(type session-restart-left?
+  (fn ((ref watched-session) (ref restart-tally))
+    bool))
+
+(defn session-restart-left? (record delivered)
+  (match (:standing record)
+    ((restarted count)
+     (< (+ count
+           (restarts-of delivered
+                        (as-str (:session (:turn record)))))
+        max-restarts))
+    (given-up false)))
+
+(type counted-restart
+  (fn ((ref restart-standing)) restart-standing))
+
+(defn counted-restart (standing)
+  (match standing
+    ((restarted count) (restart-standing/restarted (inc count)))
+    (given-up restart-standing/given-up)))
 
 (type restart-left?
   (fn ((ref restart-tally) (ref str))
@@ -57,13 +75,15 @@
     (given-up max-restarts)))
 
 (type restart-or-give-up
-  (fn (watched-session session-state int int) session-step))
+  (fn (watched-session session-state (ref restart-tally))
+    session-step))
 
-(defn restart-or-give-up (record state count earlier)
-  (if (< (+ count earlier) max-restarts)
-    (session-step/restart (->stuck-turn :record (assoc record
-                                                       :standing (restart-standing/restarted
-                                                                   (inc count)))
+(defn restart-or-give-up (record state delivered)
+  (if (session-restart-left? (ref record) delivered)
+    (session-step/restart (->stuck-turn :record (assoc (clone record)
+                                                       :standing (counted-restart
+                                                                   (ref (:standing
+                                                                          record))))
                                         :state state))
     (session-step/give-up
       (->stuck-turn :record (assoc record :standing restart-standing/given-up)
