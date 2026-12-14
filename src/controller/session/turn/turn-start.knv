@@ -1,5 +1,5 @@
 (module
-  "Finds the rmap log event that started a session turn, and the session that ended last on its item.")
+  "Finds the rmap log event that started a session turn, where a work turn starts at the claim that dispatched its item, and the session that ended last on an item.")
 
 (use controller/rmap/json json json-array json-field)
 
@@ -10,7 +10,7 @@
 (use controller/session/turn/session-turn session-turn
                                           turn-kind)
 
-(export with-turn-start)
+(export last-ended-session with-turn-start)
 
 (defstruct turn-event
   :id int
@@ -26,6 +26,7 @@
   (other string))
 
 (defenum event-status
+  dispatched
   fixing
   (other string))
 
@@ -33,10 +34,19 @@
   (fn (session-turn (ref json)) session-turn))
 
 (defn with-turn-start (turn log)
-  (let (events (turn-events log))
-    (assoc turn
-           :started (turn-start (ref events) (ref turn))
-           :ended-session (last-ended-session (ref events)))))
+  (assoc turn
+         :started (turn-start (ref (turn-events log))
+                              (ref turn))))
+
+(type last-ended-session
+  (fn ((ref json)) (option string)))
+
+(defn last-ended-session (log)
+  (reduce (turn-events log) none
+    (fn (found event)
+      (if (= (:kind event) event-kind/session-ended)
+        (clone (:session event))
+        found))))
 
 (defn turn-events (log)
   (-> (json-field log "events")
@@ -83,9 +93,10 @@
     (else (event-kind/other text))))
 
 (defn event-status-of (text)
-  (if (= text (str "fixing"))
-    event-status/fixing
-    (event-status/other text)))
+  (cond
+    ((= text (str "dispatched")) event-status/dispatched)
+    ((= text (str "fixing")) event-status/fixing)
+    (else (event-status/other text))))
 
 (defn event-id (value)
   (match (json-field value "id")
@@ -107,17 +118,6 @@
     ((some found) (changed-text found key))
     (none none)))
 
-(type last-ended-session
-  (fn ((ref (vec turn-event)))
-    (option string)))
-
-(defn last-ended-session (events)
-  (reduce events none
-    (fn (found event)
-      (if (= (:kind event) event-kind/session-ended)
-        (clone (:session event))
-        found))))
-
 (type turn-start
   (fn ((ref (vec turn-event))
        (ref session-turn))
@@ -136,10 +136,10 @@
 
 (defn starts-turn? (event turn)
   (match (:kind turn)
-    (turn-kind/work (= (:kind event) event-kind/item-claimed))
+    (turn-kind/work (and (= (:kind event) event-kind/item-claimed)
+                         (= (:status event) (some event-status/dispatched))))
     (turn-kind/fix (and (= (:kind event) event-kind/item-advanced)
                         (= (:status event) (some event-status/fixing))))
-    (turn-kind/send-fixes false)
     (turn-kind/review (and (= (:kind event) event-kind/review-started)
                            (= (:session event)
                               (some (clone (:session turn))))))))

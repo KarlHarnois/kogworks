@@ -1,5 +1,5 @@
 (module
-  "Starts a worker or reviewer session that rmap names on its turn while the runner does not list it, replacing a gone work or fix session, or claims a turn whose session ended and starts its worker, and reports the outcome.")
+  "Starts a worker or reviewer session that rmap names on its turn while the runner does not list it, or ends a gone work or fix session in rmap and claims it, or claims a turn whose session ended and starts its worker, and reports the outcome.")
 
 (use controller/failure/failure controller-error)
 (use controller/log/render/log-status log-status)
@@ -12,7 +12,10 @@
 (use controller/session/session-command run-command)
 (use controller/session/session-route session-route)
 (use controller/session/start/replace-notice replaced-notice)
-(use controller/session/start/session-replace replace-session)
+
+(use controller/session/start/gone-session end-gone-session
+                                           read-ended-session)
+
 (use controller/session/start/session-start missing-start-command)
 
 (use controller/session/start/start-failure failure-notice
@@ -21,7 +24,9 @@
 (use controller/session/step/session-step missing-turn
                                           start-kind)
 
-(use controller/session/turn/session-turn session-turn)
+(use controller/session/turn/session-turn claimed-turn
+                                          session-turn)
+
 (use controller/worker/claim/ended-claim claim-ended)
 (use controller/log/item/turn-log print-turn)
 
@@ -51,7 +56,7 @@
 
 (defn report-started (route missing started unsent)
   (let (turn (:turn (:record missing)))
-    (match (replaced-session missing)
+    (match (replaced-session route missing)
       ((some old)
        (notify-manager route turn
                        (replaced-notice turn (ref old) (ref started))
@@ -64,14 +69,14 @@
                                                       (:session turn))))))))
 
 (type replaced-session
-  (fn ((ref missing-turn))
+  (fn ((ref session-route) (ref missing-turn))
     (option string)))
 
-(defn replaced-session (missing)
+(defn replaced-session (route missing)
   (let (turn (:turn (:record missing)))
     (match (:start-kind missing)
       (start-kind/replace (some (clone (:session turn))))
-      (start-kind/claim (clone (:ended-session turn)))
+      (start-kind/claim (read-ended-session route turn))
       (start-kind/review none))))
 
 (type start-line
@@ -91,29 +96,32 @@
 (defn start-missing (route missing)
   (let (turn (:turn (:record missing)))
     (match (:start-kind missing)
-      (start-kind/replace (replace-and-start route missing))
+      (start-kind/replace (end-and-claim route missing turn))
       (start-kind/review (started-session route missing turn))
-      (start-kind/claim (claim-and-start route missing)))))
+      (start-kind/claim (claim-and-start route missing turn)))))
 
-(type replace-and-start
-  (fn ((ref session-route) (ref missing-turn))
+(type end-and-claim
+  (fn ((ref session-route)
+       (ref missing-turn)
+       (ref session-turn))
     (result string start-failure)))
 
-(defn replace-and-start (route missing)
-  (let-try (fresh (replace-session route (:turn (:record missing))))
-    (started-session route missing (ref fresh))))
+(defn end-and-claim (route missing turn)
+  (let-try (_ (end-gone-session route turn))
+    (claim-and-start route missing (ref (claimed-turn turn)))))
 
 (type claim-and-start
-  (fn ((ref session-route) (ref missing-turn))
+  (fn ((ref session-route)
+       (ref missing-turn)
+       (ref session-turn))
     (result string start-failure)))
 
-(defn claim-and-start (route missing)
-  (let (turn (:turn (:record missing)))
-    (let-try (_ (map-err (claim-ended (:rmap route)
-                                      (as-str (:repo route))
-                                      turn)
-                         (fn (cause) (start-failure/claim cause))))
-      (started-session route missing turn))))
+(defn claim-and-start (route missing turn)
+  (let-try (_ (map-err (claim-ended (:rmap route)
+                                    (as-str (:repo route))
+                                    turn)
+                       (fn (cause) (start-failure/claim cause))))
+    (started-session route missing turn)))
 
 (type started-session
   (fn ((ref session-route)
