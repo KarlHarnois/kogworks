@@ -10,22 +10,28 @@
                                            carry-outcome)
 
 (use controller/item/detail/item-detail item-detail)
-(use controller/review/review-mode review-mode)
-(use controller/review/review start-review)
 (use controller/review/review-detail read-review-detail)
+(use controller/review/review-mode review-mode)
 
-(use controller/review/reviewer/reviewer-seat design-seat
-                                              reviewer-seat)
+(use controller/review/review-launch launch-on-branch
+                                     launch-on-checkout
+                                     review-start)
 
-(use controller/review/review-gate check-review-gate
-                                   review-gate)
+(use controller/review/gate/review-gate check-review-gate
+                                        closed-notice
+                                        review-gate)
 
+(use controller/review/gate/closed-pr-notice tell-closed-pr)
 (use controller/rmap/controller-actions item-action)
+
+(use controller/worker/revived revived revived-map
+                               unrevived)
+
 (use controller/failure/waiting-failures no-waiting)
 
 (use controller/pass/context/action-route action-route
-                                          route-failure
-                                          route-manager)
+                                          hand-back-route-for
+                                          route-failure)
 
 (use controller/pass/action-progress ->action-progress
                                      action-progress
@@ -33,18 +39,11 @@
                                      held-progress
                                      pass-outcome)
 
-(use controller/review/review-progress review-report)
-
-(export carry-or-review gated-review-report review-start)
-
-(defenum review-start
-  (review item-detail)
-  (verify item-detail)
-  (design item-detail))
+(export carry-or-review gated-review-report)
 
 (type carry-or-review
   (fn ((ref action-route) (ref item-action))
-    (result action-progress failure-report)))
+    (revived (result action-progress failure-report))))
 
 (defn carry-or-review (route action)
   (match (read-review-detail (:rmap (:settings (:context route)))
@@ -52,44 +51,58 @@
                              review-mode/review
                              (:item action))
     ((ok detail) (carry-or-review-detail route action detail))
-    ((err failure) (err (route-failure route failure)))))
+    ((err failure)
+     (unrevived (err (route-failure route failure))))))
 
 (type gated-review-report
   (fn ((ref action-route) (ref item-action) review-start)
-    (result action-progress failure-report)))
+    (revived (result action-progress failure-report))))
 
 (defn gated-review-report (route action start)
-  (match (check-review-gate (:rmap (:settings (:context route)))
-                            (as-str (:repo (:context route)))
-                            (:runner (:config (:context route)))
-                            (:merge-wait (:settings (:context route)))
-                            (:item action))
+  (revived-map (check-review-gate (:rmap (:settings (:context route)))
+                                  (as-str (:repo (:context route)))
+                                  (ref (hand-back-route-for route))
+                                  (:merge-wait (:settings (:context route)))
+                                  (:item action))
+               (fn (gated) (gated-report route action start gated))))
+
+(defn gated-report (route action start gated)
+  (match gated
     ((ok gated)
      (gated-review-progress route action start gated))
     ((err failure) (err (route-failure route failure)))))
 
 (type carry-or-review-detail
   (fn ((ref action-route) (ref item-action) item-detail)
-    (result action-progress failure-report)))
+    (revived (result action-progress failure-report))))
 
 (defn carry-or-review-detail (route action detail)
   (match (carry-approval (:rmap (:settings (:context route)))
                          (as-str (:repo (:context route)))
                          (:item action)
                          (ref detail))
-    (carry-outcome/carried (ok (carried-progress)))
+    (carry-outcome/carried (unrevived (ok (carried-progress))))
     (carry-outcome/not-carried (gated-review-report
                                  route action
                                  (review-start/review detail)))))
 
 (defn gated-review-progress (route action start gated)
   (match (:gate gated)
-    (review-gate/open (start-gated-review route action start))
+    (review-gate/open (launch-on-branch route action start))
+    ((review-gate/merged checkout)
+     (launch-on-checkout route action start (clone checkout)))
+    ((review-gate/closed notice)
+     (ok (held-progress (closed-line route notice (:target gated)))))
     ((review-gate/conflicted resolution)
      (ok (conflict-progress (:item action)
                             (:target gated)
                             resolution)))
     (review-gate/pending (ok (held-progress last-line/silent)))))
+
+(defn closed-line (route notice target)
+  (match notice
+    (closed-notice/due (tell-closed-pr (:context route) target))
+    (closed-notice/sent last-line/silent)))
 
 (defn conflict-progress (item target resolution)
   (->action-progress :outcome pass-outcome/held
@@ -99,34 +112,3 @@
                      :held-failures (no-waiting)
                      :last-line last-line/silent
                      :start-notes (vec)))
-
-(defn start-gated-review (route action start)
-  (seat-review-report route action
-                      (start-seat (:config (:context route)) start)
-                      (start-detail start)))
-
-(defn start-seat (config start)
-  (match start
-    ((review-start/review _)
-     (reviewer-seat config review-mode/review))
-    ((review-start/verify _)
-     (reviewer-seat config review-mode/verify))
-    ((review-start/design _) (design-seat config))))
-
-(defn start-detail (start)
-  (match start
-    ((review-start/review detail) detail)
-    ((review-start/verify detail) detail)
-    ((review-start/design detail) detail)))
-
-(defn seat-review-report (route action seat detail)
-  (review-report (route-manager route)
-                 action
-                 (start-review (:files (:settings (:context route)))
-                               (:rmap (:settings (:context route)))
-                               (as-str (:repo (:context route)))
-                               (:config (:context route))
-                               (:item action)
-                               (ref seat)
-                               (ref detail))
-                 (clone (:review-mode seat))))

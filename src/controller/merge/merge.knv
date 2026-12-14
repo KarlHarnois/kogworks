@@ -21,6 +21,12 @@
 (use controller/merge/check/merge-target-record merge-target)
 (use controller/merge/check/merge-target read-merge-target)
 (use controller/merge/merge-command-run run-rmap-merge-step)
+(use controller/rmap/program/rmap-access rmap-access)
+(use controller/failure/failure controller-error)
+(use controller/worker/hand-back-route hand-back-route)
+
+(use controller/worker/revived revived revived-map
+                               unrevived)
 
 (export ->merge-settings ->started-merge merge-settings
         start-merge started-merge)
@@ -29,33 +35,74 @@
   :outcome merge-outcome
   :target merge-target)
 
-(defn start-merge (rmap repo runner settings item)
+(type start-merge
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref hand-back-route)
+       (ref merge-settings)
+       (ref string))
+    (revived (result started-merge controller-error))))
+
+(defn start-merge (rmap repo route settings item)
+  (match (read-checked-target rmap repo item)
+    ((ok target)
+     (revived-map
+       (start-checked-merge rmap repo route settings item
+                            (ref target))
+       (fn (started)
+         (map-ok started
+           (fn (outcome)
+             (->started-merge :outcome outcome :target (clone target)))))))
+    ((err failure) (unrevived (err failure)))))
+
+(defn read-checked-target (rmap repo item)
   (let-try (target (read-merge-target rmap repo item)
             _ (check-merge-target item target))
-    (map-ok (start-checked-merge rmap repo runner settings item target)
-      (fn (outcome)
-        (->started-merge :outcome outcome :target (clone target))))))
+    (ok target)))
 
-(defn start-checked-merge (rmap repo runner settings item target)
+(type start-checked-merge
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref hand-back-route)
+       (ref merge-settings)
+       (ref string)
+       (ref merge-target))
+    (revived (result merge-outcome controller-error))))
+
+(defn start-checked-merge (rmap repo route settings item target)
   (match (:item-status target)
-    (merging (ok merge-outcome/waiting))
-    (_ (first-merge rmap repo runner settings item target))))
+    (merging (unrevived (ok merge-outcome/waiting)))
+    (_ (first-merge rmap repo route settings item target))))
 
-(defn first-merge (rmap repo runner settings item target)
+(defn first-merge (rmap repo route settings item target)
+  (match (read-preflight-state repo item target)
+    ((ok state)
+     (merge-in-state rmap repo route settings item target state))
+    ((err failure) (unrevived (err failure)))))
+
+(defn read-preflight-state (repo item target)
   (let-try (_ (before-change "merge" (preflight repo item))
             state (before-change "merge" (read-merge-state repo item target)))
-    (if (conflicting? state)
-      (map-ok (resolve-conflict rmap repo runner settings
-                                item target state)
-              (fn (back) (merge-outcome/conflicted back)))
-      (move-unless-checks-failed rmap repo runner item
-                                 target state))))
+    (ok state)))
 
-(defn move-unless-checks-failed (rmap repo runner item target state)
+(defn merge-in-state (rmap repo route settings item target state)
+  (if (conflicting? state)
+    (revived-map (resolve-conflict rmap repo route settings
+                                   item target
+                                   (ref state))
+                 (fn (resolved)
+                   (map-ok resolved
+                     (fn (back) (merge-outcome/conflicted back)))))
+    (move-unless-checks-failed rmap repo route item target
+                               state)))
+
+(defn move-unless-checks-failed (rmap repo route item target state)
   (if (empty? (failed-checks state))
-    (move-to-merging rmap repo item)
-    (map-ok (send-checks-back rmap repo runner item target state)
-      (fn (back) (merge-outcome/checks-failed back)))))
+    (unrevived (move-to-merging rmap repo item))
+    (revived-map (send-checks-back rmap repo route item target (ref state))
+      (fn (sent)
+        (map-ok sent
+          (fn (back) (merge-outcome/checks-failed back)))))))
 
 (defn move-to-merging (rmap repo item)
   (map-ok (advance-item rmap repo item)

@@ -1,0 +1,93 @@
+(module
+  "Sends the notices that a controller pass owes: item notices, except the waiting notice of a send-fixes action already handed over, and unknown controller actions to the manager, and due deliveries.")
+
+(use controller/pass/context/pass-context pass-context
+                                          pass-remote)
+
+(use controller/failure/failure-report failure-report)
+(use controller/rmap/next-line next-line)
+(use controller/session/step/handed-over without-handed-over)
+(use controller/session/checked-sessions checked-sessions)
+
+(use controller/manager/delivery/due-delivery ->delivery-clock
+                                              due-deliveries)
+
+(use controller/manager/delivery/delivery-send ->delivery-route
+                                               deliver-notices)
+
+(use controller/log/log-mark last-line later-line)
+(use controller/manager/manager-report report-to-manager)
+(use controller/merge/merge-time read-clock)
+(use controller/manager/notice/notice-plan ->notice-clock)
+(use controller/manager/unknown-action unknown-actions)
+
+(use controller/manager/unknown-action-send ->unknown-action-route
+                                            notify-unknown-actions)
+
+(use controller/manager/notice/notice-delivery ->notice-route
+                                               notice-route
+                                               send-notices)
+
+(export send-pass-notices)
+
+(type send-pass-notices
+  (fn ((ref pass-context)
+       (ref (vec next-line))
+       (ref checked-sessions))
+    (result last-line failure-report)))
+
+(defn send-pass-notices (context lines checked)
+  (let (config (:config context)
+        waiting (without-handed-over lines
+                                     (ref (:watched (:watch checked)))))
+    (let-try (now (map-err (read-clock)
+                    (fn (failure) (report-to-manager config failure)))
+              sent (map-err (send-notices (ref (notice-route-of context now))
+                                          (ref waiting))
+                            (fn (failure) (report-to-manager config failure))))
+      (ok (-> sent
+              (later-line (deliver-due-notices context lines now))
+              (later-line (notify-unknown context lines)))))))
+
+(type deliver-due-notices
+  (fn ((ref pass-context)
+       (ref (vec next-line))
+       int)
+    last-line))
+
+(defn deliver-due-notices (context lines now)
+  (deliver-notices (->delivery-route :repo (clone (:repo context))
+                                     :rmap (clone (:rmap (:settings context)))
+                                     :runner (:runner (:config context))
+                                     :remote (pass-remote context))
+                   (due-deliveries lines
+                                   (->delivery-clock :now now
+                                                     :stall (:stall-seconds (:settings
+                                                                              context))))))
+
+(type notify-unknown
+  (fn ((ref pass-context)
+       (ref (vec next-line)))
+    last-line))
+
+(defn notify-unknown (context lines)
+  (notify-unknown-actions (->unknown-action-route
+                            :repo (clone (:repo context))
+                            :rmap (clone (:rmap (:settings context)))
+                            :manager (clone (:manager (:config context)))
+                            :runner (:runner (:config context))
+                            :remote (pass-remote context))
+                          (unknown-actions lines)))
+
+(type notice-route-of
+  (fn ((ref pass-context) int) notice-route))
+
+(defn notice-route-of (context now)
+  (->notice-route :repo (clone (:repo context))
+                  :rmap (clone (:rmap (:settings context)))
+                  :manager (clone (:manager (:config context)))
+                  :runner (:runner (:config context))
+                  :remote (pass-remote context)
+                  :clock (->notice-clock :now now
+                                         :stall (:stall-seconds (:settings
+                                                                  context)))))

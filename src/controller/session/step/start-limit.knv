@@ -1,35 +1,118 @@
 (module
-  "Starts a session that the runner does not list on its turn, until it reaches the start limit.")
+  "Starts a session that the runner does not list on its turn, tries again on the start schedule until it gives up, and keeps the count under the turn that rmap names once a replacement renames the session.")
 
 (use controller/session/step/session-step ->missing-turn
+                                          missing-turn
                                           session-step
                                           start-kind)
 
-(use controller/session/step/watched-session start-standing
+(use controller/session/step/start-schedule max-retries
+                                            retry-verdict
+                                            retry-verdict-of)
+
+(use controller/session/turn/session-turn successor-turn)
+
+(use controller/session/step/watched-session ->start-retries
+                                             start-retries
+                                             start-standing
                                              watched-session)
 
-(export max-starts start-step)
+(export max-starts start-attempt start-attempt-of start-due?
+        start-step successor-record with-starts-cleared)
 
-(def max-starts 2)
+(def max-starts (inc max-retries))
+
+(defenum start-attempt
+  (attempt watched-session)
+  (hold watched-session)
+  (stop watched-session))
 
 (type start-step
-  (fn (watched-session start-kind) session-step))
-
-(defn start-step (record kind)
-  (match (:starts record)
-    ((started count)
-     (start-or-give-up (clone record) kind count))
-    (given-up (session-step/keep (clone record)))))
-
-(type start-or-give-up
   (fn (watched-session start-kind int) session-step))
 
-(defn start-or-give-up (record kind count)
-  (if (< count max-starts)
-    (session-step/start (->missing-turn :record (assoc record
-                                                       :starts (start-standing/started
-                                                                 (inc count)))
-                                        :start-kind kind))
-    (session-step/give-up-start (->missing-turn :record (assoc record
-                                                               :starts start-standing/given-up)
-                                                :start-kind kind))))
+(defn start-step (record kind now)
+  (match (start-attempt-of record now)
+    ((attempt tried)
+     (session-step/start (->missing-turn :record tried :start-kind kind)))
+    ((hold kept) (session-step/keep kept))
+    ((stop stopped)
+     (session-step/give-up-start (->missing-turn :record stopped
+                                                 :start-kind kind)))))
+
+(type start-attempt-of
+  (fn (watched-session int) start-attempt))
+
+(defn start-attempt-of (record now)
+  (match (:starts record)
+    (unstarted (attempt-with (clone record)
+                             (->start-retries :first-try now :retries 0)))
+    ((retrying retries)
+     (retry-attempt (clone record) (clone retries) now))
+    (given-up (start-attempt/hold (clone record)))))
+
+(type start-due?
+  (fn ((ref watched-session) int) bool))
+
+(defn start-due? (record now)
+  (match (:starts record)
+    ((retrying retries) (acts? (verdict-at retries now)))
+    (_ false)))
+
+(defn with-starts-cleared (record)
+  (assoc record :starts start-standing/unstarted))
+
+(type successor-record
+  (fn ((ref session-step))
+    (option watched-session)))
+
+(defn successor-record (step)
+  (match step
+    ((start missing) (replaced-record missing))
+    (_ none)))
+
+(type retry-attempt
+  (fn (watched-session start-retries int) start-attempt))
+
+(defn retry-attempt (record retries now)
+  (match (verdict-at retries now)
+    (retry (attempt-with record
+                         (assoc retries :retries (inc (:retries retries)))))
+    (wait (start-attempt/hold record))
+    (give-up (start-attempt/stop (assoc record
+                                        :starts start-standing/given-up)))))
+
+(type attempt-with
+  (fn (watched-session start-retries) start-attempt))
+
+(defn attempt-with (record retries)
+  (start-attempt/attempt (assoc record
+                                :starts (start-standing/retrying retries))))
+
+(type verdict-at
+  (fn ((ref start-retries) int) retry-verdict))
+
+(defn verdict-at (retries now)
+  (retry-verdict-of (:retries retries)
+                    (- now (:first-try retries))))
+
+(defn acts? (verdict)
+  (match verdict (wait false) (_ true)))
+
+(type replaced-record
+  (fn ((ref missing-turn))
+    (option watched-session)))
+
+(defn replaced-record (missing)
+  (match (:start-kind missing)
+    (start-kind/replace (renamed-record (ref (:record missing))))
+    (_ none)))
+
+(type renamed-record
+  (fn ((ref watched-session))
+    (option watched-session)))
+
+(defn renamed-record (record)
+  (let (successor (successor-turn (:turn record)))
+    (if (= successor (:turn record))
+      none
+      (some (assoc (clone record) :turn successor :unsent (vec))))))

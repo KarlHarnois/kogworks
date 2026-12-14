@@ -1,0 +1,129 @@
+(module
+  "Takes the steps of one controller pass in order: the item list, merges, rmap next, sessions, notices, then actions, settling the failures of each part against the merge failure limit.")
+
+(use controller/pass/action-progress after-held
+                                     items-output)
+
+(use controller/pass/context/action-route pass-route)
+(use controller/session/checked-sessions checked-sessions)
+(use controller/pass/context/pass-context pass-context)
+
+(use controller/failure/failure-settling halted-on
+                                         settle-failures)
+
+(use controller/merge/pass/merge-pass merge-pass)
+(use controller/merge/merge-refusal lines-unless-refused)
+(use controller/pass/step/pass-actions take-pass-actions)
+(use controller/pass/pass-failures waiting->failures)
+
+(use controller/pass/pass-halt ->pass-carry pass-carry
+                               restarted-carry)
+
+(use controller/pass/step/pass-list list-step
+                                    with-logged-rows)
+
+(use controller/pass/step/pass-merges carry-after-merges
+                                      merge-step)
+
+(use controller/pass/step/pass-notices send-pass-notices)
+
+(use controller/pass/pass-result ->passed halted-pass
+                                 pass-break pass-progress
+                                 pass-progress-of passed
+                                 report->stop)
+
+(use controller/pass/pass-signal checked-step)
+(use controller/rmap/next-line next-line)
+(use controller/run/run-state run-state state-carry)
+(use controller/pass/step/pass-sessions watch-sessions)
+(use controller/rmap/rmap-poll poll-next)
+
+(export run-pass-steps)
+
+(type run-pass-steps
+  (fn ((ref pass-context) (ref run-state))
+    (result passed halted-pass)))
+
+(defn run-pass-steps (context state)
+  (let-try (listed (halted-on context state (list-step context state)))
+    (run-merge-steps context
+                     (ref (with-logged-rows state (ref listed)))
+                     (ref (:items listed)))))
+
+(defn run-merge-steps (context state items)
+  (let-try (merged (halted-on context state
+                              (merge-step context (state-carry state) items)))
+    (let (carry (carry-after-merges state merged))
+      (let-try (merge-state (settle-failures context state
+                                             (clone (:failures merged))
+                                             (clone carry)))
+        (run-pass-after-merges context
+                               (assoc merge-state :watch (clone (:watch carry)))
+                               merged carry)))))
+
+(type run-pass-after-merges
+  (fn ((ref pass-context) run-state (ref merge-pass) pass-carry)
+    (result passed halted-pass)))
+
+(defn run-pass-after-merges (context state merged carry)
+  (let-try (progress (halted-on
+                       context
+                       (ref state)
+                       (steps-after-merges context (ref state) merged carry))
+            next (settle-failures context
+                                  (ref state)
+                                  (waiting->failures (:held-failures progress))
+                                  (->pass-carry :watch (clone (:watch progress))
+                                                :items (clone (:items
+                                                                progress)))))
+    (ok (->passed :progress progress :state next))))
+
+(type steps-after-merges
+  (fn ((ref pass-context)
+       (ref run-state)
+       (ref merge-pass)
+       pass-carry)
+    (result pass-progress pass-break)))
+
+(defn steps-after-merges (context state merged carry)
+  (let (config (:config context))
+    (let-try (polled (checked-step config
+                                   (poll-next (:rmap (:settings context))
+                                              (as-str (:repo context))
+                                              config)
+                                   carry)
+              lines (lines-unless-refused polled (:refused merged) (ref carry))
+              checked (checked-step
+                        config
+                        (watch-sessions context (:watch state) (ref lines))
+                        carry))
+      (steps-after-sessions context lines merged
+                            (assoc carry :watch (clone (:watch checked)))
+                            checked))))
+
+(type steps-after-sessions
+  (fn ((ref pass-context)
+       (ref (vec next-line))
+       (ref merge-pass)
+       pass-carry checked-sessions)
+    (result pass-progress pass-break)))
+
+(defn steps-after-sessions (context lines merged carry checked)
+  (let (earlier (items-output (clone (:items carry))))
+    (let-try (notice-line (map-err
+                            (send-pass-notices context lines (ref checked))
+                            (fn (report)
+                              (pass-break/stopped (report->stop report)
+                                                  (clone carry))))
+              taken (ok (take-pass-actions (pass-route context (ref checked))
+                                           lines
+                                           (clone (:skip-ids merged))))
+              acted (ok (restarted-carry (clone carry)
+                                         (ref (:restarted taken))))
+              actions (map-err (clone (:value taken))
+                        (fn (stop)
+                          (pass-break/stopped stop (clone acted)))))
+      (ok (pass-progress-of (after-held (ref earlier) actions)
+                            (clone (:watch acted))
+                            (clone (:last-line checked))
+                            notice-line)))))

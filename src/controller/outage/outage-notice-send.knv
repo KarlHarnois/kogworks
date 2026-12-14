@@ -1,0 +1,138 @@
+(module
+  "Tells the manager once per outage of each action that GitHub has failed for longer than the network patience, records each notice with rmap item notify under the github-outage kind of its action, and prints its outcome.")
+
+(use controller/failure/failure-report manager-contact)
+(use controller/item/notice-kind notice-kind->text)
+
+(use controller/log/item/item-printer print-delivery
+                                      print-untitled-delivery)
+
+(use controller/log/log-mark last-line later-line)
+
+(use controller/manager/notice/notice-send ->item-notice
+                                           item-notice
+                                           notice-route
+                                           send-item-notice)
+
+(use controller/merge/merge-commands show-command)
+
+(use controller/outage/lasting-outage lasting-outage
+                                      lasting-outage->notice
+                                      lasting-outage-item
+                                      lasting-outage-notice-kind
+                                      outage-notice-due?)
+
+(use controller/outage/outage-notice-lines told-sub-lines
+                                           unread-sub-lines)
+
+(use controller/outage/outage-notice-record outage-notice-record
+                                            text->outage-notice-record)
+
+(use controller/rmap/program/rmap-access run-rmap)
+(use controller/rmap/program/rmap-failure rmap-failure->text)
+
+(export tell-lasting-outages)
+
+(defstruct outage-notice
+  :route notice-route
+  :contact manager-contact)
+
+(type tell-lasting-outages
+  (fn ((ref notice-route)
+       (ref (option manager-contact))
+       (ref (vec lasting-outage)))
+    last-line))
+
+(defn tell-lasting-outages (route manager lasting)
+  (match manager
+    ((some contact)
+     (tell-each (ref (->outage-notice :route (clone route)
+                                      :contact (clone contact)))
+                lasting))
+    (none last-line/silent)))
+
+(type tell-each
+  (fn ((ref outage-notice)
+       (ref (vec lasting-outage)))
+    last-line))
+
+(defn tell-each (notice lasting)
+  (reduce lasting last-line/silent
+    (fn (mark outage)
+      (later-line mark (tell-if-due notice outage)))))
+
+(type tell-if-due
+  (fn ((ref outage-notice) (ref lasting-outage))
+    last-line))
+
+(defn tell-if-due (notice lasting)
+  (match (read-record (:route notice) lasting)
+    ((ok record)
+     (tell-if-unrecorded notice lasting (ref record)))
+    ((err reason) (print-unread notice lasting reason))))
+
+(type tell-if-unrecorded
+  (fn ((ref outage-notice)
+       (ref lasting-outage)
+       (ref outage-notice-record))
+    last-line))
+
+(defn tell-if-unrecorded (notice lasting record)
+  (if (outage-notice-due? lasting (ref (:notice record)))
+    (tell-manager notice lasting record)
+    last-line/silent))
+
+(type read-record
+  (fn ((ref notice-route) (ref lasting-outage))
+    (result outage-notice-record string)))
+
+(defn read-record (route lasting)
+  (match (run-rmap (:rmap route)
+                   (as-str (:repo route))
+                   (ref (show-command (lasting-outage-item lasting))))
+    ((ok text)
+     (text->outage-notice-record text
+                                 (ref (lasting-outage-notice-kind lasting))))
+    ((err failure) (err (rmap-failure->text (ref failure))))))
+
+(type tell-manager
+  (fn ((ref outage-notice)
+       (ref lasting-outage)
+       (ref outage-notice-record))
+    last-line))
+
+(defn tell-manager (notice lasting record)
+  (let (route (:route notice)
+        contact (:contact notice)
+        outcome (send-item-notice (ref (outage-item-notice notice lasting))))
+    (print-delivery (ref (:remote route))
+                    (lasting-outage-item lasting)
+                    (clone (:title record))
+                    (told-sub-lines lasting
+                                    (as-str (:session contact))
+                                    (ref outcome)))))
+
+(type outage-item-notice
+  (fn ((ref outage-notice) (ref lasting-outage))
+    item-notice))
+
+(defn outage-item-notice (notice lasting)
+  (let (route (:route notice)
+        contact (:contact notice))
+    (->item-notice :repo (clone (:repo route))
+                   :rmap (clone (:rmap route))
+                   :runner (:runner contact)
+                   :manager (clone (:session contact))
+                   :item (lasting-outage-item lasting)
+                   :kind (notice-kind->text (lasting-outage-notice-kind
+                                              lasting))
+                   :message (lasting-outage->notice lasting))))
+
+(type print-unread
+  (fn ((ref outage-notice) (ref lasting-outage) string)
+    last-line))
+
+(defn print-unread (notice lasting reason)
+  (print-untitled-delivery (ref (:remote (:route notice)))
+                           (lasting-outage-item lasting)
+                           (unread-sub-lines lasting reason)))

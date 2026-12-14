@@ -1,0 +1,87 @@
+(module
+  "Fetches the head and the merge commit of a merged pull request from GitHub, so a reviewer starts on the merged head and diffs it against the base just before the merge.")
+
+(use controller/failure/action-failure ->action-failure
+                                       command-effect)
+
+(use controller/failure/failure controller-error)
+(use controller/failure/merge-failure invalid-output)
+
+(use controller/outage/github-command execute-github
+                                      github-failure)
+
+(use controller/outage/outage-failure before-change
+                                      lasting-failure)
+
+(use controller/process/command ->command)
+(use controller/process/outcome command-detail successful?)
+(use controller/process execute)
+(use controller/review/gate/merge-commit text->merge-commit)
+
+(use controller/review/gate/merged-head merged-review-checkout
+                                        pull-head-ref
+                                        pull-merge-ref)
+
+(use controller/review/gate/review-checkout review-checkout)
+
+(export fetch-merged-checkout)
+
+(type fetch-merged-checkout
+  (fn ((ref str) (ref string) (ref string))
+    (result review-checkout controller-error)))
+
+(defn fetch-merged-checkout (repo item pull-request)
+  (let-try (merge-commit (before-change
+                           "review"
+                           (read-merge-commit repo item pull-request))
+            _ (fetch-pull-refs repo item pull-request merge-commit))
+    (ok (merged-review-checkout pull-request))))
+
+(defn read-merge-commit (repo item pull-request)
+  (let (command (->command
+                  :program (str "gh")
+                  :args (vec (str "pr")
+                             (str "view")
+                             (clone pull-request)
+                             (str "--json")
+                             (str "mergeCommit"))
+                  :label (str "gh pr view " pull-request " --json mergeCommit"))
+        outcome (execute-github repo command))
+    (if (successful? outcome)
+      (map-err (text->merge-commit (:stdout outcome))
+        (fn (reason)
+          (lasting-failure (invalid-output item
+                                           (ref (:label command))
+                                           (str "invalid merge commit JSON")
+                                           reason))))
+      (err (github-failure item command outcome)))))
+
+(defn fetch-pull-refs (repo item pull-request merge-commit)
+  (let (head-refspec (str "+refs/"
+                          (pull-head-ref pull-request)
+                          ":refs/remotes/origin/"
+                          (pull-head-ref pull-request))
+        merge-refspec (str "+" merge-commit
+                           ":refs/remotes/origin/"
+                           (pull-merge-ref pull-request))
+        label (str "git fetch origin " head-refspec " " merge-refspec)
+        command (->command :program (str "git")
+                           :args (vec (str "fetch")
+                                      (str "origin")
+                                      head-refspec
+                                      merge-refspec)
+                           :label label)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (ok (do))
+      (err (fetch-failure item command outcome)))))
+
+(defn fetch-failure (item command outcome)
+  (controller-error/command-failed (->action-failure
+                                     :effect command-effect/no-ledger-change
+                                     :action (str "review")
+                                     :item (some (clone item))
+                                     :command (clone (:label command))
+                                     :code (:code outcome)
+                                     :detail (command-detail outcome)
+                                     :rmap-error none)))

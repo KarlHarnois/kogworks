@@ -1,7 +1,11 @@
 (module
-  "Restarts a session that exited or stopped on its turn, until it reaches the restart limit.")
+  "Restarts a session that exited or stopped on its turn, until its restarts in this run reach the restart limit.")
 
 (use controller/runner/runner session-state)
+
+(use controller/session/step/restart-tally restart-tally
+                                           restarts-of
+                                           with-restarts)
 
 (use controller/session/step/session-step ->stuck-turn
                                           give-up-cause
@@ -10,24 +14,53 @@
 (use controller/session/step/watched-session restart-standing
                                              watched-session)
 
-(export max-restarts restart-step)
+(export counted-restarts max-restarts restart-left?
+        restart-step)
 
 (def max-restarts 2)
 
 (type restart-step
-  (fn (watched-session session-state) session-step))
+  (fn (watched-session session-state (ref restart-tally))
+    session-step))
 
-(defn restart-step (record state)
-  (let (awake (assoc record :idle-since none))
+(defn restart-step (record state delivered)
+  (let (earlier (restarts-of delivered
+                             (as-str (:session (:turn record))))
+        awake (assoc record :idle-since none))
     (match (:standing awake)
-      ((restarted count) (restart-or-give-up awake state count))
+      ((restarted count)
+       (restart-or-give-up awake state count earlier))
       (given-up (session-step/keep awake)))))
 
-(type restart-or-give-up
-  (fn (watched-session session-state int) session-step))
+(type restart-left?
+  (fn ((ref restart-tally) (ref str))
+    bool))
 
-(defn restart-or-give-up (record state count)
-  (if (< count max-restarts)
+(defn restart-left? (counted session)
+  (< (restarts-of counted session) max-restarts))
+
+(type counted-restarts
+  (fn ((ref (vec watched-session))
+       (ref restart-tally))
+    restart-tally))
+
+(defn counted-restarts (watched delivered)
+  (reduce watched (clone delivered)
+    (fn (tally record)
+      (with-restarts tally
+                     (as-str (:session (:turn record)))
+                     (standing-restarts (:standing record))))))
+
+(defn standing-restarts (standing)
+  (match standing
+    ((restarted count) count)
+    (given-up max-restarts)))
+
+(type restart-or-give-up
+  (fn (watched-session session-state int int) session-step))
+
+(defn restart-or-give-up (record state count earlier)
+  (if (< (+ count earlier) max-restarts)
     (session-step/restart (->stuck-turn :record (assoc record
                                                        :standing (restart-standing/restarted
                                                                    (inc count)))

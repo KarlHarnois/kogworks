@@ -1,3 +1,4 @@
+(use support/runner/listed-workers write-listed-worker)
 (use support/brief-reminder with-reminder)
 (use support/recorded-commands records-command?)
 
@@ -8,6 +9,7 @@
 (use support/factories/rmap-items a-session-document
                                   an-item-document
                                   an-item-show-document
+                                  criterion-verdict-documents
                                   item-show->json ready-item
                                   ready-list->json)
 
@@ -60,6 +62,8 @@
 (def review-item (str "rm-0009"))
 
 (def review-session (str "review-rm-0009-abcdef0"))
+
+(def verify-session (str "verify-rm-0009-abcdef0"))
 
 (def substituted-criterion
   (str "Every placeholder, including the reviewer's fake-manager, "
@@ -146,6 +150,11 @@
                                                        (rmap-value/text (str "review-rm-0001")))
                                          (added-change "session_kind"
                                                        (rmap-value/text (str "review"))))))))
+
+(defn setup-listing-worker (name settings)
+  (let-try (root (setup name settings)
+            _ (write-listed-worker root "build-rm-0002"))
+    (ok root)))
 
 (defn setup (name settings)
   (let (root (str "target/knave/controller-tests/" name))
@@ -251,30 +260,33 @@
                               (str "the brief names the head"))))
 
 (defn review-item-json-with (criteria)
-  (item-show->json (assoc (an-item-show-document)
-                          :item (assoc (an-item-document)
-                                       :id (clone review-item)
-                                       :title (str "Print the stop summary")
-                                       :kind (str "build")
-                                       :status (str "in_review")
-                                       :criteria criteria
-                                       :session (some (assoc (a-session-document)
-                                                             :name (clone review-branch)
-                                                             :branch (clone review-branch)
-                                                             :kind (str
-                                                                     "work"))))
-                          :pull-request (some (assoc (a-pull-request-document)
-                                                     :number 12
-                                                     :head (clone review-head)
-                                                     :approved false
-                                                     :approval-head (clone review-head)
-                                                     :reviews (vec))))))
+  (item-show->json
+    (assoc (an-item-show-document)
+           :item (assoc (an-item-document)
+                        :id (clone review-item)
+                        :title (str "Print the stop summary")
+                        :kind (str "build")
+                        :status (str "in_review")
+                        :criteria (clone criteria)
+                        :session (some (assoc (a-session-document)
+                                              :name (clone review-branch)
+                                              :branch (clone review-branch)
+                                              :kind (str "work"))))
+           :criterion-verdicts (criterion-verdict-documents criteria 41)
+           :pull-request (some (assoc (a-pull-request-document)
+                                      :number 12
+                                      :head (clone review-head)
+                                      :approved false
+                                      :approval-head (clone review-head)
+                                      :reviews (vec))))))
 
-(defn review-prompt ()
+(defn review-prompt () (reviewer-prompt review-session))
+
+(defn reviewer-prompt (session)
   (str "item=" review-item " roadmap=fake-roadmap "
-       "session=" review-session " pr=12 head=" review-head
-       " criteria=(1) the controller starts one reviewer; "
-       "(2) the brief names the head base=main "
+       "session=" session " pr=12 head=" review-head
+       " criteria=criterion 41: the controller starts one reviewer; "
+       "criterion 42: the brief names the head base=main "
        "manager=fake-manager "
        "message-manager=ringleader send fake-manager\n"))
 
@@ -300,26 +312,30 @@
                          ": `ringleader new --name "
                          review-session " --repo " repo
                          " --agent fake-reviewer-agent"
-                         " --base-branch " review-branch
+                         " --base-branch origin/"
+                         review-branch
                          " --prompt <filled brief>` "
                          "exited 4: cannot start session"))
          "rmap item show " review-item " --json\n"
          (next-line (str "fake-roadmap")))))
 
 (defn review-sequence (root)
-  (str (review-preface) (reviewer-start-line root)))
+  (str (review-preface)
+       (reviewer-start-line root review-session)))
 
 (defn verify-sequence (root)
-  (str (review-preface)
-       (reviewer-start-line root)
+  (str (reviewer-preface verify-session)
+       (reviewer-start-line root verify-session)
        "rmap item show " review-item " --json\n"))
 
-(defn review-preface ()
+(defn review-preface () (reviewer-preface review-session))
+
+(defn reviewer-preface (session)
   (str (next-line (str "fake-roadmap"))
        (show-line)
        (review-gate-lines)
        "rmap review start " review-item " --session "
-       review-session " --kind behavior\n"))
+       session " --kind behavior\n"))
 
 (defn missing-detail-sequence ()
   (str (next-line (str "fake-roadmap"))
@@ -399,7 +415,7 @@
        (review-gate-lines)
        "rmap review start " review-item " --session "
        review-session " --kind behavior\n"
-       (reviewer-start-line root)))
+       (reviewer-start-line root review-session)))
 
 (defn review-gate-lines ()
   (str (show-line)
@@ -409,11 +425,11 @@
 (defn show-line ()
   (str "rmap item show " review-item " --json\n"))
 
-(defn reviewer-start-line (root)
+(defn reviewer-start-line (root session)
   (let (repo (absolute-repo-of root))
-    (str "ringleader new --name " review-session " --repo "
-         repo " --agent fake-reviewer-agent"
-         " --base-branch " review-branch
+    (str "ringleader new --name " session " --repo " repo
+         " --agent fake-reviewer-agent"
+         " --base-branch origin/" review-branch
          " --prompt <filled>\n")))
 
 (defn absolute-repo-of (root)
@@ -701,9 +717,20 @@
       (assert (= (exit-code output) 0))
       (assert (= (sequence-text root) (verify-sequence root)))
       (assert (= (prompt-text root)
-                 (str (verify-stress) (review-prompt))))
+                 (str (verify-stress) (reviewer-prompt verify-session))))
       (assert (not (brief-store-written? root)))
       (assert (not (starts-a-design-reviewer? root))))))
+
+(deftest starts-a-verify-next-to-the-ended-reviewer-of-the-head
+  (let (root (unwrap-ok (setup "verify-next-to-reviewer"
+                               (review-settings (next-with "verify"
+                                                           review-item)))))
+    (unwrap-ok (write-text (as-str (str root "/existing-sessions"))
+                           (as-str (str review-session "\n"))))
+    (let (output (unwrap-ok (run root (vec (str "--once")))))
+      (assert (= (exit-code output) 0))
+      (assert (= (sequence-text root) (verify-sequence root)))
+      (assert (not (contains? (stderr-text output) "already exists"))))))
 
 (deftest stops-when-the-review-is-refused
   (let (root (unwrap-ok
@@ -787,10 +814,10 @@
                                      "rmap item claim"))))))
 
 (deftest notifies-the-manager-once-for-each-waiting-action
-  (let (root (unwrap-ok (setup "notice-once"
-                               (assoc (default-settings (waiting-next)
-                                                        (empty-ready))
-                                      :stop-after 3))))
+  (let (root (unwrap-ok (setup-listing-worker "notice-once"
+                                              (assoc (default-settings (waiting-next)
+                                                                       (empty-ready))
+                                                     :stop-after 3))))
     (let (output (unwrap-ok (run root
                                  (vec (str "--poll") (str "0")))))
       (assert (= (exit-code output) 1))
@@ -800,10 +827,10 @@
                          "accept report · message sent to fake-manager")))))
 
 (deftest sends-a-notice-again-when-the-stall-time-has-passed
-  (let (root (unwrap-ok (setup "notice-repeat"
-                               (assoc (default-settings (waiting-next)
-                                                        (empty-ready))
-                                      :stop-after 3))))
+  (let (root (unwrap-ok (setup-listing-worker "notice-repeat"
+                                              (assoc (default-settings (waiting-next)
+                                                                       (empty-ready))
+                                                     :stop-after 3))))
     (let (output (unwrap-ok (run root
                                  (vec (str "--poll")
                                       (str "0")
@@ -816,11 +843,11 @@
                          "send fixes · notice 2 · message sent again to fake-manager")))))
 
 (deftest sends-a-notice-again-on-the-pass-after-a-failed-send
-  (let (root (unwrap-ok (setup "notice-retry"
-                               (assoc (default-settings (waiting-next)
-                                                        (empty-ready))
-                                      :stop-after 3
-                                      :send-failures 1))))
+  (let (root (unwrap-ok (setup-listing-worker "notice-retry"
+                                              (assoc (default-settings (waiting-next)
+                                                                       (empty-ready))
+                                                     :stop-after 3
+                                                     :send-failures 1))))
     (let (output (unwrap-ok (run root
                                  (vec (str "--poll") (str "0")))))
       (assert (= (exit-code output) 1))
