@@ -1,0 +1,94 @@
+(use controller/runner/runner session-state)
+(use controller/session/step/restart-tally no-restarts)
+
+(use controller/session/step/session-step ->stuck-turn
+                                          session-step)
+
+(use controller/session/step/fresh-fix-step fresh-fix-step
+                                            max-fresh-fixes
+                                            settled-after-start)
+
+(use controller/session/step/watched-session fresh-fix-standing
+                                             fresh-record
+                                             restart-standing)
+
+(use controller/session/turn/session-turn turn-context
+                                          turn-kind)
+
+(use support/factories/session-turns a-session-turn)
+
+(defn step-in (record turn state)
+  (fresh-fix-step (ref record)
+                  (ref turn)
+                  (ref state)
+                  (ref (no-restarts))))
+
+(defn expected (turn state)
+  (some (session-step/fresh-fix (->stuck-turn :record (assoc (fresh-record turn)
+                                                             :fresh-fix (fresh-fix-standing/attempted
+                                                                          1))
+                                              :state state))))
+
+(defn record-with (standing)
+  (some (assoc (fresh-record (fresh-fix-turn)) :fresh-fix standing)))
+
+(defn fresh-fix-turn ()
+  (assoc (a-session-turn)
+         :kind (turn-kind/fix turn-context/fresh)
+         :started (some 9)))
+
+(deftest starts-a-fresh-fix-round-in-a-waiting-worker
+  (assert (= (step-in none (fresh-fix-turn) session-state/waiting)
+             (expected (fresh-fix-turn) session-state/waiting))))
+
+(deftest starts-a-fresh-fix-round-in-a-stopped-worker-without-counting-a-restart-yet
+  (assert (= (step-in none (fresh-fix-turn) session-state/stopped)
+             (expected (fresh-fix-turn) session-state/stopped))))
+
+(deftest settles-a-started-round-and-counts-the-revival-of-a-stopped-worker
+  (assert (= (settled-after-start (fresh-record (fresh-fix-turn))
+                                  (ref session-state/stopped))
+             (assoc (fresh-record (fresh-fix-turn))
+                    :fresh-fix fresh-fix-standing/settled
+                    :standing (restart-standing/restarted 1)))))
+
+(deftest settles-a-started-round-of-a-waiting-worker-without-a-restart
+  (assert (= (settled-after-start (fresh-record (fresh-fix-turn))
+                                  (ref session-state/waiting))
+             (assoc (fresh-record (fresh-fix-turn))
+                    :fresh-fix fresh-fix-standing/settled
+                    :standing (restart-standing/restarted 0)))))
+
+(deftest waits-while-the-worker-is-working
+  (assert (= (step-in none (fresh-fix-turn) session-state/working)
+             none)))
+
+(deftest starts-a-settled-fix-round-fresh-only-once
+  (assert (= (step-in (record-with fresh-fix-standing/settled)
+                      (fresh-fix-turn)
+                      session-state/waiting)
+             none)))
+
+(deftest tries-a-failed-fresh-start-again-with-the-attempt-counted
+  (assert (= (step-in (record-with (fresh-fix-standing/attempted 1))
+                      (fresh-fix-turn)
+                      session-state/waiting)
+             (some (session-step/fresh-fix (->stuck-turn
+                                             :record (assoc (fresh-record (fresh-fix-turn))
+                                                            :fresh-fix (fresh-fix-standing/attempted
+                                                                         2))
+                                             :state session-state/waiting))))))
+
+(deftest stops-trying-after-the-attempt-limit
+  (assert (= (step-in (record-with (fresh-fix-standing/attempted
+                                     max-fresh-fixes))
+                      (fresh-fix-turn)
+                      session-state/waiting)
+             none)))
+
+(deftest keeps-the-context-of-a-fix-round-the-controller-handed-back
+  (assert (= (step-in none
+                      (assoc (fresh-fix-turn)
+                             :kind (turn-kind/fix turn-context/kept))
+                      session-state/waiting)
+             none)))
