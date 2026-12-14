@@ -1,0 +1,134 @@
+(module
+  "Sends each due resume prompt to its worker session, tries a failed send once more, records the resume notice with rmap item notify, tells the manager once when both tries fail, and prints the log line.")
+
+(use controller/failure/failure error->message)
+
+(use controller/item/notice-kind notice-kind
+                                 notice-kind->text)
+
+(use controller/manager/notice/failure-notice-send record-item-notice
+                                                   tell-manager-once)
+
+(use controller/item/item-show read-item)
+(use controller/log/item/item-printer print-session)
+(use controller/log/log-mark last-line later-line)
+(use controller/log/item-state/log-status log-status)
+
+(use controller/session/session-route manager-of
+                                      session-route)
+
+(use controller/session/turn/session-turn turn-role)
+(use controller/worker/resume/due-resume due-resume)
+(use controller/worker/delivery-fault delivery-fault)
+
+(use controller/worker/resume/resume-message manager-message
+                                             resume-prompt)
+
+(use controller/worker/resume/resume-reason json->resume-reason)
+
+(use controller/worker/undelivered-notice ->failure-notice
+                                          failure-notice
+                                          undelivered-text)
+
+(use controller/worker/worker-delivery ->worker-message
+                                       delivery-outcome
+                                       send-message)
+
+(export resume-workers)
+
+(type resume-workers
+  (fn ((ref session-route)
+       (ref (vec due-resume)))
+    last-line))
+
+(defn resume-workers (route due)
+  (reduce due last-line/silent
+    (fn (mark resume)
+      (later-line mark (resume-worker route resume)))))
+
+(type resume-worker
+  (fn ((ref session-route) (ref due-resume))
+    last-line))
+
+(defn resume-worker (route resume)
+  (match (read-item (:rmap route)
+                    (as-str (:repo route))
+                    (as-str (notice-kind->text notice-kind/resume))
+                    (:item resume)
+                    json->resume-reason)
+    ((ok reason)
+     (prompt-worker route resume
+                    (resume-prompt (as-str (:item resume))
+                                   (ref reason))))
+    ((err failure)
+     (print-resume route resume log-status/stuck
+                   (str "resume prompt not sent · "
+                        (error->message failure))))))
+
+(type prompt-worker
+  (fn ((ref session-route) (ref due-resume) string)
+    last-line))
+
+(defn prompt-worker (route resume prompt)
+  (match (send-twice route (ref (prompt-message resume prompt)))
+    (delivery-outcome/delivered (print-resume route resume
+                                              log-status/working
+                                              (str "resume prompt sent to "
+                                                   (:session resume)
+                                                   (record-text route resume))))
+    ((delivery-outcome/undelivered fault)
+     (print-resume route resume log-status/stuck
+                   (undelivered-text (as-str (:session resume))
+                                     (as-str (manager-of route))
+                                     (ref (tell-manager-once route
+                                                             (ref (failure-notice-of
+                                                                    resume
+                                                                    (ref fault))))))))))
+
+(defn prompt-message (resume prompt)
+  (->worker-message :item (clone (:item resume))
+                    :session (clone (:session resume))
+                    :text prompt))
+
+(defn send-twice (route message)
+  (match (send-message route message)
+    (delivery-outcome/delivered delivery-outcome/delivered)
+    ((delivery-outcome/undelivered _)
+     (send-message route message))))
+
+(type failure-notice-of
+  (fn ((ref due-resume) (ref delivery-fault))
+    failure-notice))
+
+(defn failure-notice-of (resume fault)
+  (->failure-notice :item (clone (:item resume))
+                    :message (manager-message (as-str (:item resume))
+                                              (as-str (:session resume))
+                                              fault)
+                    :kind notice-kind/resume-failed
+                    :record (clone (:failure-record resume))))
+
+(type record-text
+  (fn ((ref session-route) (ref due-resume))
+    string))
+
+(defn record-text (route resume)
+  (match (record-item-notice route
+                             (:item resume)
+                             (:session resume)
+                             (ref notice-kind/resume))
+    ((ok _) (str))
+    ((err failure)
+     (str " · rmap item notify failed: "
+          (error->message failure)))))
+
+(type print-resume
+  (fn ((ref session-route) (ref due-resume) log-status string)
+    last-line))
+
+(defn print-resume (route resume status text)
+  (print-session (:rmap route)
+                 (as-str (:repo route))
+                 (:remote route)
+                 (:item resume)
+                 turn-role/worker status text))
