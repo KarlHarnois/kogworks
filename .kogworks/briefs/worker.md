@@ -123,15 +123,31 @@ rmap report add {{item}} --session {{session}} --kind done --pr <number> --head 
 ```
 <!-- /build -->
 <!-- report -->
-1. Record the done report.
+1. If the branch holds a commit that `{{base}}` does not hold, push the branch.
+2. Record the done report.
+
+**List the commits of the branch that `{{base}}` does not hold.** Run:
+
+```sh
+git fetch origin
+git log --oneline origin/{{base}}..HEAD
+```
+
+**If the list holds a commit, push the branch before you record the report.** Run:
+
+```sh
+git push -u origin {{branch}}
+```
+
+**If `git push` fails, fix the cause and rerun it at most twice.** If it still fails, record a question report and stop.
+
+**Open no pull request.**
 
 **Record the done report with `rmap report add`.** Run:
 
 ```sh
 rmap report add {{item}} --session {{session}} --kind done --file -
 ```
-
-**Do not push and open no pull request.** Record only the done report.
 <!-- /report -->
 
 **Give the report body these parts:**
@@ -148,6 +164,7 @@ rmap report add {{item}} --session {{session}} --kind done --file -
 <!-- /build -->
 <!-- report -->
 - the status word
+- the pushed branch and its head commit, or `nothing to push`
 - each commit hash with its title
 - the gate results
 - the changed snapshots
