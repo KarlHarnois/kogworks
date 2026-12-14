@@ -1,5 +1,5 @@
 (module
-  "Starts a fix round in a worker session with a fresh context: revives the session if it stopped, reads the fix round from rmap, clears the session's context and sends the fix prompt.")
+  "Starts a fix round in a worker session with a fresh context: revives the session if it stopped, reads the fix round from rmap, clears the session's context, sends the fix prompt and records the fix-round-start notice in rmap.")
 
 (use controller/failure/failure controller-error)
 
@@ -8,8 +8,10 @@
                               session-state)
 
 (use controller/session/fresh-fix/fix-round-read read-fix-round)
+(use controller/rmap/notify-command item-notify-command)
 
 (use controller/session/session-command run-command
+                                        run-rmap-command
                                         run-runner)
 
 (use controller/session/session-route runner-of
@@ -19,6 +21,7 @@
                                         session-success)
 
 (use controller/session/step/session-step stuck-turn)
+(use controller/session/turn/fix-round-start fix-round-start-notice)
 (use controller/worker/fix-round/fix-prompt fix-prompt)
 
 (export start-fresh-fix)
@@ -28,27 +31,41 @@
     (result session-success session-fault)))
 
 (defn start-fresh-fix (route stuck)
-  (map-err (fresh-fix-steps route stuck)
-    (fn (failure) (session-fault/fresh-fix-failed failure))))
+  (let-try (_ (map-err (send-fix-prompt route stuck)
+                (fn (failure) (session-fault/fresh-fix-failed failure)))
+            _ (map-err (record-round-start route stuck)
+                (fn (failure)
+                  (session-fault/round-start-unrecorded failure))))
+    (ok session-success/fresh-fix)))
 
-(type fresh-fix-steps
+(type send-fix-prompt
   (fn ((ref session-route) (ref stuck-turn))
-    (result session-success controller-error)))
+    (result string controller-error)))
 
-(defn fresh-fix-steps (route stuck)
+(defn send-fix-prompt (route stuck)
   (let (turn (:turn (:record stuck))
         session (clone (:session turn)))
     (let-try (_ (revive route stuck)
               round (read-fix-round route (:item turn))
               _ (run-runner route
-                            (runner-request/clear-context (clone session)))
-              _ (run-command route
-                             (send-command-for (runner-of route)
-                                               (->send-request :session (clone session)
-                                                               :message (fix-prompt
-                                                                          (ref round)
-                                                                          (ref session))))))
-      (ok session-success/fresh-fix))))
+                            (runner-request/clear-context (clone session))))
+      (run-command route
+                   (send-command-for (runner-of route)
+                                     (->send-request :session (clone session)
+                                                     :message (fix-prompt (ref round)
+                                                                          (ref session))))))))
+
+(type record-round-start
+  (fn ((ref session-route) (ref stuck-turn))
+    (result string controller-error)))
+
+(defn record-round-start (route stuck)
+  (let (turn (:turn (:record stuck)))
+    (run-rmap-command route
+                      (ref (item-notify-command (as-str (:item turn))
+                                                (as-str (:session turn))
+                                                (as-str
+                                                  fix-round-start-notice))))))
 
 (type revive
   (fn ((ref session-route) (ref stuck-turn))
