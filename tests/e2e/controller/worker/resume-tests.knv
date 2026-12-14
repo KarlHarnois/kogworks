@@ -1,0 +1,175 @@
+(use support/recorded-commands count-command
+                               records-command?)
+
+(use support/brief-reminder with-reminder)
+(use support/factories/rmap-items ready-list->json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(def dependency-prompt
+  (str "ringleader send build-rm-2386 kog sent this prompt because rmap next lists resume for item rm-2386: "
+       "its dependencies rm-1b6a are done, so the item can continue."))
+
+(def blocker-prompt
+  (str "ringleader send build-rm-0507 kog sent this prompt because rmap next lists resume for item rm-0507: "
+       "its external blockers rm-b611 (vendor key) cleared, so the item can continue."))
+
+(def resume-notice
+  "rmap item notify rm-2386 --session build-rm-2386 --notice resume --json")
+
+(defn setup (name settings listing)
+  (let (root (str "target/knave/controller-tests/resume-" name))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root) settings))
+    (unwrap-ok (write-text (as-str (str root "/sessions.json"))
+                           (as-str listing)))
+    (write-item root "rm-2386" "item-after-dependency.json")
+    (write-item root "rm-0507" "item-after-blocker.json")
+    root))
+
+(defn write-item (root item fixture)
+  (unwrap-ok (write-text (as-str (str root "/item-" item ".json"))
+                         (as-str (rmap-fixture (str "resume/" fixture))))))
+
+(defn resume-settings ()
+  (default-settings (rmap-fixture "next/next-resume.json")
+                    (ready-list->json (vec))))
+
+(defn listed-workers ()
+  (-> (listing-fixture)
+      (replace-text
+        "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"exited\""
+        "\"name\":\"build-rm-2386\",\"repo\":\"kogworks\",\"state\":\"waiting\"")
+      (replace-text
+        "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"stopped\""
+        "\"name\":\"build-rm-0507\",\"repo\":\"kogworks\",\"state\":\"waiting\"")))
+
+(defn listing-without-blocked-worker ()
+  (replace-text
+    (listing-fixture)
+    "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"exited\""
+    "\"name\":\"build-rm-2386\",\"repo\":\"kogworks\",\"state\":\"waiting\""))
+
+(defn listing-fixture ()
+  (unwrap-ok (slurp "tests/fixtures/ringleader/list.json")))
+
+(defn replace-text (text old new)
+  (-> text as-str (split old) collect (join new)))
+
+(defn rmap-fixture (name)
+  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/" name)))))
+
+(defn run-once (root)
+  (run root (vec (str "--once"))))
+
+(defn run-passes (root)
+  (run root
+       (vec (str "--poll")
+            (str "0")
+            (str "--session-check")
+            (str "0"))))
+
+(defn run (root args)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  args))
+
+(defn sequence-text (root)
+  (match (read-text (as-str (str root "/sequence")))
+    ((ok text) text)
+    ((err _) (str))))
+
+(deftest sends-each-listed-worker-one-resume-prompt-that-names-what-held-it
+  (let (root (setup "sent" (resume-settings) (listed-workers))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? (sequence-text root)
+                              (as-str dependency-prompt)))
+    (assert (records-command? (sequence-text root)
+                              (as-str blocker-prompt)))
+    (assert (contains? (stderr-text output)
+                       "resume prompt sent to build-rm-2386"))))
+
+(deftest records-the-resume-notice-after-the-prompt
+  (let (root (setup "recorded" (resume-settings) (listed-workers))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? (sequence-text root)
+                              (as-str (str (with-reminder "build-rm-2386"
+                                                          (str dependency-prompt
+                                                               " Rebuild your branch from its base, then continue your brief on item rm-2386 and record your report with rmap."))
+                                           "\n"
+                                           resume-notice))))))
+
+(deftest sends-no-second-prompt-once-the-resume-notice-is-recorded
+  (let (root (setup "once"
+                    (assoc (resume-settings) :stop-after 3)
+                    (listed-workers))
+        _output (unwrap-ok (run-passes root)))
+    (assert (= (count-command (sequence-text root)
+                              (as-str dependency-prompt))
+               1))))
+
+(deftest treats-a-resume-worker-the-runner-does-not-list-as-a-missing-session
+  (let (root (setup "missing"
+                    (resume-settings)
+                    (listing-without-blocked-worker))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (not (records-command? (sequence-text root)
+                                   "ringleader send build-rm-0507")))
+    (assert (records-command?
+              (sequence-text root)
+              "rmap session end build-rm-0507 --reason abandoned"))))
+
+(deftest tries-a-failed-prompt-once-more-then-tells-the-manager
+  (let (root (setup "failed"
+                    (assoc (resume-settings) :send-failures 2)
+                    (listed-workers))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (= (count-command (sequence-text root)
+                              (as-str dependency-prompt))
+               2))
+    (assert (records-command? (sequence-text root)
+                              "ringleader send fake-manager resume: rm-2386: the controller tried the resume prompt twice: the message to session build-rm-2386 failed"))
+    (assert (records-command? (sequence-text root)
+                              "rmap item notify rm-2386 --session fake-manager --notice resume-failed --json"))
+    (assert (not (records-command? (sequence-text root) resume-notice)))))
+
+(deftest sends-again-after-a-single-failed-try-without-telling-the-manager
+  (let (root (setup "retried"
+                    (assoc (resume-settings) :send-failures 1)
+                    (listed-workers))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (= (count-command (sequence-text root)
+                              (as-str dependency-prompt))
+               2))
+    (assert (not (records-command? (sequence-text root)
+                                   "ringleader send fake-manager resume:")))
+    (assert (records-command? (sequence-text root) resume-notice))))
+
+(deftest tells-the-manager-once-per-wait-when-the-prompt-keeps-failing
+  (let (root (setup "told-earlier"
+                    (assoc (default-settings (rmap-fixture
+                                               "next/next-resume-notified.json")
+                                             (ready-list->json (vec)))
+                           :send-failures 2)
+                    (listed-workers))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (= (count-command (sequence-text root) (as-str blocker-prompt))
+               2))
+    (assert (not (records-command? (sequence-text root)
+                                   "ringleader send fake-manager")))
+    (assert (contains?
+              (stderr-text output)
+              "message to build-rm-0507 failed · fake-manager told earlier"))))

@@ -1,0 +1,72 @@
+(module
+  "Tells the manager once per wait that a message did not reach a worker: sends the manager the message unless rmap already holds its notice, then records the notice with rmap item notify.")
+
+(use controller/failure/failure controller-error
+                                error->message)
+
+(use controller/item/notice-kind notice-kind
+                                 notice-kind->text)
+
+(use controller/rmap/notify-command item-notify-command)
+(use controller/session/session-command run-rmap-command)
+
+(use controller/session/session-route manager-of
+                                      session-route)
+
+(use controller/worker/undelivered-notice failure-notice
+                                          manager-word
+                                          notice-record)
+
+(use controller/worker/worker-delivery ->worker-message
+                                       delivery-outcome
+                                       send-message)
+
+(export record-item-notice tell-manager-once)
+
+(type tell-manager-once
+  (fn ((ref session-route) (ref failure-notice))
+    manager-word))
+
+(defn tell-manager-once (route notice)
+  (match (:record notice)
+    (notice-record/recorded manager-word/told-earlier)
+    (notice-record/owed (tell-manager route notice))))
+
+(type record-item-notice
+  (fn ((ref session-route)
+       (ref string)
+       (ref string)
+       (ref notice-kind))
+    (result string controller-error)))
+
+(defn record-item-notice (route item session kind)
+  (run-rmap-command route
+                    (ref (item-notify-command (as-str item)
+                                              (as-str session)
+                                              (as-str (notice-kind->text (clone kind)))))))
+
+(type tell-manager
+  (fn ((ref session-route) (ref failure-notice))
+    manager-word))
+
+(defn tell-manager (route notice)
+  (match (send-message route
+                       (ref (->worker-message :item (clone (:item notice))
+                                              :session (clone (manager-of
+                                                                route))
+                                              :text (clone (:message notice)))))
+    (delivery-outcome/delivered (manager-told route notice))
+    ((delivery-outcome/undelivered _) manager-word/unsent)))
+
+(type manager-told
+  (fn ((ref session-route) (ref failure-notice))
+    manager-word))
+
+(defn manager-told (route notice)
+  (match (record-item-notice route
+                             (:item notice)
+                             (manager-of route)
+                             (:kind notice))
+    ((ok _) manager-word/told)
+    ((err failure)
+     (manager-word/unrecorded (error->message failure)))))
