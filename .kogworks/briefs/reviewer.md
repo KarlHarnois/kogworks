@@ -5,7 +5,7 @@
 - The pull request number is `{{pr}}`.
 - The head commit is `{{head}}`.
 - The base branch is `{{base}}`.
-- The acceptance criteria are {{criteria}}.
+- The acceptance criteria, each after the criterion id that `rmap item show {{item}}` prints, are {{criteria}}.
 - The scratch directory is `{{scratch}}`. It lies outside the repository and its worktrees, and the controller deletes it with the session.
 
 ## Start
@@ -38,11 +38,11 @@ The worktree is already at the pull request head.
 
 **Verdicts from other sessions do not count.** A criterion with no verdict from `{{session}}` on `{{head}}` has no verdict in this review.
 
-**Record one verdict for each acceptance criterion.** Use `rmap item verify` with `--met` or `--failed`. Run:
+**Record one verdict for each acceptance criterion.** Pass `rmap item verify` the criterion id that `rmap item show {{item}}` prints before the criterion, with `--met` or `--failed`. Run:
 
 ```sh
-rmap item verify {{item}} <position> --met --head {{head}} --reviewer {{session}} --note '<evidence>'
-rmap item verify {{item}} <position> --failed --head {{head}} --reviewer {{session}} --note '<evidence>'
+rmap item verify {{item}} <criterion id> --met --head {{head}} --reviewer {{session}} --note '<evidence>'
+rmap item verify {{item}} <criterion id> --failed --head {{head}} --reviewer {{session}} --note '<evidence>'
 ```
 
 **Choose the verdict by the criterion.** If the criterion holds, use `--met`. If the criterion fails, use `--failed`.
@@ -154,7 +154,9 @@ rmap ruling list --item {{item}}
 
 ## Review verdict
 
-**Record the review LAST, after every criterion verdict.** `rmap pr review` ends the live review session.
+**Record a verdict for every criterion before `rmap pr review`.** `rmap pr review` ends the live review session, and rmap refuses each verdict after it.
+
+**Before `rmap pr review`, run `rmap item show {{item}}` and check that each criterion carries a verdict from `{{session}}` on `{{head}}`.** If a criterion carries no verdict on `{{head}}`, record it with `rmap item verify` first.
 
 **Record the review verdict with `rmap pr review`.** Run:
 
