@@ -1,7 +1,10 @@
 (use controller/session/step/session-step session-step
                                           start-kind)
 
-(use controller/session/step/start-limit start-step)
+(use controller/session/step/start-limit max-starts
+                                         start-due?
+                                         start-step
+                                         with-starts-cleared)
 
 (use controller/session/step/watched-session fresh-record
                                              start-standing)
@@ -9,6 +12,12 @@
 (use controller/session/turn/session-turn turn-kind)
 (use support/factories/session-turns a-session-turn)
 (use support/factories/missing-turns a-missing-turn)
+(use support/factories/start-retries a-start-retries)
+
+(defn retrying-a (first-try retries)
+  (record-a (start-standing/retrying (assoc (a-start-retries)
+                                            :first-try first-try
+                                            :retries retries))))
 
 (defn record-a (starts)
   (assoc (fresh-record (assoc (a-session-turn)
@@ -23,24 +32,54 @@
          :record record
          :start-kind start-kind/replace))
 
-(deftest plans-a-first-start
-  (assert (= (start-step (record-a (start-standing/started 0))
-                         start-kind/replace)
-             (session-step/start (missing-of (record-a (start-standing/started
-                                                         1)))))))
+(deftest plans-a-first-start-at-the-check-time
+  (assert (= (start-step (record-a start-standing/unstarted)
+                         start-kind/replace 400)
+             (session-step/start (missing-of (retrying-a 400 0))))))
 
-(deftest plans-a-second-start-after-the-first
-  (assert (= (start-step (record-a (start-standing/started 1))
-                         start-kind/replace)
-             (session-step/start (missing-of (record-a (start-standing/started
-                                                         2)))))))
+(deftest keeps-a-failed-start-until-its-retry-is-due
+  (assert (= (start-step (retrying-a 400 0) start-kind/replace 459)
+             (session-step/keep (retrying-a 400 0)))))
 
-(deftest gives-up-after-the-second-start
-  (assert (= (start-step (record-a (start-standing/started 2))
-                         start-kind/replace)
+(deftest retries-a-failed-start-once-its-wait-has-passed
+  (assert (= (start-step (retrying-a 400 0) start-kind/replace 460)
+             (session-step/start (missing-of (retrying-a 400 1))))))
+
+(deftest makes-the-fifth-retry-15-minutes-after-the-first-failure
+  (assert (= (start-step (retrying-a 400 4) start-kind/replace 1300)
+             (session-step/start (missing-of (retrying-a 400 5))))))
+
+(deftest gives-up-when-the-fifth-retry-failed
+  (assert (= (start-step (retrying-a 400 5) start-kind/replace 1330)
              (session-step/give-up-start (missing-of (record-a start-standing/given-up))))))
 
 (deftest keeps-a-given-up-missing-session-without-acting
   (assert (= (start-step (record-a start-standing/given-up)
-                         start-kind/replace)
+                         start-kind/replace 2000)
              (session-step/keep (record-a start-standing/given-up)))))
+
+(deftest counts-the-first-start-and-five-retries
+  (assert (= max-starts 6)))
+
+(deftest a-retry-is-due-once-its-wait-has-passed
+  (assert (start-due? (ref (retrying-a 400 1)) 520)))
+
+(deftest a-retry-is-not-due-before-its-wait-has-passed
+  (assert (not (start-due? (ref (retrying-a 400 1)) 519))))
+
+(deftest a-give-up-is-due-after-the-fifth-retry
+  (assert (start-due? (ref (retrying-a 400 5)) 1330)))
+
+(deftest nothing-is-due-for-an-unstarted-session
+  (assert (not (start-due? (ref (record-a start-standing/unstarted)) 5000))))
+
+(deftest nothing-is-due-for-a-given-up-session
+  (assert (not (start-due? (ref (record-a start-standing/given-up)) 5000))))
+
+(deftest clearing-the-starts-forgets-the-retries
+  (assert (= (with-starts-cleared (retrying-a 400 2))
+             (record-a start-standing/unstarted))))
+
+(deftest clearing-the-starts-forgets-a-give-up
+  (assert (= (with-starts-cleared (record-a start-standing/given-up))
+             (record-a start-standing/unstarted))))
