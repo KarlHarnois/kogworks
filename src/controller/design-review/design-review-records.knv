@@ -1,8 +1,8 @@
 (module
-  "Reads the findings of each design review from the review records that rmap prints.")
+  "Reads the kind, head, reviewer, standing and findings of each review from the review records that rmap prints, and picks the design reviews among them.")
 
-(use controller/design-review/design-findings ->design-review-findings
-                                              design-review-findings)
+(use controller/design-review/design-findings ->review-findings
+                                              review-findings)
 
 (use controller/rmap/review-standing review-standing-of)
 
@@ -17,72 +17,84 @@
 
 (use controller/rmap/json json)
 
-(export parse-earlier-reviews parse-pull-request-reviews)
+(export parse-earlier-reviews parse-pull-request-reviews
+        parse-review-records)
 
 (type parse-earlier-reviews
   (fn ((ref json))
-    (result (vec design-review-findings) review-records-error)))
+    (result (vec review-findings) review-records-error)))
 
 (defn parse-earlier-reviews (document)
   (let-try (entries (required-array document
                                     "earlier_reviews"
                                     "earlier_reviews"))
-    (design-reviews-from entries
-                         (str "earlier_reviews")
-                         0
-                         (vec))))
+    (map-ok (reviews-from entries (str "earlier_reviews") 0 (vec))
+            design-only)))
 
 (type parse-pull-request-reviews
   (fn ((ref json))
-    (result (vec design-review-findings) review-records-error)))
+    (result (vec review-findings) review-records-error)))
 
 (defn parse-pull-request-reviews (document)
-  (let-try (pull (required-object document "pull_request" "pull_request")
-            entries (required-array pull "reviews" "pull_request.reviews"))
-    (design-reviews-from entries
-                         (str "pull_request.reviews")
-                         0
-                         (vec))))
+  (let-try (pull (required-object document "pull_request" "pull_request"))
+    (map-ok (parse-review-records (ref pull)) design-only)))
 
-(defn design-reviews-from (entries path index found)
+(type parse-review-records
+  (fn ((ref json))
+    (result (vec review-findings) review-records-error)))
+
+(defn parse-review-records (pull)
+  (let-try (entries (required-array pull "reviews" "pull_request.reviews"))
+    (reviews-from entries (str "pull_request.reviews") 0 (vec))))
+
+(type design-only
+  (fn ((vec review-findings))
+    (vec review-findings)))
+
+(defn design-only (reviews)
+  (-> reviews
+      (filter (fn (review)
+                (= (:kind review) review-kind/design)))
+      (map (fn (review) (clone review)))
+      collect))
+
+(defn reviews-from (entries path index found)
   (if (>= index (len entries))
     (ok found)
-    (let-try (next (design-review-at (at entries index)
-                                     (str path "[" index "]")))
-      (design-reviews-from entries path
-                           (inc index)
-                           (with-some! found next)))))
+    (let-try (next (review-of (at entries index) (str path "[" index "]")))
+      (reviews-from entries path
+                    (inc index)
+                    (with-review! found next)))))
 
-(type design-review-at
+(type review-of
   (fn ((ref json) string)
-    (result (option design-review-findings)
-            review-records-error)))
+    (result review-findings review-records-error)))
 
-(defn design-review-at (entry path)
-  (let (kind-path (str path ".kind"))
-    (let-try (kind (required-text entry "kind" (as-str kind-path)))
-      (match (text->review-kind (as-str kind))
-        ((some review-kind/design)
-         (map-ok (design-review-of entry path) some))
-        ((some review-kind/behavior) (ok none))
-        (none (err (review-records-error/unknown-review-kind kind-path
-                                                             kind)))))))
-
-(type design-review-of
-  (fn ((ref json) string)
-    (result design-review-findings review-records-error)))
-
-(defn design-review-of (entry path)
-  (let-try (reviewer (required-text entry "reviewer"
+(defn review-of (entry path)
+  (let-try (kind (review-kind-of entry (clone path))
+            reviewer (required-text entry "reviewer"
                                     (as-str (str path ".reviewer")))
             head (required-text entry "head" (as-str (str path ".head")))
             entries (required-array entry "findings"
                                     (as-str (str path ".findings")))
             findings (findings-from entries (str path ".findings") 0 (vec)))
-    (ok (->design-review-findings :reviewer reviewer
-                                  :head head
-                                  :standing (review-standing-of entry)
-                                  :findings findings))))
+    (ok (->review-findings :kind kind
+                           :reviewer reviewer
+                           :head head
+                           :standing (review-standing-of entry)
+                           :findings findings))))
+
+(type review-kind-of
+  (fn ((ref json) string)
+    (result review-kind review-records-error)))
+
+(defn review-kind-of (entry path)
+  (let (kind-path (str path ".kind"))
+    (let-try (kind (required-text entry "kind" (as-str kind-path)))
+      (match (text->review-kind (as-str kind))
+        ((some found) (ok found))
+        (none (err (review-records-error/unknown-review-kind kind-path
+                                                             kind)))))))
 
 (defn findings-from (entries path index found)
   (if (>= index (len entries))
@@ -92,10 +104,8 @@
                      (inc index)
                      (with-finding! found next)))))
 
-(defn with-some! (found next)
-  (match next
-    ((some value) (do (push! found value) found))
-    (none found)))
+(defn with-review! (found next)
+  (do (push! found next) found))
 
 (defn with-finding! (found next)
   (do (push! found next) found))
