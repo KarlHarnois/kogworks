@@ -1,5 +1,5 @@
 (module
-  "Deletes the runner sessions of the roadmap whose rmap session has ended once their keep time is over, and tells the manager of each one it cannot delete.")
+  "Deletes the runner sessions of the roadmap whose rmap session has ended once their keep time is over, tries again on each pass, and tells the manager once of each one it cannot delete.")
 
 (use controller/cleanup/cleanup-memory cleanup-memory
                                        notice-sent?
@@ -7,24 +7,35 @@
                                        with-notice-unsent)
 
 (use controller/cleanup/cleanup-plan ->cleanup-scope
+                                     cleanup-delete
                                      cleanup-requests)
 
 (use controller/cleanup/cleanup-notice cleanup-error
                                        cleanup-error->message
                                        refused-message)
 
-(use controller/cleanup/cleanup-pass cleanup-pass quiet-pass
-                                     refusal-of
+(use controller/cleanup/cleanup-pass cleanup-pass
+                                     fresh-refusal
+                                     quiet-pass
                                      with-delete-outcome)
 
 (use controller/cleanup/cleanup-candidates candidate-names)
-(use controller/cleanup/planned-delete planned-for)
+
+(use controller/cleanup/planned-delete planned-delete
+                                       planned-for)
+
+(use controller/item/notice-kind notice-kind
+                                 notice-kind->text)
+
+(use controller/manager/notice-send ->item-notice
+                                    send-item-notice)
+
 (use controller/cleanup/session-delete delete-session)
 (use controller/merge/merge-time read-clock)
 (use controller/cleanup/cleanup-ledger read-ledger)
 (use controller/cleanup/cleanup-route cleanup-route)
 (use controller/cleanup/manager-message tell-manager)
-(use controller/runner/runner delete-request session-view)
+(use controller/runner/runner session-view)
 (use controller/run/signal stop-pending?)
 
 (export clean-sessions)
@@ -36,7 +47,7 @@
     cleanup-pass))
 
 (defn clean-sessions (route view memory)
-  (let (candidates (candidate-names view (as-str (:manager route)) memory))
+  (let (candidates (candidate-names view (as-str (:manager route))))
     (if (empty? candidates)
       (quiet-pass (clone memory))
       (cleaned-candidates route view memory candidates))))
@@ -52,7 +63,7 @@
 
 (type planned-deletes
   (fn ((ref cleanup-route) (vec string))
-    (result (vec delete-request) cleanup-error)))
+    (result (vec cleanup-delete) cleanup-error)))
 
 (defn planned-deletes (route listed)
   (let-try (now (map-err (read-clock)
@@ -66,20 +77,36 @@
 
 (defn cleaned-pass (route planned memory)
   (reduce (iter planned) (quiet-pass (with-notice-unsent memory))
-    (fn (pass plan)
-      (with-deleted-session route pass
-                            (as-str (:session (:request plan)))
-                            (delete-session route plan)))))
+    (fn (pass plan) (with-deleted-session route pass plan))))
 
-(defn with-deleted-session (route pass session outcome)
-  (tell-refusal route (refusal-of session (ref outcome)))
-  (with-delete-outcome pass session (ref outcome)))
+(type with-deleted-session
+  (fn ((ref cleanup-route) cleanup-pass (ref planned-delete))
+    cleanup-pass))
 
-(defn tell-refusal (route refusal)
+(defn with-deleted-session (route pass plan)
+  (let (session (clone (:session (:request plan)))
+        outcome (delete-session route plan))
+    (tell-refusal route plan
+                  (fresh-refusal (:memory pass)
+                                 (as-str session)
+                                 (ref outcome)))
+    (with-delete-outcome pass (as-str session) (ref outcome))))
+
+(defn tell-refusal (route plan refusal)
   (match refusal
     (none (do))
     ((some refused)
-     (tell-manager route (refused-message (ref refused))))))
+     (send-item-notice (ref (kept-notice route plan (ref refused))))
+     (do))))
+
+(defn kept-notice (route plan refused)
+  (->item-notice :repo (clone (:repo route))
+                 :rmap (clone (:rmap route))
+                 :runner (clone (:runner route))
+                 :manager (clone (:manager route))
+                 :item (clone (:item plan))
+                 :kind (notice-kind->text notice-kind/session-kept)
+                 :message (refused-message refused)))
 
 (defn failed-cleanup (route memory failure)
   (if (stop-pending?)

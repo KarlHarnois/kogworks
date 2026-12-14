@@ -253,7 +253,7 @@
     (unwrap-ok (run-with-grace root no-grace))
     (assert (err? (read-text (as-str (str root "/export-count")))))))
 
-(deftest tells-the-manager-once-of-a-delete-it-keeps-refusing
+(deftest tries-each-pass-again-and-tells-the-manager-once-of-a-delete-it-keeps-refusing
   (let (root (unwrap-ok (setup-superseded "cleanup-refused-twice")))
     (unwrap-ok (write-fakes (as-str root)
                             (assoc (default-settings (no-next) (no-ready))
@@ -264,7 +264,7 @@
     (assert (= (len (runner-lines root
                                   "ringleader send fake-manager kog controller could not delete"))
                1))
-    (assert (= (len (runner-lines root "ringleader delete")) 1))))
+    (assert (= (len (runner-lines root "ringleader delete")) 2))))
 
 (deftest skips-a-session-that-is-already-gone
   (assert (not (contains? (deleted-after-grace "cleanup-gone")
@@ -384,6 +384,37 @@
                (vec (str "ringleader delete build-rm-792c")
                     (str "ringleader delete build-rm-792c --force"))))
     (assert (= (:sends outcome) (vec)))))
+
+(deftest deletes-a-kept-worker-on-the-pass-after-its-branch-is-pushed
+  (let (root (str "target/knave/controller-tests/cleanup-held-pushed-later")
+        held (unwrap-ok (setup-held "cleanup-held-pushed-later"
+                                    unpushed-commit)))
+    (unwrap-ok (write-fakes (as-str root)
+                            (assoc (default-settings (no-next) (no-ready))
+                                   :stop-after 3)))
+    (unwrap-ok (hold-worker root))
+    (unwrap-ok (point-at-worktree root (clone (:worktree held))))
+    (unwrap-ok (write-text (as-str (str root "/after-manager-send"))
+                           (as-str (str "git -C '"
+                                        (:worktree held)
+                                        "' push -q origin HEAD\n"))))
+    (unwrap-ok (run-checks root 3600))
+    (assert (= (runner-lines root "ringleader delete build-rm-792c")
+               (vec (str "ringleader delete build-rm-792c")
+                    (str "ringleader delete build-rm-792c")
+                    (str "ringleader delete build-rm-792c --force"))))
+    (assert (= (runner-lines
+                 root
+                 "ringleader send fake-manager kog controller could not delete")
+               (kept-notice (:worktree held)
+                            "master"
+                            "1 commit missing from the remote")))
+    (assert (recorded-once? root "rm-792c" "session-kept"))))
+
+(defn recorded-once? (root item kind)
+  (match (read-text (as-str (str root "/notices/" item "/" kind)))
+    ((ok text) (starts-with? (as-str text) "1 "))
+    ((err _) false)))
 
 (deftest keeps-a-held-worker-with-an-uncommitted-change
   (let (outcome (held-outcome "cleanup-held-uncommitted"
