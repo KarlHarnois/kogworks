@@ -1,42 +1,30 @@
 (module
-  "Finds the rmap log event that started a session turn, where a work turn starts at the claim that dispatched its item, and the session that ended last on an item.")
+  "Finds the rmap log event that started a session turn, where a work turn starts at the claim that dispatched its item, whether a fix turn starts with a fresh context, and the session that ended last on an item.")
 
-(use controller/rmap/json json json-array json-field)
-
-(use controller/event/log/event-record changed-text
-                                       event-changes
-                                       text-at)
+(use controller/rmap/json json)
+(use controller/session/turn/fix-round-start fix-round-started?)
 
 (use controller/session/turn/session-turn session-turn
+                                          turn-context
                                           turn-kind)
 
+(use controller/session/turn/turn-event event-kind
+                                        event-status
+                                        turn-event
+                                        turn-events)
+
 (export last-ended-session with-turn-start)
-
-(defstruct turn-event
-  :id int
-  :kind event-kind
-  :status (option event-status)
-  :session (option string))
-
-(defenum event-kind
-  item-claimed
-  item-advanced
-  review-started
-  session-ended
-  (other string))
-
-(defenum event-status
-  dispatched
-  fixing
-  (other string))
 
 (type with-turn-start
   (fn (session-turn (ref json)) session-turn))
 
 (defn with-turn-start (turn log)
-  (assoc turn
-         :started (turn-start (ref (turn-events log))
-                              (ref turn))))
+  (let (events (turn-events log)
+        start (turn-start (ref events) (ref turn)))
+    (assoc (clone turn)
+           :started (map-some (clone start)
+                      (fn (event) (:id event)))
+           :kind (kind-in-context (:kind turn) (ref events) start))))
 
 (type last-ended-session
   (fn ((ref json)) (option string)))
@@ -48,86 +36,46 @@
         (clone (:session event))
         found))))
 
-(defn turn-events (log)
-  (-> (json-field log "events")
-      (then-some (fn (events) (json-array events)))
-      (unwrap-or (vec))
-      (reduce (vec) with-event)))
+(type kind-in-context
+  (fn (turn-kind (ref (vec turn-event))
+                 (option turn-event))
+    turn-kind))
 
-(defn with-event (events value)
-  (match (turn-event-of value)
-    ((some event) (do (push! events event) events))
-    (none events)))
+(defn kind-in-context (kind events start)
+  (match kind
+    ((turn-kind/fix _)
+     (turn-kind/fix (context-of events start)))
+    (_ kind)))
 
-(defn turn-event-of (value)
-  (let (changes (event-changes value))
-    (then-some (event-id value)
-      (fn (id)
-        (map-some (text-at value "type")
-          (fn (kind)
-            (->turn-event :id id
-                          :kind (event-kind-of kind)
-                          :status (map-some (new-text changes "status")
-                                            event-status-of)
-                          :session (event-session value (ref changes)))))))))
+(type context-of
+  (fn ((ref (vec turn-event))
+       (option turn-event))
+    turn-context))
 
-(type event-session
-  (fn ((ref json) (ref (option json)))
-    (option string)))
+(defn context-of (events start)
+  (match start
+    ((some event) (event-context events event))
+    (none turn-context/kept)))
 
-(defn event-session (value changes)
-  (match (new-text changes "session")
-    ((some session) (some session))
-    (none (payload-session value))))
+(defn event-context (events event)
+  (if (= (:moved-from event) (some event-status/in-review))
+    (sent-back-context events event)
+    turn-context/kept))
 
-(defn payload-session (value)
-  (then-some (json-field value "payload")
-    (fn (payload) (text-at payload "session"))))
-
-(defn event-kind-of (text)
-  (cond
-    ((= text (str "item-claimed")) event-kind/item-claimed)
-    ((= text (str "item-advanced")) event-kind/item-advanced)
-    ((= text (str "review-started")) event-kind/review-started)
-    ((= text (str "session-ended")) event-kind/session-ended)
-    (else (event-kind/other text))))
-
-(defn event-status-of (text)
-  (cond
-    ((= text (str "dispatched")) event-status/dispatched)
-    ((= text (str "fixing")) event-status/fixing)
-    (else (event-status/other text))))
-
-(defn event-id (value)
-  (match (json-field value "id")
-    ((some (json/number text)) (parsed-id text))
-    (_ none)))
-
-(defn parsed-id (text)
-  (match (the (result int parse-int-error)
-              (parse (as-str text)))
-    ((ok id) (some id))
-    ((err _) none)))
-
-(type new-text
-  (fn ((ref (option json)) (ref str))
-    (option string)))
-
-(defn new-text (changes key)
-  (match changes
-    ((some found) (changed-text found key))
-    (none none)))
+(defn sent-back-context (events event)
+  (if (fix-round-started? events (:id event))
+    turn-context/prompted turn-context/fresh))
 
 (type turn-start
   (fn ((ref (vec turn-event))
        (ref session-turn))
-    (option int)))
+    (option turn-event)))
 
 (defn turn-start (events turn)
   (reduce events none
     (fn (found event)
       (if (starts-turn? event turn)
-        (some (:id event))
+        (some (clone event))
         found))))
 
 (type starts-turn?
@@ -138,8 +86,9 @@
   (match (:kind turn)
     (turn-kind/work (and (= (:kind event) event-kind/item-claimed)
                          (= (:status event) (some event-status/dispatched))))
-    (turn-kind/fix (and (= (:kind event) event-kind/item-advanced)
-                        (= (:status event) (some event-status/fixing))))
+    ((turn-kind/fix _)
+     (and (= (:kind event) event-kind/item-advanced)
+          (= (:status event) (some event-status/fixing))))
     (turn-kind/review (and (= (:kind event) event-kind/review-started)
                            (= (:session event)
                               (some (clone (:session turn))))))))

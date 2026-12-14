@@ -1,0 +1,84 @@
+(module
+  "Plans the fresh start of a fix round: a worker that the manager sent back gets its context cleared as soon as it stops working, and a failed start is tried again on the next pass up to a limit.")
+
+(use controller/runner/runner session-state)
+
+(use controller/session/step/restart-limit counted-restart
+                                           session-restart-left?)
+
+(use controller/session/step/restart-tally restart-tally)
+
+(use controller/session/step/session-step ->stuck-turn
+                                          session-step)
+
+(use controller/session/step/watched-session fresh-fix-standing
+                                             record-or-fresh
+                                             watched-session)
+
+(use controller/session/turn/session-turn session-turn
+                                          turn-context
+                                          turn-kind)
+
+(export fresh-fix-step max-fresh-fixes settled-after-start)
+
+(def max-fresh-fixes 3)
+
+(type fresh-fix-step
+  (fn ((ref (option watched-session))
+       (ref session-turn)
+       (ref session-state)
+       (ref restart-tally))
+    (option session-step)))
+
+(defn fresh-fix-step (record turn state delivered)
+  (let (found (record-or-fresh (clone record) turn))
+    (if (fresh-fix-due? (ref found) turn state delivered)
+      (some (session-step/fresh-fix (->stuck-turn :record (attempted found)
+                                                  :state (clone state))))
+      none)))
+
+(type settled-after-start
+  (fn (watched-session (ref session-state)) watched-session))
+
+(defn settled-after-start (record state)
+  (assoc record
+         :fresh-fix fresh-fix-standing/settled
+         :standing (restarts-after (:standing record) state)))
+
+(defn fresh-fix-due? (record turn state delivered)
+  (and (= (:kind turn) (turn-kind/fix turn-context/fresh))
+       (attempts-left? (:fresh-fix record))
+       (idle? state)
+       (revivable? record state delivered)))
+
+(defn revivable? (record state delivered)
+  (match state
+    (session-state/waiting true)
+    (_ (session-restart-left? record delivered))))
+
+(defn attempts-left? (standing)
+  (match standing
+    ((fresh-fix-standing/attempted count)
+     (< count max-fresh-fixes))
+    (fresh-fix-standing/settled false)))
+
+(defn idle? (state)
+  (match state
+    (session-state/working false)
+    ((session-state/other _) false)
+    (_ true)))
+
+(defn attempted (record)
+  (assoc (clone record)
+         :fresh-fix (fresh-fix-standing/attempted (inc (attempt-count (:fresh-fix
+                                                                        record))))))
+
+(defn attempt-count (standing)
+  (match standing
+    ((fresh-fix-standing/attempted count) count)
+    (fresh-fix-standing/settled 0)))
+
+(defn restarts-after (standing state)
+  (match state
+    (session-state/waiting (clone standing))
+    (_ (counted-restart standing))))
