@@ -33,6 +33,11 @@
        "wrote .kogworks/factory.json\n"
        "next: rmap new shop --manager shop-manager\n"))
 
+(def test-process-id
+  (rust "std::process::id()" (fn () u32)))
+
+(def stop-timeout-seconds 300)
+
 (def brief-files
   (vec "manager" "worker" "reviewer" "design-reviewer"))
 
@@ -64,6 +69,31 @@
                                      base "/" folder
                                      "' init -q\n")))))
 
+(defn started-busy-builds (name)
+  (let (busy (temporary-base name))
+    (unwrap-ok (run-shell "."
+                          (as-str (busy-builds-script (as-str busy)))))
+    busy))
+
+(defn busy-builds-script (busy)
+  (str "rm -rf '" busy "'\n" "mkdir -p '" busy "'\n"
+       "cp -r project.knv src '" busy "'\n" "(cd '" busy
+       "' && while [ ! -e stop ] && kill -0 "
+       (test-process-id)
+       " 2>/dev/null; do knave build -o busy-kogworks; done; touch stopped) >/dev/null 2>&1 &\n"))
+
+(defn stopped-busy-builds (busy)
+  (unwrap-ok
+    (run-shell
+      "."
+      (as-str
+        (str "touch '" busy "/stop'\n"
+             "for second in $(seq " stop-timeout-seconds
+             ")\n" "do [ -e '" busy
+             "/stopped' ] && break; sleep 1; done\n"
+             "test -e '" busy "/stopped'\n" "test -x '" busy
+             "/busy-kogworks'\n" "rm -rf '" busy "'\n")))))
+
 (deftest init-writes-the-factory-the-briefs-and-the-output
   (let (base (prepared-repository "writes")
         output (init-in (as-str base)
@@ -78,6 +108,17 @@
     (assert (every? (iter brief-files)
               (fn (role)
                 (path-exists? (as-str (str kogworks "/briefs/" role ".md"))))))
+    (removed (as-str base))))
+
+(deftest init-passes-while-another-build-runs-in-the-shared-cache
+  (let (busy (started-busy-builds "busy-builds")
+        base (prepared-repository "beside-busy-builds")
+        output (init-in (as-str base)
+                        "shop"
+                        (vec "init" "--agent" "agent-a")))
+    (stopped-busy-builds (as-str busy))
+    (assert (= (exit-code (ref output)) 0))
+    (assert (= (stdout-text (ref output)) expected-output))
     (removed (as-str base))))
 
 (deftest check-passes-after-init
