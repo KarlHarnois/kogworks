@@ -1,0 +1,110 @@
+(module
+  "Sends each due resume prompt to its worker session, tries a failed send once more, records the resume notice with rmap item notify, tells the manager once when both tries fail, and prints the log line.")
+
+(use controller/failure/failure controller-error
+                                error->message)
+
+(use controller/item/item-show read-item)
+(use controller/log/item/item-printer print-session)
+(use controller/log/log-mark last-line later-line)
+(use controller/log/render/log-status log-status)
+
+(use controller/session/session-route manager-of
+                                      session-route)
+
+(use controller/session/turn/session-turn turn-role)
+(use controller/worker/resume/due-resume due-resume)
+
+(use controller/worker/resume/resume-delivery record-notice
+                                              send-to)
+
+(use controller/worker/resume/resume-failure tell-manager-once)
+(use controller/worker/resume/resume-message resume-prompt)
+(use controller/worker/resume/resume-reason json->resume-reason)
+(use controller/worker/undelivered-notice undelivered-text)
+
+(export resume-workers)
+
+(def read-action "resume")
+
+(def resume-kind "resume")
+
+(type resume-workers
+  (fn ((ref session-route)
+       (ref (vec due-resume)))
+    last-line))
+
+(defn resume-workers (route due)
+  (reduce due last-line/silent
+    (fn (mark resume)
+      (later-line mark (resume-worker route resume)))))
+
+(type resume-worker
+  (fn ((ref session-route) (ref due-resume))
+    last-line))
+
+(defn resume-worker (route resume)
+  (match (read-item (:rmap route)
+                    (as-str (:repo route))
+                    read-action
+                    (:item resume)
+                    json->resume-reason)
+    ((ok reason)
+     (prompt-worker route resume
+                    (resume-prompt (as-str (:item resume))
+                                   (ref reason))))
+    ((err failure)
+     (print-resume route resume log-status/stuck
+                   (str "resume prompt not sent · "
+                        (error->message failure))))))
+
+(type prompt-worker
+  (fn ((ref session-route) (ref due-resume) string)
+    last-line))
+
+(defn prompt-worker (route resume prompt)
+  (match (send-twice route (ref (:session resume)) prompt)
+    ((ok _)
+     (print-resume route resume log-status/working
+                   (str "resume prompt sent to "
+                        (:session resume)
+                        (record-text route resume))))
+    ((err failure)
+     (print-resume route resume log-status/stuck
+                   (undelivered-text
+                     (as-str (:session resume))
+                     (as-str (manager-of route))
+                     (ref (tell-manager-once route resume (ref failure))))))))
+
+(type send-twice
+  (fn ((ref session-route) (ref string) string)
+    (result string controller-error)))
+
+(defn send-twice (route session message)
+  (match (send-to route session (clone message))
+    ((ok output) (ok output))
+    ((err _) (send-to route session message))))
+
+(type record-text
+  (fn ((ref session-route) (ref due-resume))
+    string))
+
+(defn record-text (route resume)
+  (match (record-notice route
+                        (ref (:session resume))
+                        resume-kind resume)
+    ((ok _) (str))
+    ((err failure)
+     (str " · rmap item notify failed: "
+          (error->message failure)))))
+
+(type print-resume
+  (fn ((ref session-route) (ref due-resume) log-status string)
+    last-line))
+
+(defn print-resume (route resume status text)
+  (print-session (:rmap route)
+                 (as-str (:repo route))
+                 (:remote route)
+                 (:item resume)
+                 turn-role/worker status text))
