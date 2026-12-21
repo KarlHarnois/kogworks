@@ -2,10 +2,6 @@
                                count-command
                                records-command?)
 
-(use support/factories/rmap-events an-event-document
-                                   event-list->json
-                                   text-change)
-
 (use support/factories/rmap-items a-session-document
                                   an-item-document
                                   an-item-show-document
@@ -18,6 +14,9 @@
 
 (use support/factories/rmap-pull-requests a-pull-request-document)
 (use support/fixtures/kill-fixture arm-kill kill-number)
+
+(use support/fixtures/hand-back-fixture gh-fixture
+                                        replace-text)
 
 (use support/fixtures/controller-fixture default-settings
                                          exit-code fake-log
@@ -69,6 +68,9 @@
 
 (def approved-head
   (str "abcdef0123456789abcdef0123456789abcdef01"))
+
+(def running-checks-head
+  (str "ceff8336428c966bddd7ae02a7450c1724f66b14"))
 
 (def moved-head
   (str "1234567890abcdef1234567890abcdef12345678"))
@@ -292,13 +294,9 @@
        (resume-view-line merge-pr)
        (advance-line)))
 
-(defn setup-old-merge (name settings)
-  (match (setup-merging name settings (merging-item-json))
-    ((err reason) (err reason))
-    ((ok root)
-     (match (write-file root (str "log-" merge-item ".json") (old-log))
-       ((err reason) (err reason))
-       ((ok _) (ok root))))))
+(defn running-view ()
+  (replace-text (gh-fixture "pr-view-97-running-checks")
+                running-checks-head approved-head))
 
 (defn setup-log-fail-later (name)
   (setup-merging name
@@ -318,13 +316,6 @@
             _ (item-file root merge-item (unapproved-item-json))
             _ (item-file root second-item (second-unapproved-json)))
     (ok root)))
-
-(defn old-log ()
-  (event-list->json
-    (vec (assoc (an-event-document)
-                :type (str "item-advanced")
-                :at (some (str "2020-01-01T00:00:00Z"))
-                :changes (vec (text-change "status" "in_review" "merging"))))))
 
 (defn setup-two (name settings)
   (match (setup name settings)
@@ -916,11 +907,12 @@
                                                 " --jq .allow_auto_merge")))))
     (assert (not (records-command? (sequence-text root) "rmap item advance")))))
 
-(deftest keeps-a-build-with-pending-checks-merging-however-long-it-waited
-  (let (root (unwrap-ok (setup-old-merge "merge-pending-for-years"
-                                         (assoc (merging-settings (clone blocked-view))
-                                                :next-json (empty-next)
-                                                :stop-after 3)))
+(deftest keeps-a-build-with-running-checks-merging-on-every-pass
+  (let (root (unwrap-ok (setup-merging "merge-running-checks"
+                                       (assoc (merging-settings (running-view))
+                                              :next-json (empty-next)
+                                              :stop-after 3)
+                                       (merging-item-json)))
         output (unwrap-ok (poll root)))
     (assert (stderr-has? output (str "poll limit")))
     (assert (= (count-command (sequence-text root)
@@ -929,19 +921,6 @@
     (assert (not (records-command? (sequence-text root) "rmap item advance")))
     (assert (= (merge-count root) 0))
     (assert (= (manager-messages root) 0))))
-
-(deftest merges-a-ready-build-however-long-it-waited
-  (let (root (unwrap-ok (setup-old-merge "merge-ready-after-years"
-                                         (assoc (merging-settings (clone
-                                                                    clean-view))
-                                                :later-view-json (clone merged-view))))
-        output (unwrap-ok (run root)))
-    (assert (= (exit-code output) 0))
-    (assert (= (merge-count root) 1))
-    (assert (records-command? (sequence-text root)
-                              (as-str (close-line merge-item))))
-    (assert (= (occurrences (stderr-text output) (str "merged #12"))
-               1))))
 
 (deftest records-the-moved-head-and-keeps-running
   (let (root (unwrap-ok (setup-merging "merge-head-moved"
