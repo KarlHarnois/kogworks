@@ -1,0 +1,123 @@
+(use support/recorded-commands count-command
+                               records-command?)
+
+(use support/factories/rmap-items ready-list->json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(defn setup (name settings state)
+  (let (root (str "target/knave/controller-tests/manager-restart-" name))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root) settings))
+    (unwrap-ok (write-text (as-str (str root "/sessions.json"))
+                           (as-str (listing-with-manager state))))
+    root))
+
+(defn listing-with-manager (state)
+  (replace-text
+    (listing-fixture)
+    "\"name\":\"fake-manager\",\"repo\":\"kogworks\",\"state\":\"waiting\""
+    (as-str (str "\"name\":\"fake-manager\",\"repo\":\"kogworks\",\"state\":\""
+                 state "\""))))
+
+(defn replace-text (text old new)
+  (-> text as-str (split old) collect (join new)))
+
+(defn listing-fixture ()
+  (unwrap-ok (slurp "tests/fixtures/ringleader/list.json")))
+
+(defn review-settings ()
+  (default-settings (unwrap-ok (slurp
+                                 "tests/fixtures/rmap/next/next-review.json"))
+                    (ready-list->json (vec))))
+
+(defn run-once (root)
+  (run root (vec (str "--once"))))
+
+(defn run-passes (root)
+  (run root
+       (vec (str "--poll")
+            (str "0")
+            (str "--session-check")
+            (str "0"))))
+
+(defn run (root args)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  args))
+
+(defn sequence-text (root)
+  (match (read-text (as-str (str root "/sequence")))
+    ((ok text) text)
+    ((err _) (str))))
+
+(defn count-of (text part)
+  (dec (len (collect (split (as-str text) part)))))
+
+(deftest restarts-and-prompts-an-exited-manager
+  (let (root (setup "exited" (review-settings) "exited")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? (sequence-text root)
+                              "ringleader restart fake-manager\nringleader send fake-manager kog restarted this session because it exited while it was the manager of roadmap fake-roadmap."))
+    (assert (contains? (stderr-text output)
+                       "controller  restarted fake-manager · was exited"))
+    (assert (not (records-command? (sequence-text root) "ringleader new")))))
+
+(deftest restarts-and-prompts-a-stopped-manager
+  (let (root (setup "stopped" (review-settings) "stopped")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? (sequence-text root)
+                              "ringleader restart fake-manager\nringleader send fake-manager kog restarted this session because it stopped"))
+    (assert (contains? (stderr-text output)
+                       "controller  restarted fake-manager · was stopped"))
+    (assert (not (records-command? (sequence-text root) "ringleader new")))))
+
+(deftest leaves-a-waiting-manager-alone
+  (let (root (setup "waiting" (review-settings) "waiting")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (not (records-command? (sequence-text root)
+                                   "ringleader restart fake-manager")))))
+
+(deftest logs-a-failed-manager-restart-and-keeps-running
+  (let (root (setup "restart-fails"
+                    (assoc (review-settings) :restart-exit 4)
+                    "exited")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (stderr-text output)
+                       "controller  fake-manager restart failed · `ringleader restart fake-manager` exited 4"))
+    (assert (not (records-command?
+                   (sequence-text root)
+                   "ringleader send fake-manager kog restarted")))))
+
+(deftest logs-a-failed-manager-prompt
+  (let (root (setup "prompt-fails"
+                    (assoc (review-settings) :manager-send-failures 1)
+                    "exited")
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (stderr-text output)
+                       "controller  restarted fake-manager · was exited, prompt failed · `ringleader send fake-manager"))))
+
+(deftest gives-up-on-the-manager-after-two-restarts
+  (let (root (setup "limit"
+                    (assoc (review-settings) :stop-after 5)
+                    "exited")
+        output (unwrap-ok (run-passes root)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (= (count-command (sequence-text root)
+                              "ringleader restart fake-manager")
+               2))
+    (assert (= (count-of (stderr-text output)
+                         "fake-manager still stuck · still exited after 2 restarts, so the controller leaves it")
+               1))))

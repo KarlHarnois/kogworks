@@ -14,40 +14,70 @@
 (use controller/session/step/watched-session restart-standing
                                              watched-session)
 
-(export counted-restart counted-restarts max-restarts
-        restart-left? restart-step session-restart-left?)
+(export ->restart-decision counted-restart counted-restarts
+        decide-restart max-restarts restart-decision
+        restart-left? restart-step restart-verdict
+        restartable? session-restart-left?)
 
 (def max-restarts 2)
+
+(defstruct restart-decision
+  :standing restart-standing
+  :verdict restart-verdict)
+
+(defenum restart-verdict
+  restart
+  give-up
+  keep)
 
 (type restart-step
   (fn (watched-session session-state (ref restart-tally))
     session-step))
 
 (defn restart-step (record state delivered)
-  (let (awake (assoc record :idle-since none))
-    (match (:standing awake)
-      ((restarted _) (restart-or-give-up awake state delivered))
-      (given-up (session-step/keep awake)))))
+  (let (decision (decide-restart (clone (:standing record))
+                                 (earlier-restarts (ref record) delivered)))
+    (decided-step (assoc record
+                         :idle-since none
+                         :standing (clone (:standing decision)))
+                  state
+                  (:verdict decision))))
+
+(type decide-restart
+  (fn (restart-standing int) restart-decision))
+
+(defn decide-restart (standing earlier)
+  (match standing
+    ((restarted count) (counted-decision count earlier))
+    (given-up (->restart-decision :standing restart-standing/given-up
+                                  :verdict restart-verdict/keep))))
+
+(type restartable?
+  (fn ((ref session-state)) bool))
+
+(defn restartable? (state)
+  (match state
+    (exited true)
+    (stopped true)
+    (_ false)))
 
 (type session-restart-left?
   (fn ((ref watched-session) (ref restart-tally))
     bool))
 
 (defn session-restart-left? (record delivered)
-  (match (:standing record)
-    ((restarted count)
-     (< (+ count
-           (restarts-of delivered
-                        (as-str (:session (:turn record)))))
-        max-restarts))
-    (given-up false)))
+  (let (decision (decide-restart (clone (:standing record))
+                                 (earlier-restarts record delivered)))
+    (match (:verdict decision)
+      (restart true)
+      (_ false))))
 
 (type counted-restart
   (fn ((ref restart-standing)) restart-standing))
 
 (defn counted-restart (standing)
   (match standing
-    ((restarted count) (restart-standing/restarted (inc count)))
+    ((restarted count) (next-restart count))
     (given-up restart-standing/given-up)))
 
 (type restart-left?
@@ -74,18 +104,31 @@
     ((restarted count) count)
     (given-up max-restarts)))
 
-(type restart-or-give-up
-  (fn (watched-session session-state (ref restart-tally))
+(type earlier-restarts
+  (fn ((ref watched-session) (ref restart-tally))
+    int))
+
+(defn earlier-restarts (record delivered)
+  (restarts-of delivered
+               (as-str (:session (:turn record)))))
+
+(type decided-step
+  (fn (watched-session session-state (ref restart-verdict))
     session-step))
 
-(defn restart-or-give-up (record state delivered)
-  (if (session-restart-left? (ref record) delivered)
-    (session-step/restart (->stuck-turn :record (assoc (clone record)
-                                                       :standing (counted-restart
-                                                                   (ref (:standing
-                                                                          record))))
-                                        :state state))
-    (session-step/give-up
-      (->stuck-turn :record (assoc record :standing restart-standing/given-up)
-                    :state state)
-      give-up-cause/restart-limit)))
+(defn decided-step (record state verdict)
+  (match verdict
+    (restart (session-step/restart (->stuck-turn :record record :state state)))
+    (give-up (session-step/give-up (->stuck-turn :record record :state state)
+                                   give-up-cause/restart-limit))
+    (keep (session-step/keep record))))
+
+(defn counted-decision (count earlier)
+  (if (< (+ count earlier) max-restarts)
+    (->restart-decision :standing (next-restart count)
+                        :verdict restart-verdict/restart)
+    (->restart-decision :standing restart-standing/given-up
+                        :verdict restart-verdict/give-up)))
+
+(defn next-restart (count)
+  (restart-standing/restarted (inc count)))
