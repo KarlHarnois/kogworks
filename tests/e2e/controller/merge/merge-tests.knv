@@ -1,4 +1,5 @@
-(use support/recorded-commands count-command
+(use support/recorded-commands command-position
+                               count-command
                                records-command?)
 
 (use support/factories/rmap-events an-event-document
@@ -190,6 +191,27 @@
                           (str "merged-view-" merge-pr ".json")
                           merged-view)
             _ (write-file root (str "view-" merge-pr "-fail-2") (str)))
+    (ok root)))
+
+(defn setup-behind-after-merge (name)
+  (let-try (root (setup-two-merged name)
+            _ (write-file root
+                          (str "view-" second-pr "-after-merge.json")
+                          behind-view))
+    (ok root)))
+
+(defn setup-two-merged (name)
+  (let-try (root (setup-two name
+                            (assoc (merge-settings)
+                                   :items-json (merging-items (vec (clone
+                                                                     merge-item)
+                                                                   (clone second-item)))))
+            _ (write-file root
+                          (str "merged-view-" merge-pr ".json")
+                          merged-view)
+            _ (write-file root
+                          (str "merged-view-" second-pr ".json")
+                          merged-view))
     (ok root)))
 
 (defn setup-outage-then-busy-claim (name)
@@ -556,6 +578,9 @@
   (str "gh pr view " pr
        " --json state,headRefOid,mergeStateStatus,mergeable,baseRefName,statusCheckRollup\n"))
 
+(defn update-branch-line (pr)
+  (str "gh pr update-branch " pr "\n"))
+
 (defn close-line (item) (str "rmap item close " item "\n"))
 
 (defn merge-settings ()
@@ -786,8 +811,8 @@
     (assert (stderr-has? output (str "Resource not accessible")))
     (assert (not (records-command? (sequence-text root) "rmap item close")))))
 
-(deftest merges-at-most-one-pull-request-per-pass
-  (let (root (unwrap-ok (setup-two "merge-one-per-pass"
+(deftest merges-no-other-build-while-github-finishes-a-merge
+  (let (root (unwrap-ok (setup-two "merge-requested-then-second"
                                    (assoc (merge-settings)
                                           :items-json (merging-items (vec
                                                                        (clone merge-item)
@@ -803,6 +828,29 @@
                     (resume-view-line second-pr)
                     (next-line)
                     (ready-line))))))
+
+(deftest merges-every-ready-pull-request-in-one-pass
+  (let (root (unwrap-ok (setup-two-merged "merge-every-ready"))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? sequence (as-str (merge-line merge-pr))))
+    (assert (records-command? sequence (as-str (merge-line second-pr))))
+    (assert (records-command? sequence (as-str (close-line merge-item))))
+    (assert (records-command? sequence
+                              (as-str (close-line second-item))))))
+
+(deftest reads-the-next-merge-state-again-after-a-merge
+  (let (root (unwrap-ok (setup-behind-after-merge "merge-then-behind"))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (< (command-position sequence (as-str (merge-line merge-pr)))
+               (command-position sequence
+                                 (as-str (resume-view-line second-pr)))))
+    (assert (records-command? sequence
+                              (as-str (update-branch-line second-pr))))
+    (assert (= (merge-count root) 1))))
 
 (deftest merges-nothing-after-a-merged-build-fails-to-close
   (let (root (unwrap-ok (setup "merge-close-fails-then-second"
