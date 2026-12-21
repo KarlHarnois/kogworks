@@ -1,0 +1,110 @@
+(use support/recorded-commands count-command
+                               records-command?)
+
+(use support/factories/rmap-items an-item-document
+                                  an-item-show-document
+                                  item-show->json
+                                  ready-list->json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(def prompt-sub-line
+  "user  permission prompt · Do you want to proceed?")
+
+(def worker-send "ringleader send build-rm-aee9")
+
+(defn setup (name stop-after)
+  (let (root (str "target/knave/controller-tests/prompt-" name))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root)
+                            (assoc (default-settings (rmap-fixture "next/next-work-unnotified.json")
+                                                     (ready-list->json (vec)))
+                                   :stop-after stop-after)))
+    (write-root-file root "sessions.json" (prompt-listing))
+    (write-root-file root "item-rm-aee9.json" (worker-item))
+    root))
+
+(defn worker-item ()
+  (item-show->json (assoc (an-item-show-document)
+                          :item (assoc (an-item-document)
+                                       :id (str "rm-aee9")
+                                       :title (str "Add stats")
+                                       :kind (str "build")
+                                       :status (str "dispatched")))))
+
+(defn write-root-file (root name text)
+  (unwrap-ok (write-text (as-str (str root "/" name))
+                         (as-str text))))
+
+(defn prompt-listing ()
+  (unwrap-ok (read-text "tests/fixtures/ringleader/list-prompt.json")))
+
+(defn left-prompt-listing ()
+  (replace-text (prompt-listing)
+                "\"prompt\":\"Do you want to proceed?\",\"repo\":\"kogworks\",\"state\":\"prompt\""
+                "\"prompt\":null,\"repo\":\"kogworks\",\"state\":\"waiting\""))
+
+(defn replace-text (text old new)
+  (-> text as-str (split old) collect (join new)))
+
+(defn rmap-fixture (name)
+  (unwrap-ok (read-text (as-str (str "tests/fixtures/rmap/" name)))))
+
+(defn run-with-stall (root stall)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll")
+                       (str "0")
+                       (str "--session-check")
+                       (str "0")
+                       (str "--stall")
+                       (str stall))))
+
+(defn sequence-text (root) (text-of root "sequence"))
+
+(defn text-of (root name)
+  (match (read-text (as-str (str root "/" name)))
+    ((ok text) text)
+    ((err _) (str))))
+
+(defn recorded-notices (root)
+  (text-of root "notices/rm-aee9/permission-prompt"))
+
+(defn count-of (text part)
+  (dec (len (collect (split (as-str text) part)))))
+
+(deftest tells-the-user-once-about-a-prompt-within-the-stall-time
+  (let (root (setup "once" 4)
+        output (unwrap-ok (run-with-stall root 3600)))
+    (assert (= (exit-code output) 1))
+    (assert (= (count-of (stderr-text output) prompt-sub-line) 1))
+    (assert (starts-with? (as-str (recorded-notices root)) "1 "))
+    (assert (not (records-command? (sequence-text root) worker-send)))))
+
+(deftest tells-the-user-again-after-the-stall-time-while-the-prompt-stays
+  (let (root (setup "repeat" 4)
+        output (unwrap-ok (run-with-stall root 0)))
+    (assert (= (exit-code output) 1))
+    (assert (= (count-of (stderr-text output) prompt-sub-line) 3))
+    (assert (starts-with? (as-str (recorded-notices root)) "3 "))
+    (assert (not (records-command? (sequence-text root) worker-send)))))
+
+(deftest nudges-as-usual-once-the-session-leaves-its-prompt
+  (let (root (setup "leaves" 4))
+    (write-root-file root "sessions-3.json"
+                     (left-prompt-listing))
+    (write-root-file root "sessions-4.json"
+                     (left-prompt-listing))
+    (let (output (unwrap-ok (run-with-stall root 0)))
+      (assert (= (exit-code output) 1))
+      (assert (= (count-of (stderr-text output) prompt-sub-line) 1))
+      (assert (contains? (stderr-text output)
+                         "nudged build-rm-aee9 · idle 0m"))
+      (assert (= (count-command (sequence-text root) worker-send) 1)))))
