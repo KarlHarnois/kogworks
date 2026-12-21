@@ -1,5 +1,5 @@
 (module
-  "Restarts or nudges a worker or reviewer session that is stuck on its turn, prompts it to continue, and reports the outcome of each step on a session.")
+  "Restarts or nudges a worker or reviewer session that is stuck on its turn, prompts it to continue, and reports the outcome of each step on a session, and restarts any named session with a given prompt.")
 
 (use controller/failure/failure controller-error)
 (use controller/log/log-mark last-line)
@@ -17,21 +17,22 @@
 (use controller/session/session-route runner-of
                                       session-route)
 
-(use controller/session/session-outcome fault->notice
-                                        session-fault
-                                        session-success
-                                        success-status
-                                        success-text)
+(use controller/session/revival/session-outcome fault->notice
+                                                session-fault
+                                                session-success
+                                                success-status
+                                                success-text)
 
-(use controller/session/session-prompt nudge-prompt
-                                       restart-prompt)
+(use controller/session/revival/session-prompt nudge-prompt
+                                               restart-prompt)
 
 (use controller/session/step/session-step stuck-turn)
 (use controller/session/turn/session-turn session-turn)
 (use controller/log/item/turn-log print-turn)
 (use duration seconds->whole-minutes)
 
-(export nudge-session report-outcome restart-session)
+(export nudge-session report-outcome restart-and-prompt
+        restart-session)
 
 (type restart-session
   (fn ((ref session-route)
@@ -41,7 +42,10 @@
 
 (defn restart-session (route stuck unsent)
   (report-outcome route stuck
-                  (restart-and-prompt route stuck)
+                  (restart-and-prompt route
+                                      (:session (turn-of stuck))
+                                      (restart-prompt (turn-of stuck)
+                                                      (:state stuck)))
                   unsent))
 
 (type nudge-session
@@ -75,23 +79,20 @@
                             unsent))))
 
 (type restart-and-prompt
-  (fn ((ref session-route) (ref stuck-turn))
+  (fn ((ref session-route) (ref string) string)
     (result session-success session-fault)))
 
-(defn restart-and-prompt (route stuck)
-  (match (run-runner route
-                     (runner-request/restart (clone (:session (turn-of
-                                                                stuck)))))
-    ((ok _) (prompt-restarted route stuck))
+(defn restart-and-prompt (route session prompt)
+  (match (run-runner route (runner-request/restart (clone session)))
+    ((ok _) (prompt-restarted route session prompt))
     ((err failure) (err (session-fault/restart-failed failure)))))
 
 (type prompt-restarted
-  (fn ((ref session-route) (ref stuck-turn))
+  (fn ((ref session-route) (ref string) string)
     (result session-success session-fault)))
 
-(defn prompt-restarted (route stuck)
-  (match (send-session route stuck
-                       (restart-prompt (turn-of stuck) (:state stuck)))
+(defn prompt-restarted (route session prompt)
+  (match (send-session route session prompt)
     ((ok _) (ok session-success/restarted))
     ((err failure)
      (err (session-fault/restart-prompt-failed failure)))))
@@ -102,21 +103,21 @@
 
 (defn nudge (route stuck idle)
   (let (minutes (seconds->whole-minutes idle))
-    (match (send-session route stuck
+    (match (send-session route
+                         (:session (turn-of stuck))
                          (nudge-prompt (turn-of stuck) minutes))
       ((ok _) (ok (session-success/nudged minutes)))
       ((err failure)
        (err (session-fault/nudge-failed minutes failure))))))
 
 (type send-session
-  (fn ((ref session-route) (ref stuck-turn) string)
+  (fn ((ref session-route) (ref string) string)
     (result string controller-error)))
 
-(defn send-session (route stuck message)
+(defn send-session (route session message)
   (run-command route
                (send-command-for (runner-of route)
-                                 (->send-request :session (clone (:session (turn-of
-                                                                             stuck)))
+                                 (->send-request :session (clone session)
                                                  :message message))))
 
 (type print-success
