@@ -3,6 +3,10 @@
 
 (use support/factories/rmap-items ready-list->json)
 
+(use support/factories/rmap-next next-action-of
+                                 next-list->json
+                                 unnotified-entry)
+
 (use support/fixtures/controller-fixture default-settings
                                          prepare-repo
                                          read-text
@@ -11,14 +15,20 @@
                                          write-fakes
                                          write-text)
 
-(def passes-past-one-renewal 25)
+(def passes-past-one-renewal 6)
+
+(def user-waits 20)
 
 (def renewal-line
   "controller  replaced fake-manager with a fresh session after 20 notices")
 
-(defn setup (name fixture state)
+(defenum manager-wait
+  none-for-manager
+  one-for-manager)
+
+(defn setup (name wait state)
   (let (root (str "target/knave/controller-tests/manager-renewal-" name)
-        settings (assoc (default-settings (fixture-text fixture)
+        settings (assoc (default-settings (next-text wait)
                                           (ready-list->json (vec)))
                         :stop-after passes-past-one-renewal))
     (unwrap-ok (prepare-repo (as-str root)))
@@ -27,9 +37,25 @@
                            (as-str (listing-with-manager state))))
     root))
 
-(defn fixture-text (fixture)
-  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/next/"
-                                 fixture ".json")))))
+(defn next-text (wait)
+  (next-list->json (with-manager-wait (user-wait-entries) wait)))
+
+(defn user-wait-entries ()
+  (collect (map (range 0 user-waits)
+             (fn (index)
+               (unnotified-entry (str "rm-u" (+ 10 index))
+                                 "research"
+                                 (next-action-of "accept-report" "user"))))))
+
+(defn with-manager-wait (entries wait)
+  (match wait
+    (none-for-manager entries)
+    (one-for-manager (do
+                       (push! entries
+                              (unnotified-entry
+                                "rm-m1" "research"
+                                (next-action-of "accept-report" "manager")))
+                       entries))))
 
 (defn listing-with-manager (state)
   (replace-text
@@ -60,7 +86,7 @@
   (dec (len (collect (split (as-str text) part)))))
 
 (deftest replaces-a-waiting-manager-after-20-notices
-  (let (root (setup "waiting" "next-waiting-user" "waiting")
+  (let (root (setup "waiting" manager-wait/none-for-manager "waiting")
         output (unwrap-ok (run-passes root)))
     (assert (contains? (stderr-text output) "poll limit"))
     (assert (records-command? (sequence-text root)
@@ -74,7 +100,7 @@
     (assert (= (count-of (stderr-text output) renewal-line) 1))))
 
 (deftest keeps-a-working-manager
-  (let (root (setup "working" "next-waiting-user" "working")
+  (let (root (setup "working" manager-wait/none-for-manager "working")
         output (unwrap-ok (run-passes root)))
     (assert (contains? (stderr-text output) "poll limit"))
     (assert (not (records-command? (sequence-text root)
@@ -82,7 +108,7 @@
     (assert (not (contains? (stderr-text output) "with a fresh session")))))
 
 (deftest keeps-a-manager-that-an-action-waits-on
-  (let (root (setup "awaited" "next-waiting-manager" "waiting")
+  (let (root (setup "awaited" manager-wait/one-for-manager "waiting")
         output (unwrap-ok (run-passes root)))
     (assert (contains? (stderr-text output) "poll limit"))
     (assert (not (records-command? (sequence-text root)
@@ -90,7 +116,7 @@
     (assert (not (contains? (stderr-text output) "with a fresh session")))))
 
 (deftest logs-a-refused-delete-and-keeps-the-manager
-  (let (root (setup "refused" "next-waiting-user" "waiting")
+  (let (root (setup "refused" manager-wait/none-for-manager "waiting")
         _ (unwrap-ok (write-text (as-str (str root "/held-deletes"))
                                  "fake-manager\n"))
         output (unwrap-ok (run-passes root)))
@@ -101,7 +127,8 @@
                                    "ringleader new --name fake-manager")))))
 
 (deftest tries-the-replace-again-after-a-failed-start
-  (let (root (setup "start-fails" "next-waiting-user" "waiting")
+  (let (root (setup "start-fails"
+                    manager-wait/none-for-manager "waiting")
         _ (unwrap-ok (write-text (as-str (str root "/new-fail-once")) ""))
         output (unwrap-ok (run-passes root)))
     (assert (contains? (stderr-text output) "poll limit"))
@@ -113,5 +140,5 @@
                               "ringleader new --name fake-manager")
                2))
     (assert (= (count-of (stderr-text output)
-                         "controller  replaced fake-manager with a fresh session after 21 notices")
+                         "controller  replaced fake-manager with a fresh session after 20 notices")
                1))))
