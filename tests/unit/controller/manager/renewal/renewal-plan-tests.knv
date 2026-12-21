@@ -1,0 +1,78 @@
+(use controller/failure/failure controller-error)
+(use support/factories/failures an-action-failure)
+
+(use controller/manager/renewal/renewal-plan notice-limit
+                                             notices-after
+                                             plan-renewal
+                                             renewal-step)
+
+(use controller/rmap/next-line parse-next-response)
+(use controller/runner/runner session-state)
+(use json parse-json)
+
+(use support/factories/rmap-next a-next-item next-action-of
+                                 next-list->json
+                                 rmap-next-entry)
+
+(use support/factories/runner-sessions a-runner-session)
+(use support/factories/session-views a-session-view)
+
+(defn plan (state notices actor)
+  (plan-renewal (ref (view-with-manager state))
+                "fake-manager" notices
+                (ref (lines-waiting-on actor))))
+
+(defn view-with-manager (state)
+  (assoc (a-session-view)
+         :listed (vec (assoc (a-runner-session)
+                             :name (str "fake-manager")
+                             :state state))))
+
+(defn lines-waiting-on (actor)
+  (unwrap-ok (parse-next-response
+               (unwrap-ok (parse-json (as-str (next-list->json
+                                                (vec (rmap-next-entry/item
+                                                       (assoc (a-next-item)
+                                                              :next-actions (vec
+                                                                              (next-action-of
+                                                                                "accept-report"
+                                                                                actor))))))))))))
+
+(deftest renews-a-waiting-manager-at-the-notice-limit
+  (assert (= notice-limit 20))
+  (assert (= (plan session-state/waiting 20 "user")
+             renewal-step/renew)))
+
+(deftest renews-a-waiting-manager-past-the-notice-limit
+  (assert (= (plan session-state/waiting 23 "controller")
+             renewal-step/renew)))
+
+(deftest keeps-a-manager-below-the-notice-limit
+  (assert (= (plan session-state/waiting 19 "user") renewal-step/keep)))
+
+(deftest keeps-a-working-manager
+  (assert (= (plan session-state/working 20 "user") renewal-step/keep)))
+
+(deftest keeps-a-manager-that-an-action-waits-on
+  (assert (= (plan session-state/waiting 20 "manager")
+             renewal-step/keep)))
+
+(deftest starts-a-manager-that-the-runner-does-not-list
+  (assert (= (plan-renewal (ref (view-with-manager session-state/waiting))
+                           "other-manager" 20
+                           (ref (lines-waiting-on "manager")))
+             renewal-step/start)))
+
+(deftest leaves-an-unlisted-manager-below-the-notice-limit
+  (assert (= (plan-renewal (ref (view-with-manager session-state/waiting))
+                           "other-manager" 19
+                           (ref (lines-waiting-on "user")))
+             renewal-step/keep)))
+
+(deftest a-replace-resets-the-notice-count
+  (assert (= (notices-after (ref (ok (do))) 20) 0)))
+
+(deftest a-failed-replace-keeps-the-notice-count
+  (assert (= (notices-after (ref (err (controller-error/command-failed (an-action-failure))))
+                            21)
+             21)))

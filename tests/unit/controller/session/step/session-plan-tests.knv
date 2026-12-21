@@ -7,10 +7,13 @@
 
 (use controller/session/step/watched-session fresh-record
                                              nudge-standing
+                                             prompt-standing
                                              restart-standing
-                                             start-standing)
+                                             start-standing
+                                             watched-session)
 
 (use controller/session/turn/session-turn session-claim
+                                          turn-context
                                           turn-kind)
 
 (use support/factories/runner-sessions a-runner-session)
@@ -29,7 +32,8 @@
                       (ref (vec (build-a-work)))
                       (ref (view-of (vec (listed "build-a" "kogworks" state))))
                       (ref (clock-at now))
-                      (ref (no-restarts))))
+                      (ref (no-restarts))
+                      (ref (vec))))
 
 (defn clock-at (now)
   (assoc (an-idle-clock) :now now :stall 900))
@@ -42,14 +46,16 @@
                       (ref (vec turn))
                       (ref (view-of (vec)))
                       (ref (clock-at now))
-                      (ref (no-restarts))))
+                      (ref (no-restarts))
+                      (ref (vec))))
 
 (defn steps-without-turn-state (previous turns sessions)
   (plan-session-steps (ref previous)
                       (ref turns)
                       (ref (view-of sessions))
                       (ref (clock-at 0))
-                      (ref (no-restarts))))
+                      (ref (no-restarts))
+                      (ref (vec))))
 
 (defn view-of (sessions)
   (assoc (a-session-view)
@@ -81,6 +87,10 @@
   (assoc (fresh-record turn)
          :starts (retrying-since first-try retries)))
 
+(defn told-started-a ()
+  (assoc (started-record (build-a-work) 0 0)
+         :prompt (prompt-standing/told (some (str "Do you want to proceed?")))))
+
 (defn retrying-since (first-try retries)
   (start-standing/retrying (assoc (a-start-retries)
                                   :first-try first-try
@@ -100,7 +110,9 @@
          :claim session-claim/waiting-on-manager))
 
 (defn build-b-fix ()
-  (turn-of "rm-5a92" turn-kind/fix "build-b"))
+  (turn-of "rm-5a92"
+           (turn-kind/fix turn-context/kept)
+           "build-b"))
 
 (defn review-b-review ()
   (turn-of "rm-5a92" turn-kind/review "review-b"))
@@ -120,6 +132,23 @@
          :state state
          :worktree none))
 
+(type kept-records
+  (fn ((ref (vec session-step)))
+    (vec watched-session)))
+
+(defn kept-records (steps)
+  (reduce steps (vec) with-kept))
+
+(defn with-kept (kept step)
+  (match step
+    ((keep record) (do (push! kept (clone record)) kept))
+    (_ kept)))
+
+(defn prompt-a (standing idle-since)
+  (assoc (fresh-record (build-a-work))
+         :prompt standing
+         :idle-since idle-since))
+
 (deftest plans-a-first-restart-for-an-exited-session-on-its-turn
   (assert (= (steps-for-a (vec) session-state/exited)
              (vec (session-step/restart (exited-a (restart-standing/restarted
@@ -134,11 +163,20 @@
 (deftest plans-nothing-for-a-working-session-without-a-record
   (assert (empty? (steps-for-a (vec) session-state/working))))
 
-(deftest keeps-the-count-of-a-working-session-on-the-same-turn
-  (assert (= (steps-for-a (vec (record-a (restart-standing/restarted 1)))
+(deftest resets-the-count-of-a-restarted-session-that-works-again
+  (assert (= (steps-for-a (vec (record-a (restart-standing/restarted 2)))
                           session-state/working)
              (vec (session-step/keep (record-a (restart-standing/restarted
-                                                 1)))))))
+                                                 0)))))))
+
+(deftest restarts-a-reset-session-that-stops-again-as-a-first-restart
+  (let (recovered (steps-for-a (vec (record-a (restart-standing/restarted 2)))
+                               session-state/working))
+    (assert (= (steps-for-a (kept-records (ref recovered))
+                            session-state/stopped)
+               (vec (session-step/restart
+                      (assoc (exited-a (restart-standing/restarted 1))
+                             :state session-state/stopped)))))))
 
 (deftest drops-the-count-once-rmap-no-longer-names-the-turn
   (assert (empty? (steps-without-turn-state
@@ -181,6 +219,11 @@
                                         (started-record (build-a-work) 0 0)
                                         start-kind/replace))))))
 
+(deftest forgets-the-prompt-of-a-session-the-runner-no-longer-lists
+  (assert (= (steps-with-nothing-listed (vec (told-started-a))
+                                        (build-a-work))
+             (vec (session-step/keep (started-record (build-a-work) 0 0))))))
+
 (deftest plans-a-first-start-for-a-missing-live-reviewer
   (assert (= (steps-with-nothing-listed (vec) (review-b-review))
              (vec (session-step/start (missing-of
@@ -212,11 +255,11 @@
                                        :starts (retrying-since 0 0))
                                 start-kind/replace))))))
 
-(deftest keeps-the-restart-count-of-a-waiting-session
+(deftest resets-the-restart-count-of-a-waiting-session
   (assert (= (steps-for-a-at (vec (record-a (restart-standing/restarted 1)))
                              session-state/waiting 60)
              (vec (session-step/keep (assoc (record-a (restart-standing/restarted
-                                                        1))
+                                                        0))
                                             :idle-since (some 60)))))))
 
 (deftest clears-the-idle-time-of-a-session-that-works-again
@@ -280,3 +323,19 @@
   (assert (= (steps-for-a-at (vec (started-record (build-a-work) 0 2))
                              session-state/working 150)
              (vec (session-step/keep (fresh-record (build-a-work)))))))
+
+(deftest asks-the-user-instead-of-nudging-a-session-at-a-permission-prompt
+  (assert (= (steps-for-a-at (vec (prompt-a prompt-standing/clear (some 0)))
+                             (session-state/prompt (some (str "Do you want to proceed?")))
+                             5000)
+             (vec (session-step/ask-user (prompt-a (prompt-standing/told (some
+                                                                           (str "Do you want to proceed?")))
+                                                   none)
+                                         (some (str "Do you want to proceed?")))))))
+
+(deftest starts-the-idle-time-afresh-when-a-session-leaves-its-prompt
+  (assert (= (steps-for-a-at (vec (prompt-a (prompt-standing/told (some (str "Do you want to proceed?")))
+                                            none))
+                             session-state/waiting 5000)
+             (vec (session-step/keep (prompt-a prompt-standing/clear
+                                               (some 5000)))))))

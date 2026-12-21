@@ -1,5 +1,5 @@
 (module
-  "Delivers a message to a worker session: reads its state from the runner, restarts it first when it exited or stopped with restarts left, then sends the message, and names the session it restarted beside the outcome.")
+  "Delivers a message to a worker session: reads its state from the runner, restarts it first when it exited or stopped with restarts left, holds the message while it waits on a permission prompt, then sends the message, and names the session it restarted beside the outcome.")
 
 (use controller/log/item/item-printer print-session)
 (use controller/log/item-state/log-status log-status)
@@ -26,7 +26,7 @@
                                       revival-step-of)
 
 (export ->worker-message deliver-to-worker delivery-outcome
-        worker-message)
+        send-message worker-message)
 
 (defstruct worker-message
   :item string
@@ -54,6 +54,20 @@
      (unrevived (delivery-outcome/undelivered (delivery-fault/listing-failed
                                                 failure))))))
 
+(type send-message
+  (fn ((ref session-route) (ref worker-message))
+    delivery-outcome))
+
+(defn send-message (route message)
+  (match (run-command route
+                      (send-command-for (runner-of route)
+                                        (->send-request :session (clone (:session
+                                                                          message))
+                                                        :message (clone (:text message)))))
+    ((ok _) delivery-outcome/delivered)
+    ((err failure)
+     (delivery-outcome/undelivered (delivery-fault/send-failed failure)))))
+
 (type listed-state
   (fn ((ref session-view) (ref string))
     (option session-state)))
@@ -73,7 +87,10 @@
     ((restart state) (restart-then-send route message state))
     ((refuse state)
      (unrevived (delivery-outcome/undelivered (delivery-fault/restart-refused
-                                                state))))))
+                                                state))))
+    ((hold question)
+     (unrevived (delivery-outcome/undelivered (delivery-fault/at-prompt
+                                                question))))))
 
 (type restart-then-send
   (fn ((ref session-route) (ref worker-message) session-state)
@@ -90,20 +107,6 @@
     ((err failure)
      (unrevived (delivery-outcome/undelivered (delivery-fault/restart-failed
                                                 failure))))))
-
-(type send-message
-  (fn ((ref session-route) (ref worker-message))
-    delivery-outcome))
-
-(defn send-message (route message)
-  (match (run-command route
-                      (send-command-for (runner-of route)
-                                        (->send-request :session (clone (:session
-                                                                          message))
-                                                        :message (clone (:text message)))))
-    ((ok _) delivery-outcome/delivered)
-    ((err failure)
-     (delivery-outcome/undelivered (delivery-fault/send-failed failure)))))
 
 (type print-restart
   (fn ((ref session-route) (ref worker-message) session-state)

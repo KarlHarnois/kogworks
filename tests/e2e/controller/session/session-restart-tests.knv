@@ -86,6 +86,38 @@
     "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"exited\""
     "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"working\""))
 
+(defn setup-fix-round (name stop-after listing)
+  (setup-fix-round-with name
+                        (assoc (settings-for "next/next-fix.json")
+                               :stop-after stop-after)
+                        listing))
+
+(defn setup-fix-round-with (name settings listing)
+  (let (root (setup name
+                    (assoc settings
+                           :rulings-json (rmap-fixture
+                                           "fix-round/rulings.json"))))
+    (write-rmap-log root "rm-5a92"
+                    (rmap-fixture "log/log-fix-1.json"))
+    (unwrap-ok (write-text (as-str (str root "/sessions.json"))
+                           (as-str listing)))
+    (unwrap-ok (write-text (as-str (str root "/item-rm-5a92.json"))
+                           (as-str (rmap-fixture
+                                     "fix-round/item-first-round.json"))))
+    (unwrap-ok (write-text (as-str (str root "/reports.json"))
+                           (as-str (rmap-fixture
+                                     "fix-round/reports-done.json"))))
+    (unwrap-ok (write-text (as-str (str root "/report-1.json"))
+                           (as-str (rmap-fixture
+                                     "fix-round/report-done.json"))))
+    root))
+
+(defn waiting-b-listing ()
+  (replace-text
+    (listing-fixture)
+    "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"stopped\""
+    "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"waiting\""))
+
 (defn write-rmap-log (root item text)
   (unwrap-ok (write-text (as-str (str root "/log-" item ".json"))
                          (as-str text))))
@@ -196,7 +228,7 @@
     (assert (not (records-command? (sequence-text root)
                                    "ringleader send build-z")))))
 
-(deftest gives-up-when-a-session-alternates-between-working-and-exited
+(deftest restarts-a-session-that-runs-between-exits-as-a-first-restart
   (let (root (setup "alternating"
                     (assoc (settings-for "next/next-work.json") :stop-after 8)))
     (write-listing root 2 (working-a-listing))
@@ -206,16 +238,13 @@
       (assert (contains? (stderr-text output) "poll limit"))
       (assert (= (count-command (sequence-text root)
                                 "ringleader restart build-a")
-                 2))
+                 4))
       (assert (= (count-command (sequence-text root)
                                 "ringleader send fake-manager work: rm-dae9: session build-a is still exited after 2 restarts")
-                 1)))))
+                 0)))))
 
 (deftest starts-a-fresh-count-when-a-second-fix-round-starts-between-checks
-  (let (root (setup "second-fix-round"
-                    (assoc (settings-for "next/next-fix.json") :stop-after 6)))
-    (write-rmap-log root "rm-5a92"
-                    (rmap-fixture "log/log-fix-1.json"))
+  (let (root (setup-fix-round "second-fix-round" 6 (listing-fixture)))
     (write-rmap-log-call root "rm-5a92" 4
                          (rmap-fixture "log/log-fix-2.json"))
     (write-rmap-log-call root "rm-5a92" 5
@@ -225,6 +254,9 @@
       (assert (= (count-command (sequence-text root)
                                 "ringleader restart build-b")
                  4))
+      (assert (= (count-command (sequence-text root)
+                                "rmap item notify rm-5a92 --session build-b --notice fix-round-start")
+                 2))
       (assert (= (count-command (sequence-text root)
                                 "ringleader send fake-manager fix: rm-5a92: session build-b is still stopped after 2 restarts")
                  1)))))
@@ -591,3 +623,75 @@
       (assert (contains? (stderr-text output) "controller stopped"))
       (assert (not (records-command? (sequence-text root) "ringleader send")))
       (assert (not (contains? (stderr-text output) "start failed"))))))
+
+(deftest clears-a-waiting-worker-and-sends-the-fix-prompt-when-the-manager-moves-its-build-to-fixing
+  (let (root (setup-fix-round "fresh-fix-waiting" 0 (waiting-b-listing))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root)
+                       "ringleader send build-b /clear\nringleader send build-b kogworks cleared this session's context to start a fix round on rm-5a92"))
+    (assert (not (contains? (sequence-text root)
+                            "ringleader restart build-b")))
+    (assert (contains?
+              (stderr-text output)
+              "cleared build-b · fix round starts with a fresh context"))))
+
+(deftest restarts-a-stopped-worker-before-it-clears-it-for-a-fresh-fix-round
+  (let (root (setup-fix-round "fresh-fix-stopped" 0 (listing-fixture))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (contains? (sequence-text root)
+                       "rmap item notify rm-5a92 --session build-b --notice fix-round-start --json\nringleader restart build-b\nringleader send build-b /clear\nringleader send build-b kogworks cleared this session's context"))))
+
+(deftest clears-a-worker-once-per-fix-round
+  (let (root (setup-fix-round "fresh-fix-once" 4 (waiting-b-listing))
+        output (unwrap-ok (run-passes root 0)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (= (count-of (sequence-text root)
+                         "ringleader send build-b /clear")
+               1))))
+
+(deftest leaves-a-working-worker-alone-on-a-fresh-fix-round
+  (let (root (setup-fix-round "fresh-fix-working" 0
+                              (replace-text (listing-fixture)
+                                            "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"stopped\""
+                                            "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"working\""))
+        output (unwrap-ok (run-once root)))
+    (assert (= (exit-code output) 0))
+    (assert (not (contains? (sequence-text root) "send build-b")))))
+
+(deftest tells-the-manager-when-the-fix-prompt-fails-and-clears-the-worker-once
+  (let (root (setup-fix-round-with "fresh-fix-prompt-failure"
+                                   (assoc (settings-for "next/next-fix.json")
+                                          :stop-after 3
+                                          :send-failures 1)
+                                   (replace-text (waiting-b-listing)
+                                                 "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"exited\""
+                                                 "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"working\""))
+        output (unwrap-ok (run-passes root 0)))
+    (assert (contains? (sequence-text root)
+                       "rmap holds the start of the fix round in session build-b, but its fix prompt failed"))
+    (assert (= (count-of (sequence-text root)
+                         "\nringleader send build-b /clear\n")
+               1))
+    (assert (= (count-of (sequence-text root)
+                         "rmap item notify rm-5a92 --session build-b --notice fix-round-start")
+               1))
+    (assert (contains? (stderr-text output) "build-b fix prompt failed"))))
+
+(deftest clears-a-waiting-worker-once-across-two-runs-on-the-same-fix-round
+  (let (root (setup-fix-round "fresh-fix-two-runs" 0 (waiting-b-listing)))
+    (write-rmap-log root "rm-5a92"
+                    (rmap-fixture "fix-round/log-sent-back.json"))
+    (write-rmap-log root "rm-5a92-noticed"
+                    (rmap-fixture "fix-round/log-round-started.json"))
+    (let (first (unwrap-ok (run-once root))
+          second (unwrap-ok (run-once root)))
+      (assert (= (exit-code first) 0))
+      (assert (= (exit-code second) 0))
+      (assert (= (count-of (sequence-text root)
+                           "ringleader send build-b /clear")
+                 1))
+      (assert (= (count-of (sequence-text root)
+                           "rmap item notify rm-5a92 --session build-b --notice fix-round-start")
+                 1)))))

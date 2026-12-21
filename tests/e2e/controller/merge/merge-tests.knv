@@ -1,4 +1,5 @@
-(use support/recorded-commands count-command
+(use support/recorded-commands command-position
+                               count-command
                                records-command?)
 
 (use support/factories/rmap-events an-event-document
@@ -84,8 +85,14 @@
        " read tcp 192.168.10.162:54898->140.82.113.5:443:"
        " read: connection timed out"))
 
-(def bad-credentials-error
-  (str "gh: Bad credentials (HTTP 401)"))
+(def bad-credentials-fixture
+  "tests/fixtures/gh/pr-view-bad-credentials-error.txt")
+
+(def server-error-fixture
+  "tests/fixtures/gh/graphql-something-went-wrong-error.txt")
+
+(def missing-pull-request-fixture
+  "tests/fixtures/gh/pr-view-not-found-error.txt")
 
 (def merge-in-progress-error
   (str "GraphQL: Merge already in progress (mergePullRequest)"))
@@ -184,6 +191,27 @@
                           (str "merged-view-" merge-pr ".json")
                           merged-view)
             _ (write-file root (str "view-" merge-pr "-fail-2") (str)))
+    (ok root)))
+
+(defn setup-behind-after-merge (name)
+  (let-try (root (setup-two-merged name)
+            _ (write-file root
+                          (str "view-" second-pr "-after-merge.json")
+                          behind-view))
+    (ok root)))
+
+(defn setup-two-merged (name)
+  (let-try (root (setup-two name
+                            (assoc (merge-settings)
+                                   :items-json (merging-items (vec (clone
+                                                                     merge-item)
+                                                                   (clone second-item)))))
+            _ (write-file root
+                          (str "merged-view-" merge-pr ".json")
+                          merged-view)
+            _ (write-file root
+                          (str "merged-view-" second-pr ".json")
+                          merged-view))
     (ok root)))
 
 (defn setup-outage-then-busy-claim (name)
@@ -550,6 +578,9 @@
   (str "gh pr view " pr
        " --json state,headRefOid,mergeStateStatus,mergeable,baseRefName,statusCheckRollup\n"))
 
+(defn update-branch-line (pr)
+  (str "gh pr update-branch " pr "\n"))
+
 (defn close-line (item) (str "rmap item close " item "\n"))
 
 (defn merge-settings ()
@@ -780,8 +811,8 @@
     (assert (stderr-has? output (str "Resource not accessible")))
     (assert (not (records-command? (sequence-text root) "rmap item close")))))
 
-(deftest merges-at-most-one-pull-request-per-pass
-  (let (root (unwrap-ok (setup-two "merge-one-per-pass"
+(deftest merges-no-other-build-while-github-finishes-a-merge
+  (let (root (unwrap-ok (setup-two "merge-requested-then-second"
                                    (assoc (merge-settings)
                                           :items-json (merging-items (vec
                                                                        (clone merge-item)
@@ -797,6 +828,29 @@
                     (resume-view-line second-pr)
                     (next-line)
                     (ready-line))))))
+
+(deftest merges-every-ready-pull-request-in-one-pass
+  (let (root (unwrap-ok (setup-two-merged "merge-every-ready"))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? sequence (as-str (merge-line merge-pr))))
+    (assert (records-command? sequence (as-str (merge-line second-pr))))
+    (assert (records-command? sequence (as-str (close-line merge-item))))
+    (assert (records-command? sequence
+                              (as-str (close-line second-item))))))
+
+(deftest reads-the-next-merge-state-again-after-a-merge
+  (let (root (unwrap-ok (setup-behind-after-merge "merge-then-behind"))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (< (command-position sequence (as-str (merge-line merge-pr)))
+               (command-position sequence
+                                 (as-str (resume-view-line second-pr)))))
+    (assert (records-command? sequence
+                              (as-str (update-branch-line second-pr))))
+    (assert (= (merge-count root) 1))))
 
 (deftest merges-nothing-after-a-merged-build-fails-to-close
   (let (root (unwrap-ok (setup "merge-close-fails-then-second"
@@ -1176,13 +1230,14 @@
   (let (root (unwrap-ok (setup-merging "merge-view-refused"
                                        (assoc (merging-settings (clone
                                                                   clean-view))
-                                              :view-exit 9
-                                              :view-error (str "view refused"))
+                                              :view-exit 1
+                                              :view-error (unwrap-ok (read-text missing-pull-request-fixture)))
                                        (merging-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
     (assert (= (merge-count root) 0))
-    (assert (stderr-has? output (str "view refused")))))
+    (assert (stderr-has? output
+                         (str "Could not resolve to a PullRequest")))))
 
 (deftest stops-when-the-close-is-refused
   (let (root (unwrap-ok (setup-merging "merge-close-refused"
@@ -1221,6 +1276,31 @@
     (assert (not (stderr-has? first-output (str "retried for"))))
     (assert (= (exit-code second-output) 0))
     (assert (= (merge-count root) 2))
+    (assert (closed? root))))
+
+(deftest retries-the-merge-on-the-next-pass-after-a-graphql-server-error
+  (let (root (unwrap-ok (setup-transient-merge "merge-server-error-retry"
+                                               1
+                                               (unwrap-ok (read-text server-error-fixture))))
+        first-output (unwrap-ok (run root))
+        second-output (unwrap-ok (run root)))
+    (assert (= (exit-code first-output) outage-waiting-exit-code))
+    (assert (stderr-has? first-output (str "Something went wrong")))
+    (assert (stderr-has? first-output (str "retrying at the next run")))
+    (assert (= (exit-code second-output) 0))
+    (assert (= (merge-count root) 2))
+    (assert (closed? root))))
+
+(deftest closes-without-a-second-merge-when-the-failed-merge-went-through
+  (let (root (unwrap-ok (setup-transient-merge "merge-server-error-merged"
+                                               1
+                                               (unwrap-ok (read-text server-error-fixture))))
+        first-output (unwrap-ok (run root))
+        _ (unwrap-ok (write-file root (str "pr-merged") (str)))
+        second-output (unwrap-ok (run root)))
+    (assert (= (exit-code first-output) outage-waiting-exit-code))
+    (assert (= (exit-code second-output) 0))
+    (assert (= (merge-count root) 1))
     (assert (closed? root))))
 
 (deftest ends-a-one-pass-run-whose-only-action-waits-on-github
@@ -1321,11 +1401,11 @@
                                        (assoc
                                          (merging-settings (clone clean-view))
                                          :view-network-failures endless-failures
-                                         :network-error (clone bad-credentials-error))
+                                         :network-error (unwrap-ok (read-text bad-credentials-fixture)))
                                        (merging-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (stderr-has? output bad-credentials-error))
+    (assert (stderr-has? output (str "gh auth login -h github.com")))
     (assert (= (merge-count root) 0))))
 
 (deftest takes-the-next-action-while-a-merge-start-waits-on-github
@@ -1454,9 +1534,8 @@
                                           :next-signal (str "INT"))))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 130))
-    (assert (stderr-has? output (str "controller stopped")))
+    (assert (stderr-has? output (str "controller stopped by SIGINT")))
     (assert (stderr-has? output (str "0 failed")))
-    (assert (not (stderr-has? output (str "SIGINT"))))
     (assert (not (stderr-has? output (str "error"))))
     (assert (not (records-command? (sequence-text root) "ringleader send")))
     (assert (not (auto-merge-command? root)))))
@@ -1468,9 +1547,8 @@
                                       :next-signal (str "TERM"))))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 143))
-    (assert (stderr-has? output (str "controller stopped")))
-    (assert (stderr-has? output (str "0 failed")))
-    (assert (not (stderr-has? output (str "SIGTERM"))))))
+    (assert (stderr-has? output (str "controller stopped by SIGTERM")))
+    (assert (stderr-has? output (str "0 failed")))))
 
 (deftest starts-the-stop-line-on-its-own-line-off-a-terminal
   (let (root (unwrap-ok (setup "merge-signal-first-line"

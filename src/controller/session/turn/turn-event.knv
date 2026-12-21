@@ -1,0 +1,109 @@
+(module
+  "Reads the events of an item's rmap log that start or end a session turn: claims, status moves, review starts, session ends and item notices with their notice kind.")
+
+(use json json json-array json-field)
+
+(use controller/event/log/event-record changed-text
+                                       event-changes
+                                       event-number
+                                       former-text
+                                       payload-text text-at)
+
+(export event-kind event-status turn-event turn-events)
+
+(defstruct turn-event
+  :id int
+  :kind event-kind
+  :status (option event-status)
+  :moved-from (option event-status)
+  :session (option string))
+
+(defenum event-kind
+  item-claimed
+  item-advanced
+  review-started
+  session-ended
+  (item-notified string)
+  (other string))
+
+(defenum event-status
+  dispatched
+  fixing
+  in-review
+  (other string))
+
+(defn turn-events (log)
+  (-> (json-field log "events")
+      (then-some (fn (events) (json-array events)))
+      (unwrap-or (vec))
+      (reduce (vec) with-event)))
+
+(defn with-event (events value)
+  (match (turn-event-of value)
+    ((some event) (do (push! events event) events))
+    (none events)))
+
+(defn turn-event-of (value)
+  (let (changes (event-changes value))
+    (then-some (event-number value)
+      (fn (id)
+        (map-some (text-at value "type")
+          (fn (kind)
+            (->turn-event
+              :id id
+              :kind (event-kind-of kind value)
+              :status (map-some (new-text changes "status") event-status-of)
+              :moved-from (map-some (old-text changes "status") event-status-of)
+              :session (event-session value (ref changes)))))))))
+
+(type event-session
+  (fn ((ref json) (ref (option json)))
+    (option string)))
+
+(defn event-session (value changes)
+  (match (new-text changes "session")
+    ((some session) (some session))
+    (none (payload-session value))))
+
+(defn payload-session (value)
+  (then-some (json-field value "payload")
+    (fn (payload) (text-at payload "session"))))
+
+(defn event-kind-of (text value)
+  (cond
+    ((= text (str "item-claimed")) event-kind/item-claimed)
+    ((= text (str "item-advanced")) event-kind/item-advanced)
+    ((= text (str "review-started")) event-kind/review-started)
+    ((= text (str "session-ended")) event-kind/session-ended)
+    ((= text (str "item-notified")) (notified-kind text value))
+    (else (event-kind/other text))))
+
+(defn notified-kind (text value)
+  (match (payload-text value "kind")
+    ((some notice) (event-kind/item-notified notice))
+    (none (event-kind/other text))))
+
+(defn event-status-of (text)
+  (cond
+    ((= text (str "dispatched")) event-status/dispatched)
+    ((= text (str "fixing")) event-status/fixing)
+    ((= text (str "in_review")) event-status/in-review)
+    (else (event-status/other text))))
+
+(type new-text
+  (fn ((ref (option json)) (ref str))
+    (option string)))
+
+(defn new-text (changes key)
+  (match changes
+    ((some found) (changed-text found key))
+    (none none)))
+
+(type old-text
+  (fn ((ref (option json)) (ref str))
+    (option string)))
+
+(defn old-text (changes key)
+  (match changes
+    ((some found) (former-text found key))
+    (none none)))
