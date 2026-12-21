@@ -9,11 +9,15 @@
                                     turn-failure-message
                                     turn-notice)
 
-(use controller/runner/runner session-state state->text)
+(use controller/runner/runner session-state)
 (use controller/session/turn/session-turn session-turn)
 
-(export fault->notice session-fault session-success
-        success-status success-text)
+(use controller/session/restart-lead prompt-failed-lead
+                                     restart-failed-lead
+                                     restarted-text)
+
+(export fault->notice fault-failure fault-lead session-fault
+        session-success success-status success-text)
 
 (defenum session-success
   restarted
@@ -41,8 +45,9 @@
 
 (defn success-text (turn state success)
   (match success
-    (restarted (restarted-text turn state))
-    ((nudged minutes) (nudged-text turn (clone minutes)))
+    (restarted (restarted-text (:session turn) state))
+    ((nudged minutes)
+     (nudged-text (:session turn) (clone minutes)))
     (fresh-fix (fresh-fix-text turn))))
 
 (type fault->notice
@@ -52,60 +57,76 @@
     turn-notice))
 
 (defn fault->notice (turn state fault)
-  (match fault
-    ((fresh-fix-failed failure)
-     (->turn-notice :message (turn-failure-message turn
-                                                   (str "the fresh start of the fix round in session "
-                                                        (:session turn)
-                                                        " failed: "
-                                                        (failure-text failure)))
-                    :status log-status/stuck
-                    :lead (str (:session turn) " fresh fix round failed · ")))
-    ((fix-prompt-failed failure)
-     (->turn-notice :message (turn-failure-message turn
-                                                   (str "rmap holds the start of the fix round in session "
-                                                        (:session turn)
-                                                        ", but its fix prompt failed: "
-                                                        (failure-text failure)))
-                    :status log-status/stuck
-                    :lead (str (:session turn) " fix prompt failed · ")))
-    ((restart-failed failure)
-     (->turn-notice :message (turn-failure-message turn
-                                                   (str
-                                                     "the restart of session "
-                                                     (:session turn)
-                                                     " failed: "
-                                                     (failure-text failure)))
-                    :status log-status/stuck
-                    :lead (str (:session turn) " restart failed · ")))
-    ((restart-prompt-failed failure)
-     (->turn-notice :message (turn-failure-message turn
-                                                   (str "session "
-                                                        (:session turn)
-                                                        " restarted, but its prompt failed: "
-                                                        (failure-text failure)))
-                    :status log-status/restarted
-                    :lead (str (restarted-text turn state)
-                               ", prompt failed · ")))
-    ((nudge-failed minutes failure)
-     (->turn-notice :message (turn-failure-message turn
-                                                   (str "the nudge to session "
-                                                        (:session turn)
-                                                        " failed: "
-                                                        (failure-text failure)))
-                    :status log-status/waiting
-                    :lead (str (nudged-text turn (clone minutes))
-                               ", prompt failed · ")))))
+  (->turn-notice :message (turn-failure-message turn (fault-reason turn fault))
+                 :status (fault-status fault)
+                 :lead (fault-lead (:session turn) state fault)))
 
-(type restarted-text
-  (fn ((ref session-turn) (ref session-state))
+(type fault-lead
+  (fn ((ref str)
+       (ref session-state)
+       (ref session-fault))
     string))
 
-(defn restarted-text (turn state)
-  (str "restarted "
-       (:session turn)
-       " · was "
-       (state->text state)))
+(defn fault-lead (session state fault)
+  (match fault
+    ((fresh-fix-failed _)
+     (str session " fresh fix round failed · "))
+    ((fix-prompt-failed _)
+     (str session " fix prompt failed · "))
+    ((restart-failed _) (restart-failed-lead session))
+    ((restart-prompt-failed _)
+     (prompt-failed-lead session state))
+    ((nudge-failed minutes _)
+     (str (nudged-text session (clone minutes))
+          ", prompt failed · "))))
+
+(type fault-failure
+  (fn ((ref session-fault))
+    (ref controller-error)))
+
+(defn fault-failure (fault)
+  (match fault
+    ((fresh-fix-failed failure) failure)
+    ((fix-prompt-failed failure) failure)
+    ((restart-failed failure) failure)
+    ((restart-prompt-failed failure) failure)
+    ((nudge-failed _ failure) failure)))
+
+(type fault-reason
+  (fn ((ref session-turn) (ref session-fault))
+    string))
+
+(defn fault-reason (turn fault)
+  (str (fault-event (:session turn) fault)
+       (failure-text (fault-failure fault))))
+
+(type fault-event
+  (fn ((ref str) (ref session-fault))
+    string))
+
+(defn fault-event (session fault)
+  (match fault
+    ((fresh-fix-failed _)
+     (str "the fresh start of the fix round in session "
+          session " failed: "))
+    ((fix-prompt-failed _)
+     (str "rmap holds the start of the fix round in session "
+          session ", but its fix prompt failed: "))
+    ((restart-failed _)
+     (str "the restart of session " session " failed: "))
+    ((restart-prompt-failed _)
+     (str "session " session
+          " restarted, but its prompt failed: "))
+    ((nudge-failed _ _)
+     (str "the nudge to session " session " failed: "))))
+
+(defn fault-status (fault)
+  (match fault
+    ((fresh-fix-failed _) log-status/stuck)
+    ((fix-prompt-failed _) log-status/stuck)
+    ((restart-failed _) log-status/stuck)
+    ((restart-prompt-failed _) log-status/restarted)
+    ((nudge-failed _ _) log-status/waiting)))
 
 (type fresh-fix-text
   (fn ((ref session-turn)) string))
@@ -116,7 +137,7 @@
        " · fix round starts with a fresh context"))
 
 (type nudged-text
-  (fn ((ref session-turn) int) string))
+  (fn ((ref str) int) string))
 
-(defn nudged-text (turn minutes)
-  (str "nudged " (:session turn) " · idle " minutes "m"))
+(defn nudged-text (session minutes)
+  (str "nudged " session " · idle " minutes "m"))
