@@ -1,0 +1,54 @@
+(module
+  "Reads a pull request from GitHub with gh pr view, and builds the code host that runs it.")
+
+(use code-host/code-host ->code-host code-host)
+(use code-host/github/pull-request-json text->pull-request-view)
+(use code-host/pull-request-view pull-request-view)
+(use controller/failure/merge-failure invalid-output)
+
+(use controller/outage/outage-failure github-error
+                                      lasting-failure)
+
+(use controller/outage/github-command execute-github
+                                      github-failure)
+
+(use controller/process/command ->command)
+(use controller/process/outcome successful?)
+
+(export github-host)
+
+(def view-fields
+  "state,headRefOid,mergeStateStatus,mergeable,baseRefName,statusCheckRollup")
+
+(type github-host (fn () code-host))
+
+(defn github-host ()
+  (->code-host :view-pull-request view-pull-request))
+
+(type view-pull-request
+  (fn ((ref str) (ref string) (ref string))
+    (result pull-request-view github-error)))
+
+(defn view-pull-request (repo item pull-request)
+  (let (command (view-command pull-request)
+        outcome (execute-github repo command))
+    (if (successful? outcome)
+      (map-err (text->pull-request-view (:stdout outcome))
+        (fn (reason)
+          (lasting-failure (invalid-view-output item command reason))))
+      (err (github-failure item command outcome)))))
+
+(defn view-command (pull-request)
+  (->command :program (str "gh")
+             :args (vec (str "pr")
+                        (str "view")
+                        (clone pull-request)
+                        (str "--json")
+                        (str view-fields))
+             :label (str "gh pr view " pull-request " --json " view-fields)))
+
+(defn invalid-view-output (item command reason)
+  (invalid-output item
+                  (ref (:label command))
+                  (str "invalid merge state JSON")
+                  reason))

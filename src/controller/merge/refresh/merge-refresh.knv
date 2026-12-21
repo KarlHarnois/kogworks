@@ -1,30 +1,20 @@
 (module
   "Updates the branch of every other approved build right after a merge, sends back each build whose update conflicts, and tells the manager about any other refused update.")
 
-(use controller/worker/hand-back-route hand-back-route
-                                       route-config)
-
+(use controller/worker/hand-back-route hand-back-route)
 (use controller/item/item-status item-status)
 (use controller/merge/merge-commands update-branch-command)
-
-(use controller/merge/check/merge-conflict read-moved-head
-                                           send-refused-back)
-
+(use controller/merge/check/merge-conflict read-moved-head)
 (use controller/merge/check/merge-moved record-merged-head)
 
 (use controller/outage/github-command execute-github
                                       github-reply)
 
 (use controller/outage/outage-failure after-change-failure)
-(use controller/merge/check/merge-state read-merge-state)
-(use controller/merge/check/merge-state-record conflicting?)
-(use controller/process/outcome command-detail outcome-code)
 (use controller/item/item-kind item-kind)
-(use controller/merge/refresh/update-refusal ->update-refusal)
-(use controller/merge/refresh/update-refusal-notice tell-refused-update)
+(use controller/merge/refresh/refused-update send-back-if-conflicting)
 
 (use controller/merge/refresh/refresh-outcome refresh-outcome
-                                              resolution->outcome
                                               skip-outage)
 
 (use controller/merge/check/merge-approval merge-approval)
@@ -69,8 +59,9 @@
         outcome (execute-github repo command))
     (match (github-reply item command outcome)
       (succeeded (unrevived (record-moved-head rmap repo settings item target)))
-      (refused (send-back-if-conflicting
-                 rmap repo route item target outcome))
+      (refused (send-back-if-conflicting rmap repo route
+                                         settings item
+                                         target outcome))
       ((failed failure)
        (unrevived (refresh-outcome/failed (after-change-failure "merge"
                                                                 failure)))))))
@@ -122,23 +113,3 @@
   (match (record-merged-head rmap repo item target moved)
     ((ok _) refresh-outcome/refreshed)
     ((err failure) (refresh-outcome/failed failure))))
-
-(defn send-back-if-conflicting (rmap repo route item target outcome)
-  (match (read-merge-state repo item target)
-    ((ok state)
-     (send-back-conflicting rmap repo route item target
-                            state outcome))
-    ((err _) (unrevived refresh-outcome/skipped))))
-
-(defn send-back-conflicting (rmap repo route item target state outcome)
-  (if (conflicting? state)
-    (revived-map (send-refused-back rmap repo route item
-                                    target state outcome)
-                 (fn (resolution) (resolution->outcome target resolution)))
-    (unrevived (tell-refused-update rmap repo
-                                    (route-config route)
-                                    target
-                                    (->update-refusal
-                                      :base (clone (:base state))
-                                      :code (outcome-code outcome)
-                                      :detail (command-detail outcome))))))

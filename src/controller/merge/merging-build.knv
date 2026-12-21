@@ -16,7 +16,7 @@
 (use controller/merge/refresh/merge-refresh update-branch)
 (use controller/merge/run/merge-run close-item run-merge)
 (use controller/merge/merge-settings merge-settings)
-(use controller/merge/check/merge-state-record merge-state)
+(use code-host/pull-request-view pull-request-view)
 (use controller/merge/merge-step merge-step merge-step-of)
 (use controller/merge/check/merge-target-record merge-target)
 (use controller/rmap/program/rmap-access rmap-access)
@@ -29,7 +29,7 @@
 (defstruct merging-build
   :item string
   :target merge-target
-  :state merge-state)
+  :view pull-request-view)
 
 (type check-merging-build
   (fn ((ref rmap-access)
@@ -38,14 +38,14 @@
        (ref merge-settings)
        (ref string)
        (ref merge-target)
-       (ref merge-state)
+       (ref pull-request-view)
        merge-turn)
     (revived (result item-check controller-error))))
 
-(defn check-merging-build (rmap repo route settings item target state turn)
+(defn check-merging-build (rmap repo route settings item target view turn)
   (let (build (->merging-build :item (clone item)
                                :target (clone target)
-                               :state (clone state))
+                               :view (clone view))
         step (build-step (ref build) turn)
         budget (:budget turn))
     (revived-map (run-step rmap repo route settings (ref build) step)
@@ -65,29 +65,32 @@
 (defn run-step (rmap repo route settings build step)
   (let (item (:item build)
         target (:target build)
-        state (:state build))
+        view (:view build))
     (match step
       (close (unrevived (map-ok (close-item rmap repo item)
                           (fn (_) step-effect/closed))))
       (fail-closed (unrevived (ok (step-effect/found-closed (clone item)))))
       (record-head (unrevived (map-ok
-                                (record-merged-head rmap repo item target state)
+                                (record-merged-head rmap repo item target view)
                                 (fn (_) step-effect/head-recorded))))
       (resolve-conflict
         (revived-map
-          (resolve-conflict rmap repo route settings item
-                            target state)
+          (resolve-conflict rmap repo route settings item target view)
           (fn (resolved)
             (map-ok resolved
               (fn (resolution) (step-effect/conflict-resolved resolution))))))
       (send-checks-back
-        (revived-map (send-checks-back rmap repo route item target state)
+        (revived-map (send-checks-back rmap repo route item target view)
           (fn (sent)
             (map-ok sent
               (fn (outcome) (step-effect/checks-sent-back outcome))))))
-      (merge (unrevived (map-ok
-                          (run-merge rmap repo (route-config route) item target)
-                          (fn (outcome) (step-effect/merge-ran outcome)))))
+      (merge (unrevived (map-ok (run-merge rmap
+                                           (:code-host settings)
+                                           repo
+                                           (route-config route)
+                                           item target)
+                                (fn (outcome)
+                                  (step-effect/merge-ran outcome)))))
       (update-branch (revived-map
                        (update-branch rmap repo route settings item target)
                        (fn (outcome)
@@ -96,5 +99,5 @@
 
 (defn build-step (build turn)
   (merge-step-of (ref (:target build))
-                 (ref (:state build))
+                 (ref (:view build))
                  (:budget turn)))

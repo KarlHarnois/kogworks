@@ -7,10 +7,10 @@
 (use controller/merge/check/merge-checks send-checks-back)
 (use controller/merge/check/merge-conflict resolve-conflict)
 (use controller/merge/check/merge-target-check check-merge-target)
-(use controller/merge/check/merge-state read-merge-state)
+(use code-host/code-host view-pull-request)
 
-(use controller/merge/check/merge-state-record conflicting?
-                                               failed-checks)
+(use code-host/merge-readiness merge-readiness
+                               merge-readiness-of)
 
 (use controller/outage/outage-failure before-change)
 
@@ -75,34 +75,44 @@
     (_ (first-merge rmap repo route settings item target))))
 
 (defn first-merge (rmap repo route settings item target)
-  (match (read-preflight-state repo item target)
-    ((ok state)
-     (merge-in-state rmap repo route settings item target state))
+  (match (read-preflight-view repo settings item target)
+    ((ok view)
+     (merge-by-readiness rmap repo route settings item
+                         target view))
     ((err failure) (unrevived (err failure)))))
 
-(defn read-preflight-state (repo item target)
+(defn read-preflight-view (repo settings item target)
   (let-try (_ (before-change "merge" (preflight repo item))
-            state (before-change "merge" (read-merge-state repo item target)))
-    (ok state)))
+            view (before-change "merge"
+                                (view-pull-request (ref (:code-host settings))
+                                                   repo item
+                                                   (ref (:pull-request
+                                                          target)))))
+    (ok view)))
 
-(defn merge-in-state (rmap repo route settings item target state)
-  (if (conflicting? state)
-    (revived-map (resolve-conflict rmap repo route settings
-                                   item target
-                                   (ref state))
-                 (fn (resolved)
-                   (map-ok resolved
-                     (fn (back) (merge-outcome/conflicted back)))))
-    (move-unless-checks-failed rmap repo route item target
-                               state)))
+(defn merge-by-readiness (rmap repo route settings item target view)
+  (match (merge-readiness-of (ref view))
+    (conflicting (resolve-before-merging rmap repo route
+                                         settings item
+                                         target view))
+    ((checks-failed _)
+     (send-checks-before-merging rmap repo route item target
+                                 view))
+    (_ (unrevived (move-to-merging rmap repo item)))))
 
-(defn move-unless-checks-failed (rmap repo route item target state)
-  (if (empty? (failed-checks state))
-    (unrevived (move-to-merging rmap repo item))
-    (revived-map (send-checks-back rmap repo route item target (ref state))
-      (fn (sent)
-        (map-ok sent
-          (fn (back) (merge-outcome/checks-failed back)))))))
+(defn resolve-before-merging (rmap repo route settings item target view)
+  (revived-map (resolve-conflict rmap repo route settings
+                                 item target
+                                 (ref view))
+               (fn (resolved)
+                 (map-ok resolved
+                   (fn (back) (merge-outcome/conflicted back))))))
+
+(defn send-checks-before-merging (rmap repo route item target view)
+  (revived-map (send-checks-back rmap repo route item target (ref view))
+    (fn (sent)
+      (map-ok sent
+        (fn (back) (merge-outcome/checks-failed back))))))
 
 (defn move-to-merging (rmap repo item)
   (map-ok (advance-item rmap repo item)

@@ -1,0 +1,83 @@
+(module
+  "Reads a pull request view from the JSON of gh pr view: its state, head, base, mergeable state, merge state status and checks.")
+
+(use json/fields field-error->message required-text)
+(use code-host/github/rollup-checks rollup-checks)
+(use json json-error->message parse-json)
+
+(use code-host/pull-request-view ->pull-request-view
+                                 base-sync host-gate
+                                 pull-request-state)
+
+(export text->pull-request-view)
+
+(def open-gate-statuses
+  (vec (str "CLEAN")
+       (str "HAS_HOOKS")
+       (str "UNSTABLE")))
+
+(def conflicting-status "DIRTY")
+
+(def unknown-status "UNKNOWN")
+
+(def behind-status "BEHIND")
+
+(defn text->pull-request-view (text)
+  (match (parse-json (as-str text))
+    ((ok document) (document->pull-request-view document))
+    ((err failure) (err (json-error->message failure)))))
+
+(defn document->pull-request-view (document)
+  (let-try (state-text (view-text document "state")
+            head (view-text document "headRefOid")
+            status (view-text document "mergeStateStatus")
+            mergeable-text (view-text document "mergeable")
+            mergeable (mergeable-of mergeable-text)
+            base (view-text document "baseRefName")
+            state (state-of state-text)
+            checks (rollup-checks (ref document)))
+    (ok (->pull-request-view :state state
+                             :head head
+                             :base base
+                             :base-sync (base-sync-of mergeable (as-str status))
+                             :host-gate (host-gate-of (as-str status))
+                             :checks checks))))
+
+(defn view-text (document key)
+  (map-err (required-text document key key)
+           field-error->message))
+
+(defn state-of (text)
+  (ok-or (text->pull-request-state (as-str text))
+         (str "unknown pull request state `" text "`")))
+
+(defn mergeable-of (text)
+  (ok-or (text->mergeable (as-str text))
+         (str "unknown mergeable state `" text "`")))
+
+(defn text->pull-request-state (text)
+  (cond
+    ((= text "OPEN") (some pull-request-state/open))
+    ((= text "MERGED") (some pull-request-state/merged))
+    ((= text "CLOSED") (some pull-request-state/closed))
+    (else none)))
+
+(defn text->mergeable (text)
+  (cond
+    ((= text "MERGEABLE") (some base-sync/current))
+    ((= text "CONFLICTING") (some base-sync/conflicting))
+    ((= text "UNKNOWN") (some base-sync/unknown))
+    (else none)))
+
+(defn base-sync-of (mergeable status)
+  (cond
+    ((= mergeable base-sync/conflicting) base-sync/conflicting)
+    ((= status conflicting-status) base-sync/conflicting)
+    ((= mergeable base-sync/unknown) base-sync/unknown)
+    ((= status unknown-status) base-sync/unknown)
+    ((= status behind-status) base-sync/behind)
+    (else base-sync/current)))
+
+(defn host-gate-of (status)
+  (if (contains? open-gate-statuses (str status))
+    host-gate/open host-gate/held))
