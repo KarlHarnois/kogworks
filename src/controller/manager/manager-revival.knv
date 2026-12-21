@@ -1,0 +1,99 @@
+(module
+  "Restarts the manager session that the runner lists as stopped or exited, prompts it to continue, and prints one controller log line for the outcome.")
+
+(use controller/log/log-mark last-line)
+
+(use controller/manager/manager-restart-line give-up-status
+                                             manager-restart
+                                             manager-restart-prompt
+                                             restart-status)
+
+(use controller/manager/manager-revival-plan manager-revival
+                                             manager-step
+                                             plan-manager-revival)
+
+(use controller/run/run-printer print-status)
+(use controller/run/signal stop-pending?)
+
+(use controller/runner/runner ->send-request runner-request
+                              send-command-for session-state
+                              session-view)
+
+(use controller/session/session-command run-command
+                                        run-runner)
+
+(use controller/session/session-route manager-of runner-of
+                                      session-route)
+
+(use controller/session/step/watched-session restart-standing)
+
+(export revive-manager revived-manager)
+
+(defstruct revived-manager
+  :standing restart-standing
+  :last-line last-line)
+
+(type revive-manager
+  (fn ((ref session-route) (ref session-view) restart-standing)
+    revived-manager))
+
+(defn revive-manager (route view standing)
+  (if (stop-pending?)
+    (->revived-manager :standing standing
+                       :last-line last-line/silent)
+    (take-revival route
+                  (plan-manager-revival view (manager-of route) standing))))
+
+(type take-revival
+  (fn ((ref session-route) manager-revival) revived-manager))
+
+(defn take-revival (route revival)
+  (->revived-manager :standing (clone (:standing revival))
+                     :last-line (take-manager-step route (:step revival))))
+
+(type take-manager-step
+  (fn ((ref session-route) (ref manager-step))
+    last-line))
+
+(defn take-manager-step (route step)
+  (match step
+    ((restart state)
+     (print-manager-status route
+                           (restart-status (manager-of route)
+                                           state
+                                           (ref (restart-manager route
+                                                                 state)))))
+    ((give-up state)
+     (print-manager-status route
+                           (give-up-status (manager-of route) state)))
+    (keep last-line/silent)))
+
+(type print-manager-status
+  (fn ((ref session-route) string) last-line))
+
+(defn print-manager-status (route status)
+  (print-status (:remote route) (as-str status)))
+
+(type restart-manager
+  (fn ((ref session-route) (ref session-state))
+    manager-restart))
+
+(defn restart-manager (route state)
+  (match (run-runner route
+                     (runner-request/restart (clone (manager-of route))))
+    ((ok _) (prompt-manager route state))
+    ((err failure) (manager-restart/restart-failed failure))))
+
+(type prompt-manager
+  (fn ((ref session-route) (ref session-state))
+    manager-restart))
+
+(defn prompt-manager (route state)
+  (let (prompt (manager-restart-prompt state (:roadmap (:config route))))
+    (match (run-command route
+                        (send-command-for (runner-of route)
+                                          (->send-request :session (clone (manager-of
+                                                                            route))
+                                                          :message prompt)))
+      ((ok _) manager-restart/restarted)
+      ((err failure) (manager-restart/prompt-failed failure)))))
