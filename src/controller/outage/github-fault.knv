@@ -1,0 +1,68 @@
+(module
+  "Names the GitHub failures that a later try cannot pass, from a gh that did not start, gh's exit code and GitHub's status or stated refusal, and treats every other failure, a killed gh among them, as one to retry.")
+
+(use controller/process/outcome ending outcome)
+
+(export github-fault outcome-fault)
+
+(def auth-required-code 4)
+
+(def fault-rules
+  (vec (->fault-rule :marker (str "rate limit")
+                     :fault github-fault/retryable)
+       (->fault-rule :marker (str "http 401")
+                     :fault github-fault/not-authenticated)
+       (->fault-rule :marker (str "http 403")
+                     :fault github-fault/no-permission)
+       (->fault-rule :marker (str "resource not accessible by")
+                     :fault github-fault/no-permission)
+       (->fault-rule :marker (str "http 404")
+                     :fault github-fault/not-found)
+       (->fault-rule :marker (str "graphql: could not resolve")
+                     :fault github-fault/not-found)
+       (->fault-rule :marker (str "http 422")
+                     :fault github-fault/refused)
+       (->fault-rule :marker (str "is not mergeable")
+                     :fault github-fault/refused)
+       (->fault-rule :marker (str "merge conflict between base and head")
+                     :fault github-fault/refused)
+       (->fault-rule :marker (str "cannot update pr branch due to conflicts")
+                     :fault github-fault/refused)
+       (->fault-rule :marker (str "branch was modified")
+                     :fault github-fault/refused)
+       (->fault-rule :marker (str "required status check")
+                     :fault github-fault/refused)))
+
+(defenum github-fault
+  not-launched
+  not-authenticated
+  no-permission
+  not-found
+  refused
+  retryable)
+
+(defstruct fault-rule
+  :marker string
+  :fault github-fault)
+
+(type outcome-fault
+  (fn ((ref outcome)) github-fault))
+
+(defn outcome-fault (outcome)
+  (match (:ending outcome)
+    ((exited code) (exited-fault code (:stderr outcome)))
+    (killed github-fault/retryable)
+    (not-launched github-fault/not-launched)))
+
+(defn exited-fault (code stderr)
+  (if (= code auth-required-code)
+    github-fault/not-authenticated
+    (stderr-fault (lower-case (as-str stderr)))))
+
+(defn stderr-fault (detail)
+  (-> fault-rules
+      (find (fn (rule)
+              (contains? (as-str detail)
+                         (as-str (:marker rule)))))
+      (map-some (fn (rule) (clone (:fault rule))))
+      (unwrap-or github-fault/retryable)))

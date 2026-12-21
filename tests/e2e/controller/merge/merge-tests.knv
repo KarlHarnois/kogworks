@@ -85,8 +85,14 @@
        " read tcp 192.168.10.162:54898->140.82.113.5:443:"
        " read: connection timed out"))
 
-(def bad-credentials-error
-  (str "gh: Bad credentials (HTTP 401)"))
+(def bad-credentials-fixture
+  "tests/fixtures/gh/pr-view-bad-credentials-error.txt")
+
+(def server-error-fixture
+  "tests/fixtures/gh/graphql-something-went-wrong-error.txt")
+
+(def missing-pull-request-fixture
+  "tests/fixtures/gh/pr-view-not-found-error.txt")
 
 (def merge-in-progress-error
   (str "GraphQL: Merge already in progress (mergePullRequest)"))
@@ -1224,13 +1230,14 @@
   (let (root (unwrap-ok (setup-merging "merge-view-refused"
                                        (assoc (merging-settings (clone
                                                                   clean-view))
-                                              :view-exit 9
-                                              :view-error (str "view refused"))
+                                              :view-exit 1
+                                              :view-error (unwrap-ok (read-text missing-pull-request-fixture)))
                                        (merging-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
     (assert (= (merge-count root) 0))
-    (assert (stderr-has? output (str "view refused")))))
+    (assert (stderr-has? output
+                         (str "Could not resolve to a PullRequest")))))
 
 (deftest stops-when-the-close-is-refused
   (let (root (unwrap-ok (setup-merging "merge-close-refused"
@@ -1269,6 +1276,31 @@
     (assert (not (stderr-has? first-output (str "retried for"))))
     (assert (= (exit-code second-output) 0))
     (assert (= (merge-count root) 2))
+    (assert (closed? root))))
+
+(deftest retries-the-merge-on-the-next-pass-after-a-graphql-server-error
+  (let (root (unwrap-ok (setup-transient-merge "merge-server-error-retry"
+                                               1
+                                               (unwrap-ok (read-text server-error-fixture))))
+        first-output (unwrap-ok (run root))
+        second-output (unwrap-ok (run root)))
+    (assert (= (exit-code first-output) outage-waiting-exit-code))
+    (assert (stderr-has? first-output (str "Something went wrong")))
+    (assert (stderr-has? first-output (str "retrying at the next run")))
+    (assert (= (exit-code second-output) 0))
+    (assert (= (merge-count root) 2))
+    (assert (closed? root))))
+
+(deftest closes-without-a-second-merge-when-the-failed-merge-went-through
+  (let (root (unwrap-ok (setup-transient-merge "merge-server-error-merged"
+                                               1
+                                               (unwrap-ok (read-text server-error-fixture))))
+        first-output (unwrap-ok (run root))
+        _ (unwrap-ok (write-file root (str "pr-merged") (str)))
+        second-output (unwrap-ok (run root)))
+    (assert (= (exit-code first-output) outage-waiting-exit-code))
+    (assert (= (exit-code second-output) 0))
+    (assert (= (merge-count root) 1))
     (assert (closed? root))))
 
 (deftest ends-a-one-pass-run-whose-only-action-waits-on-github
@@ -1369,11 +1401,11 @@
                                        (assoc
                                          (merging-settings (clone clean-view))
                                          :view-network-failures endless-failures
-                                         :network-error (clone bad-credentials-error))
+                                         :network-error (unwrap-ok (read-text bad-credentials-fixture)))
                                        (merging-item-json)))
         output (unwrap-ok (run root)))
     (assert (= (exit-code output) 1))
-    (assert (stderr-has? output bad-credentials-error))
+    (assert (stderr-has? output (str "gh auth login -h github.com")))
     (assert (= (merge-count root) 0))))
 
 (deftest takes-the-next-action-while-a-merge-start-waits-on-github

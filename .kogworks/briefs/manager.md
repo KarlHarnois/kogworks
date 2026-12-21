@@ -17,16 +17,17 @@
 
 ## Fix list
 
-**Build a fix list when `rmap next` lists `send-fixes` for an item.** A fix list is the one message that names every change the build session makes before the next review.
+**Triage the reviews when `rmap next` lists `send-fixes` for an item.** The controller builds the fix list from rmap and sends it to the build session. The fix list holds the criteria that failed on the pull request's current head, the blocking findings on that head, the item's rulings and the handoff section of the build session's latest report.
 
-1. Read every failed criterion note on the pull request's current head in rmap. Run `rmap --json item show <item id>`. Put each `criterion_verdicts` entry whose `verdict` is `failed` and whose `head` equals `pull_request.head` into the fix list, with its `note`.
-2. Run `rmap pr show <item id>`. If it lists a design `changes` verdict on that head, include every design problem the design reviewer sent. If the design reviewer sent no design problem, state that gap in the fix list.
-3. Triage with a ruling each nitpick and each follow-up suggestion that a reviewer sent. Record one ruling per triage, as the Decisions section says. The ruling chooses one of these for each nitpick and each follow-up suggestion:
-   - fold it into the fix list
+1. Run `rmap pr show <item id>`. Read every blocking and non-blocking finding of each `changes` review on the pull request's current head. If a design `changes` review on that head holds no blocking finding, record that gap as a ruling on the item.
+2. Triage with a ruling each non-blocking finding on that head: each nitpick and each follow-up suggestion. Record one ruling per triage, as the Decisions section says. The ruling chooses one of these for each nitpick and each follow-up suggestion:
+   - fold it into the fix round, with the change the build session makes
    - drop it
    - turn it into a follow-up item with `rmap item add --roadmap {{roadmap}} --title '<title>' --description '<description>' --criterion '<criterion>' --kind build --origin follow-up --from <item id>`
-4. Send the whole fix list to the build session as one `{{message-session}}` message. Name the ruling ids from step 3 in the message. The build session is the session that `rmap item show <item id>` names after `claimed by`. If the send exits nonzero, retry it once. If it still fails, leave the item in its status and stop.
-5. Move the item to `fixing` with `rmap item advance <item id> fixing`.
+3. Record each other instruction for the build session as a ruling on the item.
+4. Move the item to `fixing` with `rmap item advance <item id> fixing`. The controller then clears the build session's context and sends it the fix list.
+
+**Leave every message to the build session to the controller.**
 
 ## Type signatures
 

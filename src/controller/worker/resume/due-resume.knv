@@ -1,0 +1,82 @@
+(module
+  "Picks the items that rmap next lists for resume whose worker session the runner lists as neither exited nor stopped and that hold no resume notice since they became resumable.")
+
+(use controller/rmap/action-kind action-kind)
+(use controller/rmap/next-action worker-session)
+
+(use controller/rmap/next-line next-line recorded-notice
+                               subject)
+
+(use controller/runner/runner repo-sessions session-state
+                              session-view)
+
+(use controller/item/notice-kind notice-kind
+                                 notice-kind->action-kind)
+
+(use controller/worker/undelivered-notice notice-record)
+
+(export ->due-resume due-resume due-resumes)
+
+(defstruct due-resume
+  :item string
+  :session string
+  :failure-record notice-record)
+
+(type due-resumes
+  (fn ((ref (vec next-line))
+       (ref session-view))
+    (vec due-resume)))
+
+(defn due-resumes (lines view)
+  (reduce lines (vec)
+    (fn (due line) (with-line-resume due line view))))
+
+(defn with-line-resume (due line view)
+  (match (line-resume line view)
+    ((some resume) (do (push! due resume) due))
+    (none due)))
+
+(type line-resume
+  (fn ((ref next-line) (ref session-view))
+    (option due-resume)))
+
+(defn line-resume (line view)
+  (match (:subject line)
+    ((item id _)
+     (if (some? (recorded-notice line (ref action-kind/resume)))
+       none
+       (listed-resume line id view)))
+    (_ none)))
+
+(defn listed-resume (line item view)
+  (then-some (resume-session line)
+    (fn (session)
+      (if (live? view (ref session))
+        (some (->due-resume :item (clone item)
+                            :session session
+                            :failure-record (failure-record-of line)))
+        none))))
+
+(defn resume-session (line)
+  (then-some (find (:actions line)
+               (fn (action)
+                 (= (:kind action) action-kind/resume)))
+             worker-session))
+
+(defn live? (view session)
+  (any? (repo-sessions view)
+    (fn (listed)
+      (and (= (:name listed) session)
+           (running? (:state listed))))))
+
+(defn running? (state)
+  (match state
+    (session-state/exited false)
+    (session-state/stopped false)
+    (_ true)))
+
+(defn failure-record-of (line)
+  (if (some? (recorded-notice line
+                              (ref (notice-kind->action-kind
+                                     notice-kind/resume-failed))))
+    notice-record/recorded notice-record/owed))
