@@ -1,0 +1,98 @@
+(module
+  "Asks the user to answer the permission prompt a session on its turn waits on: once per prompt, then again each time the stall time passes after the notice rmap recorded last.")
+
+(use controller/item/notice-kind notice-kind
+                                 notice-kind->action-kind)
+
+(use controller/rmap/next-line next-line recorded-notice
+                               subject)
+
+(use controller/session/step/session-step session-step)
+(use controller/session/step/stall-nudge idle-clock)
+
+(use controller/session/step/watched-session prompt-standing
+                                             watched-session)
+
+(export ->prompt-notice prompt-notice prompt-notices-of
+        prompt-step)
+
+(defstruct prompt-notice
+  :item string
+  :age int)
+
+(type prompt-notices-of
+  (fn ((ref (vec next-line)) int)
+    (vec prompt-notice)))
+
+(defn prompt-notices-of (lines now)
+  (reduce lines (vec)
+    (fn (notices line) (with-prompt-notice! notices line now))))
+
+(type prompt-step
+  (fn (watched-session (option string)
+                       (ref (vec prompt-notice))
+                       (ref idle-clock))
+    session-step))
+
+(defn prompt-step (record question notices clock)
+  (let (due (ask-due? (ref (:prompt record))
+                      (ref question)
+                      (notice-age notices
+                                  (ref (:item (:turn record))))
+                      (:stall clock))
+        told (assoc record
+                    :prompt (prompt-standing/told (clone question))
+                    :idle-since none))
+    (if due
+      (session-step/ask-user told question)
+      (session-step/keep told))))
+
+(type with-prompt-notice!
+  (fn ((vec prompt-notice) (ref next-line) int)
+    (vec prompt-notice)))
+
+(defn with-prompt-notice! (notices line now)
+  (match (line-prompt-notice line now)
+    ((some notice) (do (push! notices notice) notices))
+    (none notices)))
+
+(type line-prompt-notice
+  (fn ((ref next-line) int)
+    (option prompt-notice)))
+
+(defn line-prompt-notice (line now)
+  (match (:subject line)
+    ((item id _)
+     (map-some (recorded-notice line
+                                (ref (notice-kind->action-kind
+                                       notice-kind/permission-prompt)))
+               (fn (notice)
+                 (->prompt-notice :item (clone id)
+                                  :age (- now (:notified-at notice))))))
+    (_ none)))
+
+(type ask-due?
+  (fn ((ref prompt-standing)
+       (ref (option string))
+       (option int)
+       int)
+    bool))
+
+(defn ask-due? (standing question age stall)
+  (match standing
+    ((told seen) (or (not= seen question) (stalled? age stall)))
+    (clear true)))
+
+(defn stalled? (age stall)
+  (match age
+    ((some seconds) (>= seconds stall))
+    (none true)))
+
+(type notice-age
+  (fn ((ref (vec prompt-notice)) (ref string))
+    (option int)))
+
+(defn notice-age (notices item)
+  (map-some (find notices
+              (fn (notice) (= (:item notice) item)))
+            (fn (notice) (:age notice))))
