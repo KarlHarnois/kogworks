@@ -1,0 +1,91 @@
+(module
+  "Replaces the manager session with a fresh one after the notice limit: ends it through the runner, starts it again with the filled manager brief, and prints one controller log line.")
+
+(use controller/failure/failure controller-error)
+(use controller/log/log-mark last-line)
+(use controller/manager/manager start-manager)
+(use controller/manager/renewal/renewal-line renewal-status)
+
+(use controller/manager/renewal/renewal-plan plan-renewal
+                                             renewal-step)
+
+(use controller/rmap/next-line next-line)
+(use controller/run/run-printer print-status)
+(use controller/run/signal stop-pending?)
+
+(use controller/runner/runner ->delete-request delete-force
+                              runner-request session-view)
+
+(use controller/session/session-command run-runner)
+
+(use controller/session/session-route manager-of
+                                      session-route)
+
+(export renew-manager renewed-manager)
+
+(defstruct renewed-manager
+  :notices int
+  :last-line last-line)
+
+(type renew-manager
+  (fn ((ref session-route)
+       (ref session-view)
+       int
+       (ref (vec next-line)))
+    renewed-manager))
+
+(defn renew-manager (route view notices lines)
+  (if (stop-pending?)
+    (kept-manager notices)
+    (take-renewal route notices
+                  (plan-renewal view (manager-of route) notices lines))))
+
+(type take-renewal
+  (fn ((ref session-route) int renewal-step) renewed-manager))
+
+(defn take-renewal (route notices step)
+  (match step
+    (renew (replace-manager route notices))
+    (keep (kept-manager notices))))
+
+(defn kept-manager (notices)
+  (->renewed-manager :notices notices
+                     :last-line last-line/silent))
+
+(type replace-manager
+  (fn ((ref session-route) int) renewed-manager))
+
+(defn replace-manager (route notices)
+  (let (outcome (end-and-start route))
+    (->renewed-manager :notices (notices-after (ref outcome) notices)
+                       :last-line (print-status (:remote route)
+                                                (as-str (renewal-status (manager-of
+                                                                          route)
+                                                                        notices
+                                                                        (ref outcome)))))))
+
+(type end-and-start
+  (fn ((ref session-route))
+    (result unit controller-error)))
+
+(defn end-and-start (route)
+  (let-try (_ (end-manager route))
+    (start-manager (:files route)
+                   (:repo route)
+                   (:config route)
+                   (:manager-role (:config route)))))
+
+(type end-manager
+  (fn ((ref session-route))
+    (result string controller-error)))
+
+(defn end-manager (route)
+  (run-runner route
+              (runner-request/delete-session
+                (->delete-request :session (clone (manager-of route))
+                                  :force delete-force/unforced))))
+
+(defn notices-after (outcome notices)
+  (match outcome
+    ((ok _) 0)
+    ((err _) notices)))

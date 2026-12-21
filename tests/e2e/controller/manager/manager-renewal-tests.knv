@@ -1,0 +1,101 @@
+(use support/recorded-commands count-command
+                               records-command?)
+
+(use support/factories/rmap-items ready-list->json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(def passes-past-one-renewal 25)
+
+(def renewal-line
+  "controller  replaced fake-manager with a fresh session after 20 notices")
+
+(defn setup (name fixture state)
+  (let (root (str "target/knave/controller-tests/manager-renewal-" name)
+        settings (assoc (default-settings (fixture-text fixture)
+                                          (ready-list->json (vec)))
+                        :stop-after passes-past-one-renewal))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root) settings))
+    (unwrap-ok (write-text (as-str (str root "/sessions.json"))
+                           (as-str (listing-with-manager state))))
+    root))
+
+(defn fixture-text (fixture)
+  (unwrap-ok (slurp (as-str (str "tests/fixtures/rmap/next/"
+                                 fixture ".json")))))
+
+(defn listing-with-manager (state)
+  (replace-text
+    (unwrap-ok (slurp "tests/fixtures/ringleader/list.json"))
+    "\"name\":\"fake-manager\",\"repo\":\"kogworks\",\"state\":\"waiting\""
+    (as-str (str "\"name\":\"fake-manager\",\"repo\":\"kogworks\",\"state\":\""
+                 state "\""))))
+
+(defn replace-text (text old new)
+  (-> text as-str (split old) collect (join new)))
+
+(defn run-passes (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll")
+                       (str "0")
+                       (str "--session-check")
+                       (str "0")
+                       (str "--stall")
+                       (str "0"))))
+
+(defn sequence-text (root)
+  (match (read-text (as-str (str root "/sequence")))
+    ((ok text) text)
+    ((err _) (str))))
+
+(defn count-of (text part)
+  (dec (len (collect (split (as-str text) part)))))
+
+(deftest replaces-a-waiting-manager-after-20-notices
+  (let (root (setup "waiting" "next-waiting-user" "waiting")
+        output (unwrap-ok (run-passes root)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (records-command? (sequence-text root)
+                              "ringleader delete fake-manager\nringleader new --name fake-manager"))
+    (assert (contains?
+              (sequence-text root)
+              "--agent fake-manager-agent --main-checkout --prompt <filled>"))
+    (assert (= (count-command (sequence-text root)
+                              "ringleader delete fake-manager")
+               1))
+    (assert (= (count-of (stderr-text output) renewal-line) 1))))
+
+(deftest keeps-a-working-manager
+  (let (root (setup "working" "next-waiting-user" "working")
+        output (unwrap-ok (run-passes root)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (not (records-command? (sequence-text root)
+                                   "ringleader delete fake-manager")))
+    (assert (not (contains? (stderr-text output) "with a fresh session")))))
+
+(deftest keeps-a-manager-that-an-action-waits-on
+  (let (root (setup "awaited" "next-waiting-manager" "waiting")
+        output (unwrap-ok (run-passes root)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (not (records-command? (sequence-text root)
+                                   "ringleader delete fake-manager")))
+    (assert (not (contains? (stderr-text output) "with a fresh session")))))
+
+(deftest logs-a-refused-delete-and-keeps-the-manager
+  (let (root (setup "refused" "next-waiting-user" "waiting")
+        _ (unwrap-ok (write-text (as-str (str root "/held-deletes"))
+                                 "fake-manager\n"))
+        output (unwrap-ok (run-passes root)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (contains? (stderr-text output)
+                       "controller  fake-manager replace failed after 20 notices · `ringleader delete fake-manager` exited 3: deleting fake-manager would lose work"))
+    (assert (not (records-command? (sequence-text root)
+                                   "ringleader new --name fake-manager")))))
