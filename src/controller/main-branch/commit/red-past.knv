@@ -1,6 +1,7 @@
 (module
   "Tells whether a required check of a commit failed for good, and whether that failure still stands: it stands while a later attempt runs, fails or is cancelled, until the check passes in an attempt that ended.")
 
+(use code-host/check-start check-start later-start?)
 (use code-host/ci-run ci-run)
 
 (use code-host/commit-check commit-check commit-outcome
@@ -18,7 +19,7 @@
 (defenum red-past
   clean
   (standing (vec string))
-  (recovered (vec string)))
+  (recovered (vec string) check-start))
 
 (type red-past-of
   (fn ((ref (vec string))
@@ -33,7 +34,8 @@
       ((empty? failures) red-past/clean)
       ((not (empty? (failing-names required checks runs)))
        (red-past/standing (broken-check-names checks)))
-      (else (red-past/recovered (broken-check-names checks))))))
+      (else (ended-past (broken-check-names checks)
+                        (recovery-start (ref failures) (ref reported) runs))))))
 
 (type failing-names
   (fn ((ref (vec string))
@@ -49,6 +51,42 @@
         (map (fn (failure)
                (clone (:name (:run failure)))))
         collect)))
+
+(type ended-past
+  (fn ((vec string) (option check-start))
+    red-past))
+
+(defn ended-past (names start)
+  (match start
+    ((some start) (red-past/recovered names start))
+    (none (red-past/standing names))))
+
+(type recovery-start
+  (fn ((ref (vec commit-check))
+       (ref (vec commit-check))
+       (ref (vec ci-run)))
+    (option check-start)))
+
+(defn recovery-start (failures checks runs)
+  (-> checks
+      (filter (fn (check)
+                (any? failures
+                  (fn (failure) (ends? check failure checks runs)))))
+      (map (fn (check)
+             (clone (:start (:run check)))))
+      (reduce none later-of)))
+
+(type later-of
+  (fn ((option check-start) check-start)
+    (option check-start)))
+
+(defn later-of (latest start)
+  (match latest
+    ((some known)
+     (if (later-start? (ref known) (ref start))
+       (some known)
+       (some start)))
+    (none (some start))))
 
 (type final-failures
   (fn ((ref (vec commit-check))
@@ -69,9 +107,18 @@
 
 (defn stands? (failure checks runs)
   (not (any? checks
-         (fn (other)
-           (and (passed-after? other failure)
-                (attempt-ended? other checks runs))))))
+         (fn (other) (ends? other failure checks runs)))))
+
+(type ends?
+  (fn ((ref commit-check)
+       (ref commit-check)
+       (ref (vec commit-check))
+       (ref (vec ci-run)))
+    bool))
+
+(defn ends? (check failure checks runs)
+  (and (passed-after? check failure)
+       (attempt-ended? check checks runs)))
 
 (type passed-after?
   (fn ((ref commit-check) (ref commit-check))
