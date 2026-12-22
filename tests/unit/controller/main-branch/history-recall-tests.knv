@@ -1,0 +1,119 @@
+(use code-host/ci-run ci-run ci-run-progress)
+(use code-host/commit-check commit-check commit-outcome)
+(use controller/main-branch/history-recall recall-history)
+(use controller/main-branch/main-recovery known-recovery)
+(use controller/main-branch/main-state main-verdict)
+
+(use controller/main-branch/main-watch after-read main-read
+                                       main-watch
+                                       unread-main)
+
+(use controller/outage/host-failure host-failure)
+(use support/factories/check-runs a-check-run)
+(use support/factories/ci-runs a-ci-run)
+(use support/factories/code-hosts a-code-host)
+(use support/factories/commit-checks a-commit-check)
+(use support/factories/failed-commands a-failed-command)
+(use support/factories/main-states a-main-state)
+(use support/factories/recoveries a-recovery)
+
+(defn recovered-host ()
+  (assoc (a-code-host)
+         :recent-commits list-recovered
+         :commit-checks fail-the-red-commit
+         :commit-runs list-second-attempt))
+
+(type list-recovered
+  (fn ((ref str) (ref string))
+    (result (vec string) host-failure)))
+
+(defn list-recovered (_repo _branch)
+  (ok (vec (str "green-2")
+           (str "green-1")
+           (str "red"))))
+
+(type fail-the-red-commit
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn fail-the-red-commit (_repo commit)
+  (ok (vec (assoc (a-commit-check)
+                  :run (assoc (a-check-run) :name (str "check"))
+                  :outcome (if (= commit "red")
+                             commit-outcome/failed
+                             commit-outcome/passed)))))
+
+(type list-second-attempt
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn list-second-attempt (_repo _commit)
+  (ok (vec (assoc (a-ci-run)
+                  :progress (ci-run-progress/finished-attempt 2)))))
+
+(defn refusing-host ()
+  (assoc (a-code-host) :recent-commits refuse-commits))
+
+(type refuse-commits
+  (fn ((ref str) (ref string))
+    (result (vec string) host-failure)))
+
+(defn refuse-commits (_repo _branch)
+  (err (host-failure/lasting (a-failed-command))))
+
+(defn watch-that-turned-green ()
+  (seen (seen (unread-main)
+              (main-verdict/red (vec (str "check")))
+              "red")
+        main-verdict/green "green-2"))
+
+(type seen
+  (fn (main-watch main-verdict (ref str)) main-watch))
+
+(defn seen (watch verdict head)
+  (after-read (ref watch)
+              (ref (main-read/settled (assoc (a-main-state)
+                                             :verdict verdict
+                                             :head (str head))))))
+
+(deftest recovers-at-the-first-green-commit-when-two-turn-green-between-reads
+  (let (recalled (recall-history (ref (recovered-host))
+                                 "/repo"
+                                 (watch-that-turned-green)))
+    (assert (= (:recovery (:watch recalled))
+               (known-recovery/found (assoc (a-recovery)
+                                            :commit (str "green-1")
+                                            :failed-checks (vec (str
+                                                                  "check"))))))
+    (assert (= (:line recalled) none))))
+
+(deftest says-once-that-the-history-cannot-be-read
+  (let (first-try (recall-history (ref (refusing-host))
+                                  "/repo"
+                                  (watch-that-turned-green))
+        second-try (recall-history (ref (refusing-host))
+                                   "/repo"
+                                   (clone (:watch first-try))))
+    (assert (= (:recovery (:watch first-try)) known-recovery/unreadable))
+    (assert (some? (clone (:line first-try))))
+    (assert (none? (clone (:line second-try))))))
+
+(deftest recalls-the-history-after-a-failed-read
+  (let (failed (recall-history (ref (refusing-host))
+                               "/repo"
+                               (watch-that-turned-green))
+        recalled (recall-history (ref (recovered-host))
+                                 "/repo"
+                                 (clone (:watch failed))))
+    (assert (= (:recovery (:watch recalled))
+               (known-recovery/found (assoc (a-recovery)
+                                            :commit (str "green-1")
+                                            :failed-checks (vec (str "check"))))))))
+
+(deftest reads-no-history-while-main-is-red
+  (let (red (seen (unread-main)
+                  (main-verdict/red (vec (str "check")))
+                  "red")
+        recalled (recall-history (ref (refusing-host)) "/repo" red))
+    (assert (none? (clone (:line recalled))))
+    (assert (= (:recovery (:watch recalled)) known-recovery/unread))))

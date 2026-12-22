@@ -1,6 +1,6 @@
-(use controller/main-branch/main-history ->main-history)
 (use controller/main-branch/main-recovery known-recovery)
 (use controller/main-branch/main-state main-verdict)
+(use support/factories/main-histories a-main-history)
 (use support/factories/main-states a-main-state)
 (use support/factories/recoveries a-recovery)
 
@@ -10,7 +10,8 @@
                                        main-reading
                                        main-watch
                                        unread-main
-                                       with-history)
+                                       with-history
+                                       with-unreadable-history)
 
 (defn green-read () (settled-at main-verdict/green "green"))
 
@@ -32,10 +33,12 @@
     (fn (watch read)
       (after-read (ref watch) read))))
 
-(defn recovery-to (commit)
-  (known-recovery/found (assoc (a-recovery)
-                               :commit (str commit)
-                               :failed-checks (vec (str "factory")))))
+(type recalled-as
+  (fn (main-watch known-recovery) main-watch))
+
+(defn recalled-as (watch recovery)
+  (with-history (ref watch)
+                (ref (assoc (a-main-history) :recovery recovery))))
 
 (deftest keeps-the-last-verdict-through-an-interrupted-read
   (assert (= (watch-after (ref (vec (green-read) main-read/interrupted)))
@@ -45,19 +48,28 @@
   (assert (= (:recovery (watch-after (ref (vec (green-read) (green-read)))))
              known-recovery/unread)))
 
-(deftest recovers-at-the-first-green-commit-after-a-red-one
-  (assert (= (:recovery (watch-after
-                          (ref (vec (red-read)
-                                    (settled-at main-verdict/green "first")
-                                    (settled-at main-verdict/green "second")))))
-             (recovery-to "first"))))
+(deftest keeps-the-recovery-it-recalled-while-main-stays-green
+  (let (watch (recalled-as (watch-after (ref (vec (green-read))))
+                           (known-recovery/found (a-recovery))))
+    (assert (= (:recovery (after-read (ref watch)
+                                      (ref (green-read))))
+               (known-recovery/found (a-recovery))))))
 
-(deftest recovers-at-a-flake-after-a-red-commit
-  (assert (= (:recovery (watch-after (ref (vec (red-read)
-                                               main-read/unsettled
-                                               (main-read/flaked (str
-                                                                   "flake"))))))
-             (recovery-to "flake"))))
+(deftest forgets-the-earlier-recovery-when-main-recovers-again
+  (let (green (recalled-as (watch-after (ref (vec (green-read))))
+                           known-recovery/absent)
+        red (after-read (ref green)
+                        (ref (red-read))))
+    (assert (= (:recovery (after-read (ref red)
+                                      (ref (green-read))))
+               known-recovery/unread))
+    (assert (= (:recovery (after-read (ref red)
+                                      (ref (main-read/flaked (str "flake")))))
+               known-recovery/unread))))
+
+(deftest misses-the-history-again-after-it-could-not-be-read
+  (assert (history-missing? (ref (with-unreadable-history (ref (watch-after
+                                                                 (ref (vec (green-read))))))))))
 
 (deftest misses-the-history-until-it-is-read-or-main-is-red
   (assert (history-missing? (ref (watch-after (ref (vec
@@ -75,9 +87,9 @@
         state (assoc (a-main-state)
                      :verdict (main-verdict/red (vec (str "factory"))))
         recalled (with-history (ref watch)
-                               (ref (->main-history
-                                      :newest (some state)
-                                      :recovery known-recovery/absent))))
+                               (ref (assoc (a-main-history)
+                                           :newest (some state)
+                                           :recovery known-recovery/absent))))
     (assert (= (:verdict recalled)
                (some (main-verdict/red (vec (str "factory"))))))
     (assert (= (:recovery recalled) known-recovery/absent))
