@@ -1,0 +1,67 @@
+(use code-host/ci-run ci-run)
+(use code-host/commit-check commit-check commit-outcome)
+(use controller/merge/hold/build-rerun rerun-build-checks)
+(use controller/outage/host-failure host-failure)
+(use controller/outage/outage-failure outage-before-change?)
+(use support/factories/check-runs a-check-run)
+(use support/factories/ci-runs a-ci-run)
+(use support/factories/code-hosts a-code-host)
+(use support/factories/commit-checks a-commit-check)
+(use support/factories/failed-commands a-failed-command)
+
+(defn rerun-on (host name)
+  (rerun-build-checks (ref host)
+                      "/repo"
+                      (ref (str "rm-0001"))
+                      (ref (str "head"))
+                      (ref (vec (str name)))))
+
+(defn failed-host ()
+  (assoc (a-code-host)
+         :commit-checks fail-one-check
+         :commit-runs finish-one-run
+         :rerun-failed-checks lose-connection))
+
+(type fail-one-check
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn fail-one-check (_repo _commit)
+  (ok (vec (assoc (a-commit-check)
+                  :run (assoc (a-check-run) :name (str "check"))
+                  :outcome commit-outcome/failed
+                  :suite (str "suite")))))
+
+(type finish-one-run
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn finish-one-run (_repo _commit)
+  (ok (vec (assoc (a-ci-run) :suite (str "suite")))))
+
+(type lose-connection
+  (fn ((ref str) (ref string))
+    (result unit host-failure)))
+
+(defn lose-connection (_repo _run)
+  (err (host-failure/retryable (str "GitHub") (a-failed-command))))
+
+(type lose-check-read
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn lose-check-read (_repo _commit)
+  (err (host-failure/retryable (str "GitHub") (a-failed-command))))
+
+(deftest reports-the-outage-of-a-rerun-request-as-one-after-a-change
+  (assert (not (outage-before-change? (ref (unwrap-err (rerun-on (failed-host)
+                                                                 "check")))))))
+
+(deftest reports-the-outage-of-a-read-as-one-before-a-change
+  (assert (outage-before-change?
+            (ref (unwrap-err (rerun-on (assoc (failed-host)
+                                              :commit-checks lose-check-read)
+                                       "check"))))))
+
+(deftest asks-for-no-rerun-when-no-run-holds-the-check
+  (assert (ok? (rerun-on (failed-host) "external status"))))
