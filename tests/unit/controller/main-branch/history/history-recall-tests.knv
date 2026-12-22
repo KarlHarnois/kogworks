@@ -1,6 +1,7 @@
+(use code-host/check-start check-start)
 (use code-host/ci-run ci-run ci-run-progress)
 (use code-host/commit-check commit-check commit-outcome)
-(use controller/main-branch/history-recall recall-history)
+(use controller/main-branch/history/history-recall recall-history)
 (use controller/main-branch/main-recovery known-recovery)
 (use controller/main-branch/main-state main-verdict)
 
@@ -16,6 +17,56 @@
 (use support/factories/failed-commands a-failed-command)
 (use support/factories/main-states a-main-state)
 (use support/factories/recoveries a-recovery)
+
+(type recovery-at-the-red-commit? (fn (main-watch) bool))
+
+(defn recovery-at-the-red-commit? (watch)
+  (match (:recovery (:watch (recall-history (ref (rerun-host)) "/repo" watch)))
+    ((found recovery)
+     (and (= (:commit recovery) "red")
+          (contains? (:failed-checks recovery) (str "check"))))
+    (_ false)))
+
+(defn rerun-host ()
+  (assoc (a-code-host)
+         :recent-commits list-the-red-commit
+         :commit-checks pass-after-two-failures
+         :commit-runs list-third-attempt))
+
+(type list-the-red-commit
+  (fn ((ref str) (ref string))
+    (result (vec string) host-failure)))
+
+(defn list-the-red-commit (_repo _branch)
+  (ok (vec (str "red"))))
+
+(type pass-after-two-failures
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn pass-after-two-failures (_repo _commit)
+  (ok (vec (check-at "10" commit-outcome/failed)
+           (check-at "11" commit-outcome/failed)
+           (check-at "12" commit-outcome/passed))))
+
+(type check-at
+  (fn ((ref str) commit-outcome) commit-check))
+
+(defn check-at (hour outcome)
+  (assoc (a-commit-check)
+         :run (assoc (a-check-run)
+                     :name (str "check")
+                     :start (check-start/started
+                              (str "2026-12-20T" hour ":00:00Z")))
+         :outcome outcome))
+
+(type list-third-attempt
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn list-third-attempt (_repo _commit)
+  (ok (vec (assoc (a-ci-run)
+                  :progress (ci-run-progress/finished-attempt 3)))))
 
 (defn recovered-host ()
   (assoc (a-code-host)
@@ -86,6 +137,17 @@
                                             :failed-checks (vec (str
                                                                   "check"))))))
     (assert (= (:line recalled) none))))
+
+(deftest recovers-at-the-red-commit-when-its-own-rerun-passes
+  (let (red (seen (unread-main)
+                  (main-verdict/red (vec (str "check")))
+                  "red"))
+    (assert (recovery-at-the-red-commit? (after-read (ref red)
+                                                     (ref (main-read/flaked (str
+                                                                              "red"))))))))
+
+(deftest recovers-at-the-red-commit-after-a-restart
+  (assert (recovery-at-the-red-commit? (unread-main))))
 
 (deftest says-once-that-the-history-cannot-be-read
   (let (first-try (recall-history (ref (refusing-host))
