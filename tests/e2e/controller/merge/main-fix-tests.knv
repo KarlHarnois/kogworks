@@ -1,0 +1,306 @@
+(use support/recorded-commands command-position
+                               count-command
+                               records-command?)
+
+(use support/factories/rmap-items an-item-document
+                                  item-list->json
+                                  ready-list->json)
+
+(use support/factories/rmap-next next-list->json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         exit-code
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(def green-commit
+  "a1a9820738d839441839ce5ac994171960ac676c")
+
+(def red-commit "a14c44660fd202a804dfdae581c448eaaa5885da")
+
+(def newer-red-commit
+  "b25d55771ae313b915eaebf692d559dbb6996beb")
+
+(def pending-commit
+  "c36e66882bf424ca26fbfca3a36ae66accc7a7fc")
+
+(def filed-command
+  "rmap item add --roadmap fake-roadmap --title Fix main, red at b25d557 --description Main is red at b25d55771ae313b915eaebf692d559dbb6996beb.
+
+Failing checks: `report`, `cargo (ubuntu-latest)`, `coverage (rest)`.
+
+CI run: https://github.com/knave-lang/knave/actions/runs/49357877688, https://github.com/knave-lang/knave/actions/runs/49357582187
+
+Merges since the last green commit a1a9820738d839441839ce5ac994171960ac676c, newest first:
+- b25d55771ae313b915eaebf692d559dbb6996beb: no pull request
+- a14c44660fd202a804dfdae581c448eaaa5885da: pull request 300 from build-rm-8089, build rm-8089
+
+Suspect: rm-8089, which merged the oldest red commit. --criterion WHEN CI runs on main with the fix THEN `report`, `cargo (ubuntu-latest)`, `coverage (rest)` SHALL pass. --kind build --priority 0 --origin user-bug --from rm-8089 --json")
+
+(type red-root
+  (fn ((ref str) (ref str)) string))
+
+(defn red-root (name items)
+  (let (root (str "target/knave/controller-tests/main-fix-" name))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root)
+                            (assoc (default-settings (next-list->json (vec))
+                                                     (ready-list->json (vec)))
+                                   :required-checks (str "[\"cargo (ubuntu-latest)\"]")
+                                   :items-json (str items))))
+    (write-red-main (ref root))
+    (write (ref root)
+           "filed-item.json"
+           (fixture "rmap/main-red/filed-item.json"))
+    (write (ref root)
+           "log-rm-0002.json"
+           (fixture "rmap/main-red/untold-fix-log.json"))
+    (write (ref root) "items-after-add.json" (listed-with-fix))
+    root))
+
+(type write-red-main
+  (fn ((ref string)) unit))
+
+(defn write-red-main (root)
+  (for-each (vec "1" "2" "3")
+    (fn (read)
+      (write root
+             (as-str (str "commits-" read ".json"))
+             (commits))))
+  (write root
+         (as-str (str "check-runs-" green-commit ".json"))
+         (str "[{\"conclusion\":\"success\",\"name\":\"cargo (ubuntu-latest)\",\"started_at\":\"2026-12-22T05:13:45Z\",\"status\":\"completed\",\"suite\":137730740099}]\n"))
+  (write-failed-commit root red-commit)
+  (write-failed-commit root newer-red-commit)
+  (write root
+         (as-str (str "pulls-" red-commit ".json"))
+         (str "[{\"branch\":\"build-rm-8089\",\"merge_commit_sha\":\""
+              red-commit "\",\"number\":300}]\n")))
+
+(type write-failed-commit
+  (fn ((ref string) (ref str)) unit))
+
+(defn write-failed-commit (root commit)
+  (write root
+         (as-str (str "check-runs-" commit ".json"))
+         (fixture "gh/main/check-runs-failed.json"))
+  (write root
+         (as-str (str "ci-runs-" commit ".json"))
+         (join (collect (split (as-str (fixture "gh/main/ci-runs-failed.json"))
+                               "\"attempt\":1"))
+               "\"attempt\":2")))
+
+(defn commits ()
+  (str "[{\"sha\":\"" newer-red-commit "\",\"parents\":[\""
+       red-commit "\"]},{\"sha\":\"" red-commit
+       "\",\"parents\":[\"" green-commit "\"]},{\"sha\":\""
+       green-commit "\",\"parents\":[]}]"))
+
+(defn known-bug ()
+  (assoc (an-item-document)
+         :id (str "rm-c674")
+         :title (str "Fix main")))
+
+(defn listed-build ()
+  (item-list->json (vec (merged-build))))
+
+(defn listed-with-fix ()
+  (item-list->json (vec (merged-build) (filed-fix))))
+
+(defn merged-build ()
+  (assoc (an-item-document)
+         :id (str "rm-8089")
+         :status (str "merged")
+         :closed-at (some (str "2026-12-22T05:00:00.000Z"))))
+
+(defn filed-fix ()
+  (assoc (an-item-document)
+         :id (str "rm-0002")
+         :title (str "Fix main, red at b25d557")))
+
+(type write-pending-merge
+  (fn ((ref string) (ref str)) unit))
+
+(defn write-pending-merge (root branch)
+  (for-each (vec "1" "2" "3")
+    (fn (read)
+      (write root
+             (as-str (str "commits-" read ".json"))
+             (str "[{\"sha\":\"" pending-commit
+                  "\",\"parents\":[\"" newer-red-commit
+                  "\"]},"
+                  (join (collect (split (as-str (commits)) "[{\"sha\":\"b25"))
+                        "{\"sha\":\"b25")))))
+  (write root
+         (as-str (str "check-runs-" pending-commit ".json"))
+         (fixture "gh/main/check-runs-running.json"))
+  (write root
+         (as-str (str "ci-runs-" pending-commit ".json"))
+         (fixture "gh/main/ci-runs-unfinished.json"))
+  (write root
+         (as-str (str "pulls-" pending-commit ".json"))
+         (str "[{\"branch\":\"" branch
+              "\",\"merge_commit_sha\":\"" pending-commit
+              "\",\"number\":301}]\n")))
+
+(type run-once
+  (fn ((ref string)) string))
+
+(defn run-once (root)
+  (let (pass (unwrap-ok (completed-pass root)))
+    (assert (= (first pass) 0))
+    (clone (second pass))))
+
+(type completed-pass
+  (fn ((ref string))
+    (result (pair int string) string)))
+
+(defn completed-pass (root)
+  (map-ok (run-controller (as-str (str root "/bin"))
+                          (as-str (str root "/repo"))
+                          (vec (str "--once")))
+          (fn (output)
+            (pair (exit-code (ref output))
+                  (str (stderr-text (ref output)))))))
+
+(type recorded
+  (fn ((ref string)) string))
+
+(defn recorded (root)
+  (unwrap-ok (read-text (as-str (str root "/sequence")))))
+
+(type write
+  (fn ((ref string) (ref str) string)
+    unit))
+
+(defn write (root name text)
+  (unwrap-ok (write-text (as-str (str root "/" name))
+                         (as-str text))))
+
+(type fixture (fn ((ref str)) string))
+
+(defn fixture (path)
+  (unwrap-ok (read-text (as-str (str "tests/fixtures/" path)))))
+
+(deftest files-one-fix-from-the-build-of-the-oldest-red-commit-and-tells-the-manager
+  (let (root (red-root "files" (as-str (listed-build)))
+        _ (run-once (ref root))
+        sequence (recorded (ref root)))
+    (assert (= (count-command (ref sequence) filed-command) 1))
+    (assert (records-command? (ref sequence)
+                              "rmap item notify rm-0002 --session fake-manager --notice main-red"))
+    (assert (< (command-position (ref sequence) filed-command)
+               (command-position (ref sequence) "rmap item notify rm-0002")))))
+
+(deftest files-no-second-fix-after-a-restart
+  (let (root (red-root "restart" (as-str (listed-build)))
+        _ (run-once (ref root))
+        _ (write (ref root)
+                 "log-rm-0002.json"
+                 (fixture "rmap/main-red/told-fix-log.json"))
+        _ (run-once (ref root))
+        sequence (recorded (ref root)))
+    (assert (= (count-command (ref sequence) "rmap item add") 1))
+    (assert (= (count-command (ref sequence) "rmap item notify rm-0002")
+               1))))
+
+(deftest tells-the-manager-after-a-stop-between-the-filing-and-the-notice
+  (let (root (red-root "untold" (as-str (listed-with-fix)))
+        _ (run-once (ref root))
+        sequence (recorded (ref root)))
+    (assert (= (count-command (ref sequence) "rmap item add") 0))
+    (assert (= (count-command (ref sequence) "rmap item notify rm-0002")
+               1))))
+
+(deftest files-no-fix-beside-an-open-user-bug-of-the-suspect
+  (let (root (red-root "known"
+                       (as-str (item-list->json (vec (merged-build)
+                                                     (known-bug))))))
+    (write (ref root)
+           "item-rm-c674.json"
+           (fixture "rmap/main-red/fix-item.json"))
+    (write (ref root)
+           "log-rm-c674.json"
+           (fixture "rmap/main-red/untold-fix-log.json"))
+    (run-once (ref root))
+    (let (sequence (recorded (ref root)))
+      (assert (= (count-command (ref sequence) "rmap item add") 0))
+      (assert (= (count-command (ref sequence) "rmap item notify rm-c674")
+                 1)))))
+
+(deftest files-the-fix-beside-a-planned-build
+  (let (root (red-root "planned"
+                       (as-str (item-list->json (vec (merged-build)
+                                                     (assoc (an-item-document)
+                                                            :id (str "rm-7d28")))))))
+    (write (ref root)
+           "item-rm-7d28.json"
+           (fixture "rmap/main-red/planned-item.json"))
+    (run-once (ref root))
+    (assert (= (count-command (ref (recorded (ref root)))
+                              "rmap item add")
+               1))))
+
+(deftest logs-the-refusal-of-rmap-and-keeps-running
+  (let (root (red-root "refused" (as-str (listed-build))))
+    (write (ref root)
+           "add-error"
+           (str "Error: database is locked\n"))
+    (let (output (run-once (ref root)))
+      (assert (contains?
+                output
+                "cannot file the fix of main: `rmap item add` exited 1: "))
+      (assert (contains? output "database is locked"))
+      (assert (not (records-command? (ref (recorded (ref root)))
+                                     "rmap item notify"))))))
+
+(deftest logs-that-no-merged-build-can-hold-the-fix
+  (let (root (red-root "no-build"
+                       (as-str (item-list->json (vec))))
+        output (run-once (ref root)))
+    (assert (contains? output
+                       "cannot file the fix of main: the roadmap has no merged build to discover it from"))
+    (assert (= (count-command (ref (recorded (ref root)))
+                              "rmap item add")
+               0))))
+
+(deftest waits-for-ci-on-a-merged-fix-of-an-older-red-commit
+  (let (root (red-root "pending"
+                       (as-str (item-list->json (vec (merged-build)
+                                                     (assoc (merged-build)
+                                                            :id (str "rm-0002")
+                                                            :title (str "Fix main, red at a14c446")))))))
+    (write-pending-merge (ref root) "build-rm-0002")
+    (run-once (ref root))
+    (let (sequence (recorded (ref root)))
+      (assert (= (count-command (ref sequence) "rmap item add") 0))
+      (assert (= (count-command (ref sequence) "rmap item notify") 0)))))
+
+(deftest files-the-fix-below-a-pending-merge-that-is-no-fix
+  (let (root (red-root "pending-build"
+                       (as-str (item-list->json (vec (merged-build)
+                                                     (assoc (merged-build)
+                                                            :id (str "rm-7d28")))))))
+    (write (ref root)
+           "item-rm-7d28.json"
+           (fixture "rmap/main-red/planned-item.json"))
+    (write-pending-merge (ref root) "build-rm-7d28")
+    (run-once (ref root))
+    (assert (= (count-command (ref (recorded (ref root)))
+                              filed-command)
+               1))))
+
+(deftest files-no-fix-beside-an-open-one-that-names-an-older-red-commit
+  (let (root (red-root "older-name"
+                       (as-str (item-list->json (vec (merged-build)
+                                                     (assoc (filed-fix)
+                                                            :title (str "Fix main, red at a14c446")))))))
+    (run-once (ref root))
+    (let (sequence (recorded (ref root)))
+      (assert (= (count-command (ref sequence) "rmap item add") 0))
+      (assert (= (count-command (ref sequence) "rmap item notify rm-0002")
+                 1)))))

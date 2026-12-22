@@ -1,0 +1,126 @@
+(module
+  "Tells the manager once about the item that fixes a red main, records the notice with rmap item notify --notice main-red, and prints its outcome.")
+
+(use controller/item/notice-kind notice-kind
+                                 notice-kind->text)
+
+(use controller/log/item/item-printer print-delivery)
+(use controller/log/line/sub-line sub-line)
+(use controller/log/log-mark last-line)
+
+(use controller/main-branch/fix/fix-progress ->told-fix
+                                             fix-progress)
+
+(use controller/main-branch/fix/fix-told told-of-red-main?)
+
+(use controller/main-branch/fix/fix-message failure-text
+                                            main-fix
+                                            main-red-message)
+
+(use controller/main-branch/main-state red-main)
+
+(use controller/manager/notice/notice-outcome notice-outcome
+                                              notice-outcome-sub-lines)
+
+(use controller/manager/notice/notice-send ->item-notice
+                                           item-notice
+                                           send-item-notice)
+
+(use controller/pass/context/pass-context pass-context
+                                          pass-remote)
+
+(use controller/rmap/program/rmap-access run-rmap)
+(use controller/rmap/program/rmap-failure rmap-failure->text)
+(use controller/rmap/rmap-commands log-command)
+
+(export fix-outcome tell-main-fix tell-main-fix-once untold)
+
+(defstruct fix-outcome
+  :progress fix-progress
+  :mark last-line)
+
+(defn untold ()
+  (->fix-outcome :progress fix-progress/unsettled
+                 :mark last-line/silent))
+
+(type tell-main-fix-once
+  (fn ((ref pass-context)
+       (ref red-main)
+       (ref main-fix))
+    (result fix-outcome string)))
+
+(defn tell-main-fix-once (context red fix)
+  (let-try (log (map-err (run-rmap (:rmap (:settings context))
+                                   (as-str (:repo context))
+                                   (ref (log-command (:id fix))))
+                         (fn (failure)
+                           (rmap-failure->text (ref failure))))
+            told (told-of-red-main? (ref log)))
+    (ok (if told
+          (->fix-outcome :progress (told-progress red fix)
+                         :mark last-line/silent)
+          (tell-main-fix context red fix)))))
+
+(type tell-main-fix
+  (fn ((ref pass-context)
+       (ref red-main)
+       (ref main-fix))
+    fix-outcome))
+
+(defn tell-main-fix (context red fix)
+  (let (outcome (send-item-notice (ref (main-red-notice context red fix)))
+        mark (print-delivery (ref (pass-remote context))
+                             (clone (:id fix))
+                             (clone (:title fix))
+                             (main-red-sub-lines red
+                                                 (as-str (:manager (:config
+                                                                     context)))
+                                                 (ref outcome))))
+    (->fix-outcome :progress (progress-after red fix (ref outcome))
+                   :mark mark)))
+
+(type progress-after
+  (fn ((ref red-main)
+       (ref main-fix)
+       (ref notice-outcome))
+    fix-progress))
+
+(defn progress-after (red fix outcome)
+  (match outcome
+    (recorded (told-progress red fix))
+    (_ fix-progress/unsettled)))
+
+(type told-progress
+  (fn ((ref red-main) (ref main-fix))
+    fix-progress))
+
+(defn told-progress (red fix)
+  (fix-progress/told (->told-fix :head (clone (:head red))
+                                 :item (clone (:id fix)))))
+
+(type main-red-notice
+  (fn ((ref pass-context)
+       (ref red-main)
+       (ref main-fix))
+    item-notice))
+
+(defn main-red-notice (context red fix)
+  (->item-notice :repo (clone (:repo context))
+                 :rmap (clone (:rmap (:settings context)))
+                 :runner (:runner (:config context))
+                 :manager (clone (:manager (:config context)))
+                 :item (clone (:id fix))
+                 :kind (notice-kind->text notice-kind/main-red)
+                 :message (main-red-message red fix)))
+
+(type main-red-sub-lines
+  (fn ((ref red-main)
+       (ref str)
+       (ref notice-outcome))
+    (vec sub-line)))
+
+(defn main-red-sub-lines (red manager outcome)
+  (let (lines (vec (sub-line/next (failure-text red))))
+    (for-each (notice-outcome-sub-lines manager outcome)
+      (fn (line) (push! lines (clone line))))
+    lines))

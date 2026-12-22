@@ -1,0 +1,143 @@
+(module
+  "Reads from the code host what the fix item of a red main names: the red range of main, the pull request that each commit merged and the CI runs that failed.")
+
+(use code-host/code-host code-host)
+
+(use code-host/commits/commit-reads read-commit-checks
+                                    read-commit-runs
+                                    read-merged-pull-request)
+
+(use controller/main-branch/fix/failed-runs ->linked-runs
+                                            linked-runs
+                                            with-failed-runs)
+
+(use controller/main-branch/fix/main-merge ->main-merge
+                                           builds-of
+                                           main-merge)
+
+(use controller/main-branch/fix/main-break ->main-break
+                                           main-break)
+
+(use controller/main-branch/fix/known-fix sort-items
+                                          sorted-items)
+
+(use controller/main-branch/fix/suspect suspect-of)
+(use controller/item/listed-item listed-item)
+(use controller/main-branch/main-failure host-failure->text)
+(use controller/main-branch/fix/range-walk new-range-walk)
+
+(use controller/main-branch/fix/red-range range-at-end
+                                          range-step-of
+                                          red-range)
+
+(use controller/main-branch/main-state red-main)
+(use controller/main-branch/walk/walk-read read-walk)
+(use controller/outage/host-failure host-failure)
+
+(export read-break read-red-range read-sorted-items)
+
+(type read-red-range
+  (fn ((ref code-host) (ref str))
+    (result (option red-range) string)))
+
+(defn read-red-range (host repo)
+  (host-read (read-walk host repo
+                        (new-range-walk)
+                        range-step-of range-at-end)))
+
+(type read-break
+  (fn ((ref code-host)
+       (ref str)
+       (ref (vec listed-item))
+       (ref red-main)
+       (ref red-range))
+    (result main-break string)))
+
+(defn read-break (host repo items red range)
+  (let-try (merges (host-read (read-merges host repo (:commits range)))
+            suspect (suspect-of items (ref merges) (:oldest-red range))
+            urls (host-read (read-failed-run-urls host repo
+                                                  (:failed-checks red)
+                                                  (:commits range))))
+    (ok (->main-break :red (clone red)
+                      :run-urls urls
+                      :merges merges
+                      :last-green (clone (:last-green range))
+                      :suspect suspect))))
+
+(type read-sorted-items
+  (fn ((ref code-host)
+       (ref str)
+       (ref (vec listed-item))
+       (ref (vec string)))
+    (result sorted-items string)))
+
+(defn read-sorted-items (host repo items pending)
+  (map-ok (host-read (read-merges host repo pending))
+    (fn (merges)
+      (sort-items items
+                  (ref (builds-of items (ref merges)))))))
+
+(type read-merges
+  (fn ((ref code-host)
+       (ref str)
+       (ref (vec string)))
+    (result (vec main-merge) host-failure)))
+
+(defn read-merges (host repo commits)
+  (reduce commits (ok (vec))
+    (fn (collected commit)
+      (then-ok collected
+        (fn (merges) (with-merge host repo merges commit))))))
+
+(type with-merge
+  (fn ((ref code-host)
+       (ref str)
+       (vec main-merge)
+       (ref string))
+    (result (vec main-merge) host-failure)))
+
+(defn with-merge (host repo merges commit)
+  (let-try (pull-request (read-merged-pull-request host repo commit))
+    (let (all merges)
+      (push! all
+             (->main-merge :commit (clone commit)
+                           :pull-request pull-request))
+      (ok all))))
+
+(type read-failed-run-urls
+  (fn ((ref code-host)
+       (ref str)
+       (ref (vec string))
+       (ref (vec string)))
+    (result (vec string) host-failure)))
+
+(defn read-failed-run-urls (host repo failed-checks commits)
+  (map-ok (reduce commits
+                  (ok (->linked-runs :unlinked (clone failed-checks)
+                                     :urls (vec)))
+                  (fn (read commit)
+                    (then-ok read
+                      (fn (linked) (link-runs-of host repo linked commit)))))
+          (fn (linked) (clone (:urls linked)))))
+
+(type link-runs-of
+  (fn ((ref code-host)
+       (ref str)
+       linked-runs
+       (ref string))
+    (result linked-runs host-failure)))
+
+(defn link-runs-of (host repo linked commit)
+  (if (empty? (:unlinked linked))
+    (ok linked)
+    (let-try (checks (read-commit-checks host repo commit)
+              runs (read-commit-runs host repo commit))
+      (ok (with-failed-runs (ref linked)
+                            (ref checks)
+                            (ref runs))))))
+
+(defn host-read (read)
+  (map-err read
+    (fn (failure)
+      (host-failure->text (ref failure)))))

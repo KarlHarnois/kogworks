@@ -1,0 +1,136 @@
+(module
+  "Files one item that fixes a red main and tells the manager about it, unless rmap already holds such an item.")
+
+(use controller/item/listed-item listed-item)
+
+(use controller/main-branch/fix/break-reads read-break
+                                            read-red-range
+                                            read-sorted-items)
+
+(use controller/main-branch/fix/fix-command break->fix-item
+                                            file-fix-command
+                                            filed-item-id
+                                            fix-item)
+
+(use controller/main-branch/fix/suspect require-merged-build
+                                        suspect-sources)
+
+(use controller/main-branch/fix/fix-notice fix-outcome
+                                           tell-main-fix
+                                           tell-main-fix-once
+                                           untold)
+
+(use controller/main-branch/fix/fix-message ->main-fix)
+(use controller/main-branch/fix/fix-search find-fix)
+
+(use controller/main-branch/fix/known-fix fix-naming
+                                          unfinished?)
+
+(use controller/main-branch/fix/red-range red-range)
+(use controller/main-branch/main-state red-main)
+(use controller/pass/context/pass-context pass-context)
+(use controller/rmap/program/rmap-access run-rmap)
+(use controller/rmap/program/rmap-failure rmap-failure)
+(use controller/run/signal stop-pending?)
+
+(export ensure-main-fix)
+
+(type ensure-main-fix
+  (fn ((ref pass-context)
+       (ref (vec listed-item))
+       (ref red-main))
+    (result fix-outcome string)))
+
+(defn ensure-main-fix (context items red)
+  (match (fix-naming items (:head red))
+    ((some fix) (tell-known-fix context red fix))
+    (none (fix-unnamed-break context items red))))
+
+(type fix-unnamed-break
+  (fn ((ref pass-context)
+       (ref (vec listed-item))
+       (ref red-main))
+    (result fix-outcome string)))
+
+(defn fix-unnamed-break (context items red)
+  (let-try (_ (require-merged-build items)
+            range (read-red-range (:code-host (:settings context))
+                                  (as-str (:repo context))))
+    (match range
+      ((some found) (fix-range context items red (ref found)))
+      (none (ok (untold))))))
+
+(type fix-range
+  (fn ((ref pass-context)
+       (ref (vec listed-item))
+       (ref red-main)
+       (ref red-range))
+    (result fix-outcome string)))
+
+(defn fix-range (context items red range)
+  (let (host (:code-host (:settings context))
+        repo (as-str (:repo context)))
+    (let-try (sorted (read-sorted-items host repo items (:pending range)))
+      (let (judged (:judged (ref sorted)))
+        (let-try (found (read-break host repo judged red range)
+                  known (find-fix context
+                                  (:candidates (ref sorted))
+                                  (:commits range)
+                                  (ref (suspect-sources judged
+                                                        (:merges (ref found))
+                                                        (:suspect (ref
+                                                                    found))))))
+          (match known
+            ((some fix) (tell-known-fix context red (ref fix)))
+            (none (file-unless-stopped context
+                                       (ref (break->fix-item (:roadmap (:config context))
+                                                             (ref found)
+                                                             judged))
+                                       red))))))))
+
+(type tell-known-fix
+  (fn ((ref pass-context)
+       (ref red-main)
+       (ref listed-item))
+    (result fix-outcome string)))
+
+(defn tell-known-fix (context red fix)
+  (if (unfinished? fix)
+    (tell-main-fix-once context red
+                        (ref (->main-fix :id (clone (:id fix))
+                                         :title (clone (:title fix)))))
+    (ok (untold))))
+
+(type file-unless-stopped
+  (fn ((ref pass-context)
+       (ref fix-item)
+       (ref red-main))
+    (result fix-outcome string)))
+
+(defn file-unless-stopped (context fix red)
+  (if (stop-pending?)
+    (ok (untold))
+    (file-break context fix red)))
+
+(type file-break
+  (fn ((ref pass-context)
+       (ref fix-item)
+       (ref red-main))
+    (result fix-outcome string)))
+
+(defn file-break (context fix red)
+  (let-try (output (map-err (run-rmap (:rmap (:settings context))
+                                      (as-str (:repo context))
+                                      (ref (file-fix-command fix)))
+                            filing-failure->text)
+            id (filed-item-id (ref output)))
+    (ok (tell-main-fix context red
+                       (ref (->main-fix :id id :title (clone (:title fix))))))))
+
+(type filing-failure->text (fn (rmap-failure) string))
+
+(defn filing-failure->text (failure)
+  (str "`rmap item add` exited "
+       (:code failure)
+       ": "
+       (:detail failure)))
