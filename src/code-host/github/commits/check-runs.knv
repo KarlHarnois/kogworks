@@ -1,0 +1,101 @@
+(module
+  "Reads the check runs that GitHub reports on a commit.")
+
+(use code-host/check-start check-start)
+
+(use code-host/commit-check ->commit-check commit-check
+                            commit-outcome)
+
+(use json/fields field-error->message required-text)
+
+(use json json json-array json-error->message json-field
+          json-text parse-json)
+
+(export text->commit-checks)
+
+(def passed-conclusions
+  (vec (str "success") (str "neutral")))
+
+(def failed-conclusions
+  (vec (str "failure") (str "timed_out")))
+
+(def skipped-conclusion "skipped")
+
+(type text->commit-checks
+  (fn ((ref str))
+    (result (vec commit-check) string)))
+
+(defn text->commit-checks (text)
+  (match (parse-json text)
+    ((ok document) (document-checks (ref document)))
+    ((err failure) (err (json-error->message failure)))))
+
+(type document-checks
+  (fn ((ref json))
+    (result (vec commit-check) string)))
+
+(defn document-checks (document)
+  (match (json-array document)
+    ((some runs) (runs-checks (ref runs)))
+    (none (err (str "the check runs are not an array")))))
+
+(type runs-checks
+  (fn ((ref (vec json)))
+    (result (vec commit-check) string)))
+
+(defn runs-checks (runs)
+  (reduce runs (ok (vec))
+    (fn (collected run)
+      (then-ok collected
+        (fn (checks) (with-run checks run))))))
+
+(type with-run
+  (fn ((vec commit-check) (ref json))
+    (result (vec commit-check) string)))
+
+(defn with-run (checks run)
+  (let-try (check (run->commit-check run))
+    (let (all checks)
+      (push! all check)
+      (ok all))))
+
+(defn run->commit-check (run)
+  (let-try (name (run-text run "name")
+            status (run-text run "status"))
+    (ok (->commit-check :name name
+                        :start (run-start run)
+                        :outcome (run-outcome run (as-str status))))))
+
+(defn run-text (run key)
+  (map-err (required-text run key (as-str (str "[]." key)))
+           field-error->message))
+
+(defn run-start (run)
+  (match (optional-text run "started_at")
+    ((some at) (check-start/started at))
+    (none check-start/not-started)))
+
+(defn run-outcome (run status)
+  (if (= status "completed")
+    (conclusion-outcome (unwrap-or (optional-text run "conclusion") (str)))
+    commit-outcome/running))
+
+(type conclusion-outcome (fn (string) commit-outcome))
+
+(defn conclusion-outcome (conclusion)
+  (cond
+    ((contains? passed-conclusions (clone conclusion))
+     commit-outcome/passed)
+    ((contains? failed-conclusions (clone conclusion))
+     commit-outcome/failed)
+    ((= conclusion skipped-conclusion) commit-outcome/skipped)
+    (else commit-outcome/undecided)))
+
+(type optional-text
+  (fn ((ref json) (ref str))
+    (option string)))
+
+(defn optional-text (run key)
+  (match (json-field run key)
+    ((some found) (json-text found))
+    (none none)))

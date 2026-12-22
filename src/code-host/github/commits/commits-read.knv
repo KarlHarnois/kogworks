@@ -1,0 +1,70 @@
+(module
+  "Reads the recent commits of a branch and the check runs of a commit from GitHub with gh api.")
+
+(use code-host/commit-check commit-check)
+(use code-host/github/commits/branch-commits text->branch-commits)
+(use code-host/github/commits/check-runs text->commit-checks)
+(use code-host/github/github-command github-failure)
+(use controller/failure/merge-failure invalid-output)
+
+(use controller/outage/outage-failure host-error
+                                      lasting-failure)
+
+(use controller/process execute)
+(use controller/process/command ->command command)
+(use controller/process/outcome successful?)
+
+(export read-commit-checks read-recent-commits)
+
+(def largest-page 100)
+
+(def commits-filter
+  "[.[] | {sha, parents: [.parents[].sha]}]")
+
+(def check-runs-filter
+  "[.check_runs[] | {name, status, conclusion, started_at}]")
+
+(type read-recent-commits
+  (fn ((ref str) (ref string))
+    (result (vec string) host-error)))
+
+(defn read-recent-commits (repo branch)
+  (read-parsed repo branch
+               (api-command (str "commits?sha=" branch
+                                 "&per_page=" largest-page)
+                            commits-filter)
+               text->branch-commits))
+
+(type read-commit-checks
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-error)))
+
+(defn read-commit-checks (repo commit)
+  (read-parsed repo commit
+               (api-command
+                 (str "commits/" commit "/check-runs?per_page=" largest-page)
+                 check-runs-filter)
+               text->commit-checks))
+
+(defn read-parsed (repo subject command parse-output)
+  (let (outcome (execute repo (ref command)))
+    (if (successful? outcome)
+      (map-err (parse-output (as-str (:stdout outcome)))
+        (fn (reason)
+          (lasting-failure (invalid-output subject
+                                           (ref (:label command))
+                                           (str "invalid commits JSON")
+                                           reason))))
+      (err (github-failure subject (ref command) outcome)))))
+
+(type api-command
+  (fn (string (ref str)) command))
+
+(defn api-command (resource filter-text)
+  (let (path (str "repos/{owner}/{repo}/" resource))
+    (->command :program (str "gh")
+               :args (vec (str "api")
+                          (clone path)
+                          (str "--jq")
+                          (str filter-text))
+               :label (str "gh api " path))))
