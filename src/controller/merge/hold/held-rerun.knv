@@ -1,0 +1,80 @@
+(module
+  "Reruns the outdated failed checks of a merging build after main recovered, and warns the manager when other held builds wait behind a status that no CI run can rerun.")
+
+(use controller/failure/failure controller-error)
+(use controller/item/notice-kind notice-kind)
+(use controller/main-branch/main-guard main-guard)
+
+(use controller/merge/build-warning ->build-warning
+                                    build-warning
+                                    send-build-warning)
+
+(use controller/merge/check/merge-target-record merge-target)
+(use controller/merge/hold/build-rerun rerun-build-checks)
+(use controller/merge/hold/build-standing any-held?)
+(use controller/merge/hold/standing-read other-standings)
+
+(use controller/merge/hold/status-notice status-notice-due?
+                                         status-wait-line
+                                         status-wait-message)
+
+(use controller/merge/pass/build-turn merge-turn)
+(use controller/session/session-route session-route)
+
+(export rerun-held-build)
+
+(type rerun-held-build
+  (fn ((ref session-route)
+       (ref merge-target)
+       (ref (vec string))
+       (ref merge-turn))
+    (result unit controller-error)))
+
+(defn rerun-held-build (route target names turn)
+  (map-ok (rerun-build-checks (:code-host route)
+                              (as-str (:repo route))
+                              (:id target)
+                              (:head target)
+                              names)
+          (fn (statuses)
+            (warn-status-wait route target (ref statuses) turn))))
+
+(type warn-status-wait
+  (fn ((ref session-route)
+       (ref merge-target)
+       (ref (vec string))
+       (ref merge-turn))
+    unit))
+
+(defn warn-status-wait (route target statuses turn)
+  (if (and (status-notice-due? target statuses)
+           (holds-others-back? route target turn))
+    (send-build-warning route target
+                        (ref (status-warning target statuses)))
+    (do)))
+
+(type holds-others-back?
+  (fn ((ref session-route)
+       (ref merge-target)
+       (ref merge-turn))
+    bool))
+
+(defn holds-others-back? (route target turn)
+  (match (:guard turn)
+    ((recovered recovery)
+     (any-held? (other-standings (:rmap route)
+                                 (as-str (:repo route))
+                                 (:code-host route)
+                                 recovery
+                                 (:id target)
+                                 (:merging turn))))
+    (_ false)))
+
+(type status-warning
+  (fn ((ref merge-target) (ref (vec string)))
+    build-warning))
+
+(defn status-warning (target statuses)
+  (->build-warning :kind notice-kind/external-status
+                   :message (status-wait-message target statuses)
+                   :line (status-wait-line target statuses)))
