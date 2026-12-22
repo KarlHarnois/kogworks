@@ -1,0 +1,116 @@
+(module
+  "Decides whether the controller owes the manager a notice about a stalled merge, and writes the notice and its log line.")
+
+(use code-host/host-words host-words)
+(use controller/log/line/sub-line sub-line)
+(use controller/merge/check/merge-target-record merge-target)
+
+(use controller/merge/stalled/merge-stall merge-stall
+                                          stall-start)
+
+(use controller/merge/stalled/recorded-head head-notice
+                                            recorded-head)
+
+(export ->stall-clock stall-clock stall-line stall-message
+        stall-notice-due?)
+
+(defstruct stall-clock
+  :now int
+  :stall int)
+
+(type stall-notice-due?
+  (fn ((ref merge-target)
+       (ref merge-stall)
+       (ref (option recorded-head))
+       (ref stall-clock))
+    bool))
+
+(defn stall-notice-due? (target stall recorded clock)
+  (match recorded
+    (none false)
+    ((some found) (head-owes-notice? target stall found clock))))
+
+(type stall-message
+  (fn ((ref merge-target)
+       (ref merge-stall)
+       int
+       (ref host-words))
+    string))
+
+(defn stall-message (target stall seconds words)
+  (str "merge: "
+       (:id target)
+       ": PR "
+       (:pull-request target)
+       (stall-report target stall seconds words)
+       " Read `rmap item show "
+       (:id target)
+       "`."))
+
+(type stall-line
+  (fn ((ref merge-target) (ref merge-stall))
+    sub-line))
+
+(defn stall-line (target stall)
+  (sub-line/next (str "PR "
+                      (:pull-request target)
+                      (match stall
+                        (no-checks " shows no check on its head · check why CI did not start")
+                        ((checks-done _)
+                         " stays blocked with every check finished and none failed · look at it on the code host")))))
+
+(type head-owes-notice?
+  (fn ((ref merge-target)
+       (ref merge-stall)
+       (ref recorded-head)
+       (ref stall-clock))
+    bool))
+
+(defn head-owes-notice? (target stall recorded clock)
+  (let (waited (- (:now clock)
+                  (stall-start stall (:recorded-at recorded))))
+    (and (= (:head recorded) (:head target))
+         (= (:notice recorded) head-notice/owed)
+         (>= waited (:stall clock)))))
+
+(type stall-report
+  (fn ((ref merge-target)
+       (ref merge-stall)
+       int
+       (ref host-words))
+    string))
+
+(defn stall-report (target stall seconds words)
+  (match stall
+    (no-checks (no-checks-report target seconds))
+    ((checks-done _) (blocked-report target seconds words))))
+
+(type no-checks-report
+  (fn ((ref merge-target) int) string))
+
+(defn no-checks-report (target seconds)
+  (str " still shows no check on head "
+       (:head target)
+       ", not even a queued one, " seconds
+       " seconds after rmap recorded that head."
+       " The controller keeps the build merging."
+       " Check why CI did not start."))
+
+(type blocked-report
+  (fn ((ref merge-target) int (ref host-words))
+    string))
+
+(defn blocked-report (target seconds words)
+  (str " is still not mergeable on head "
+       (:head target)
+       ", at least " seconds
+       " seconds after its last check finished, and no check failed."
+       " The controller keeps the build merging and merges it once "
+       (:name words)
+       " reports it ready. "
+       (:name words)
+       " does not say what blocks it. Look at the pull request on "
+       (:name words)
+       " and check the rules of its base branch, its review threads and "
+       (:workflow-merge-right words)
+       "."))

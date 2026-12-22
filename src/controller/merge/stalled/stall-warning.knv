@@ -1,0 +1,98 @@
+(module
+  "Warns the manager once per head that a merge stalled --stall seconds ago, records the notice with rmap item notify, and prints its outcome.")
+
+(use controller/clock/controller-clock read-clock)
+(use controller/failure/failure controller-error)
+(use controller/item/notice-kind notice-kind->text)
+(use controller/log/item/item-printer print-delivery)
+(use controller/log/line/sub-line sub-line)
+
+(use controller/manager/notice/notice-outcome notice-outcome
+                                              notice-outcome-sub-lines)
+
+(use controller/manager/notice/notice-send ->item-notice
+                                           item-notice
+                                           send-item-notice)
+
+(use controller/merge/check/merge-target-record merge-target)
+(use controller/merge/stalled/latest-recorded-head read-recorded-head)
+
+(use controller/merge/stalled/merge-stall merge-stall
+                                          stall-notice-kind)
+
+(use controller/merge/stalled/stall-notice ->stall-clock
+                                           stall-line
+                                           stall-message
+                                           stall-notice-due?)
+
+(use controller/session/session-route manager-of runner-of
+                                      session-route)
+
+(export warn-stalled-merge)
+
+(type warn-stalled-merge
+  (fn ((ref session-route)
+       (ref merge-target)
+       (ref merge-stall)
+       int)
+    (result unit controller-error)))
+
+(defn warn-stalled-merge (route target stall seconds)
+  (let-try (recorded (read-recorded-head (:rmap route)
+                                         (as-str (:repo route))
+                                         (:id target)
+                                         (ref (stall-notice-kind stall)))
+            now (read-clock))
+    (let (clock (->stall-clock :now now :stall seconds))
+      (ok (if (stall-notice-due? target stall (ref recorded) (ref clock))
+            (send-warning route target stall seconds)
+            (do))))))
+
+(type send-warning
+  (fn ((ref session-route)
+       (ref merge-target)
+       (ref merge-stall)
+       int)
+    unit))
+
+(defn send-warning (route target stall seconds)
+  (let (outcome (send-item-notice
+                  (ref (warning-notice route target stall seconds)))
+        _mark (print-delivery
+                (:remote route)
+                (clone (:id target))
+                (clone (:title target))
+                (warning-sub-lines route target stall (ref outcome))))
+    (do)))
+
+(type warning-notice
+  (fn ((ref session-route)
+       (ref merge-target)
+       (ref merge-stall)
+       int)
+    item-notice))
+
+(defn warning-notice (route target stall seconds)
+  (->item-notice :repo (clone (:repo route))
+                 :rmap (clone (:rmap route))
+                 :runner (runner-of route)
+                 :manager (clone (manager-of route))
+                 :item (clone (:id target))
+                 :kind (notice-kind->text (stall-notice-kind stall))
+                 :message (stall-message target stall
+                                         seconds
+                                         (:words (:code-host route)))))
+
+(type warning-sub-lines
+  (fn ((ref session-route)
+       (ref merge-target)
+       (ref merge-stall)
+       (ref notice-outcome))
+    (vec sub-line)))
+
+(defn warning-sub-lines (route target stall outcome)
+  (let (lines (vec (stall-line target stall)))
+    (for-each (notice-outcome-sub-lines (as-str (manager-of route))
+                                        outcome)
+              (fn (line) (push! lines (clone line))))
+    lines))

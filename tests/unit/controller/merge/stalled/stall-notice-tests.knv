@@ -1,0 +1,119 @@
+(use controller/log/line/sub-line sub-line)
+(use controller/merge/stalled/merge-stall merge-stall)
+
+(use controller/merge/stalled/stall-notice ->stall-clock
+                                           stall-line
+                                           stall-message
+                                           stall-notice-due?)
+
+(use controller/merge/stalled/recorded-head ->recorded-head
+                                            head-notice)
+
+(use support/factories/host-words a-host-words)
+(use support/factories/merge-targets a-merge-target)
+
+(def approved-head
+  "1111111111111111111111111111111111111111")
+
+(def recorded-at 1000)
+
+(def stall 900)
+
+(defn due-at? (recorded now)
+  (stall-due-at? merge-stall/no-checks recorded now))
+
+(defn blocked-due-at? (finished-at now)
+  (stall-due-at? (merge-stall/checks-done finished-at)
+                 (some (owed-head))
+                 now))
+
+(defn stall-due-at? (merge-stall recorded now)
+  (stall-notice-due? (ref (target))
+                     (ref merge-stall)
+                     (ref recorded)
+                     (ref (->stall-clock :now now :stall stall))))
+
+(defn owed-head ()
+  (->recorded-head :head (str approved-head)
+                   :recorded-at recorded-at
+                   :notice head-notice/owed))
+
+(defn target ()
+  (assoc (a-merge-target)
+         :id (str "rm-0001")
+         :pull-request (str "12")
+         :head (str approved-head)))
+
+(deftest a-notice-is-due-once-the-stall-time-has-passed
+  (assert (due-at? (some (owed-head))
+                   (+ recorded-at stall))))
+
+(deftest no-notice-is-due-before-the-stall-time-has-passed
+  (assert (not (due-at? (some (owed-head))
+                        (dec (+ recorded-at stall))))))
+
+(deftest no-second-notice-is-due-for-a-head
+  (assert (not (due-at? (some (assoc (owed-head) :notice head-notice/sent))
+                        (+ recorded-at stall)))))
+
+(deftest no-notice-is-due-when-the-log-holds-another-head
+  (assert (not (due-at? (some (assoc (owed-head)
+                                     :head (str "2222222222222222222222222222222222222222")))
+                        (+ recorded-at stall)))))
+
+(deftest no-notice-is-due-when-the-log-holds-no-head
+  (assert (not (due-at? none (+ recorded-at stall)))))
+
+(deftest the-message-names-the-pull-request-the-head-and-the-wait
+  (assert (= (stall-message (ref (target))
+                            (ref merge-stall/no-checks)
+                            stall
+                            (ref (a-host-words)))
+             (str "merge: rm-0001: PR 12 still shows no check on head "
+                  approved-head
+                  ", not even a queued one, 900 seconds after rmap recorded that head."
+                  " The controller keeps the build merging."
+                  " Check why CI did not start."
+                  " Read `rmap item show rm-0001`."))))
+
+(deftest the-log-line-names-the-pull-request
+  (assert (= (stall-line (ref (target))
+                         (ref merge-stall/no-checks))
+             (sub-line/next (str "PR 12 shows no check on its head · check why CI did not start")))))
+
+(deftest a-blocked-notice-waits-for-the-stall-time-after-the-last-check
+  (let (finished-at (+ recorded-at 500))
+    (assert (not (blocked-due-at? (some finished-at)
+                                  (dec (+ finished-at stall)))))
+    (assert (blocked-due-at? (some finished-at) (+ finished-at stall)))))
+
+(deftest a-blocked-notice-waits-for-the-stall-time-after-the-head
+  (let (before-the-head (- recorded-at 500))
+    (assert (not (blocked-due-at? (some before-the-head)
+                                  (dec (+ recorded-at stall)))))
+    (assert (blocked-due-at? (some before-the-head)
+                             (+ recorded-at stall)))
+    (assert (blocked-due-at? none (+ recorded-at stall)))))
+
+(deftest the-blocked-message-says-what-to-check-on-the-host
+  (let (words (assoc (a-host-words)
+                     :name (str "FakeHost")
+                     :workflow-merge-right (str "whether the fake login may merge")))
+    (assert (= (stall-message (ref (target))
+                              (ref (merge-stall/checks-done none))
+                              stall
+                              (ref words))
+               (str "merge: rm-0001: PR 12 is still not mergeable on head "
+                    approved-head
+                    ", at least 900 seconds after its last check finished, and no check failed."
+                    " The controller keeps the build merging and merges it once FakeHost reports it ready."
+                    " FakeHost does not say what blocks it."
+                    " Look at the pull request on FakeHost and check the rules of its base branch,"
+                    " its review threads and whether the fake login may merge."
+                    " Read `rmap item show rm-0001`.")))))
+
+(deftest the-blocked-log-line-names-the-pull-request
+  (assert (= (stall-line (ref (target))
+                         (ref (merge-stall/checks-done none)))
+             (sub-line/next (str "PR 12 stays blocked with every check finished and none failed"
+                                 " · look at it on the code host")))))

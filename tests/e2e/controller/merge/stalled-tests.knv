@@ -31,28 +31,52 @@
 (def sample-head
   (str "170ccbfe762dc9398f59211bdf427e0b9dab7518"))
 
+(def blocked-head
+  (str "dd5a1bb59d26b01ddbfef891edb25b68dcc9b7d3"))
+
+(def running-head
+  (str "ceff8336428c966bddd7ae02a7450c1724f66b14"))
+
+(def last-check-finish (str "2026-12-22T10:25:06Z"))
+
 (def long-ago "2026-11-30T19:00:00.000Z")
 
 (def later-than-now "2999-01-01T00:00:00.000Z")
 
 (defn setup-log (name events)
-  (setup-with name (unchecked-settings) events))
+  (setup-with name (stalled-settings) events))
 
 (defn setup-with (name settings events)
+  (setup-view name settings (unchecked-view) events))
+
+(defn setup-blocked (name view events)
+  (setup-view name (stalled-settings) view events))
+
+(defn setup-view (name settings view events)
   (setup name settings
          (vec (item-file merging-item "conflict/conflict-merging-item")
-              (view-file (str "92") (unchecked-view))
+              (view-file (str "92") view)
               (assoc (a-value-file)
                      :name (log-file)
                      :text (event-list->json events)))))
 
-(defn unchecked-settings ()
+(defn stalled-settings ()
   (merge-settings "conflict/conflict-merging-next"
                   "conflict/conflict-merging-items"))
 
 (defn unchecked-view ()
   (replace-text (gh-fixture "pr-view-15251-no-checks")
                 sample-head
+                (str merging-head)))
+
+(defn blocked-view ()
+  (replace-text (gh-fixture "pr-view-1014-blocked")
+                blocked-head
+                (str merging-head)))
+
+(defn running-view ()
+  (replace-text (gh-fixture "pr-view-97-running-checks")
+                running-head
                 (str merging-head)))
 
 (defn log-file () (str "log-" merging-item ".json"))
@@ -64,18 +88,39 @@
          :at (some (str at))
          :changes (vec (text-change "head_sha" older-head head))))
 
-(defn no-checks-notice ()
+(defn no-checks-notice () (manager-notice "no-checks"))
+
+(defn manager-notice (kind)
   (assoc (a-fix-round-start-notice)
          :item-id (some (clone merging-item))
          :payload (vec (assoc (a-payload-entry)
                               :key (str "kind")
-                              :value (rmap-value/text (str "no-checks"))))))
+                              :value (rmap-value/text (str kind))))))
 
 (defn notice-lines ()
+  (delivery-lines (notice-message) "no-checks"))
+
+(defn blocked-lines ()
+  (delivery-lines (blocked-message) "merge-blocked"))
+
+(defn delivery-lines (message kind)
   (str "ringleader send fake-manager "
-       (with-reminder (str "fake-manager") (notice-message))
+       (with-reminder (str "fake-manager") message)
        "\n" "rmap item notify " merging-item
-       " --session fake-manager --notice no-checks --json\n"))
+       " --session fake-manager --notice " kind
+       " --json\n"))
+
+(defn blocked-message ()
+  (str
+    "merge: " merging-item
+    ": PR 92 is still not mergeable on head " merging-head
+    ", at least 900 seconds after its last check finished, and no check failed."
+    " The controller keeps the build merging and merges it once GitHub reports it ready."
+    " GitHub does not say what blocks it. Look at the pull request on GitHub and check"
+    " the rules of its base branch, its review threads and whether the gh login of the"
+    " controller has the `workflow` token scope, which a merge that changes"
+    " .github/workflows needs. Read `rmap item show "
+    merging-item "`."))
 
 (defn notice-message ()
   (str "merge: " merging-item
@@ -130,7 +175,7 @@
 (deftest sends-the-notice-again-on-the-pass-after-a-failed-send
   (let (root (unwrap-ok (setup-with
                           "no-checks-send-failed"
-                          (assoc (unchecked-settings) :manager-send-failures 1)
+                          (assoc (stalled-settings) :manager-send-failures 1)
                           (vec (head-recorded merging-head long-ago))))
         first (unwrap-ok (run root))
         first-sequence (sequence-text root)
@@ -145,7 +190,7 @@
 
 (deftest sends-no-notice-when-the-item-log-cannot-be-read
   (let (root (unwrap-ok (setup-with "no-checks-log-failed"
-                                    (assoc (unchecked-settings)
+                                    (assoc (stalled-settings)
                                            :log-exit 3
                                            :log-error (str "fake log failure"))
                                     (vec (head-recorded merging-head
@@ -156,3 +201,63 @@
     (assert (not (records-command? sequence "rmap item notify")))
     (assert (not (records-command? sequence
                                    (as-str (fixing-line merging-item)))))))
+
+(deftest tells-the-manager-once-per-head-about-a-blocked-pull-request-and-merges-it-once-ready
+  (let (root (unwrap-ok (setup-blocked "stalled-blocked"
+                                       (blocked-view)
+                                       (vec (head-recorded merging-head
+                                                           long-ago))))
+        first (unwrap-ok (run root))
+        _ (unwrap-ok (write-text (as-str (str root "/" (log-file)))
+                                 (as-str (event-list->json (vec (head-recorded
+                                                                  merging-head
+                                                                  long-ago)
+                                                                (manager-notice "merge-blocked"))))))
+        second (unwrap-ok (run root))
+        blocked-sequence (sequence-text root)
+        _ (unwrap-ok (write-text (as-str (str root "/view-92.json"))
+                                 (as-str (replace-text (blocked-view)
+                                                       (str "BLOCKED")
+                                                       (str "CLEAN")))))
+        third (unwrap-ok (run root)))
+    (assert (= (exit-code first) 0))
+    (assert (= (exit-code second) 0))
+    (assert (contains?
+              (as-str (stderr-text first))
+              "PR 92 stays blocked with every check finished and none failed"))
+    (assert (= (count-command blocked-sequence (as-str (blocked-lines)))
+               1))
+    (assert (= (count-command blocked-sequence "ringleader send") 1))
+    (assert (not (records-command? blocked-sequence
+                                   (as-str (fixing-line merging-item)))))
+    (assert (not (records-command? blocked-sequence "gh pr merge")))
+    (assert (= (exit-code third) 0))
+    (assert (records-command? (sequence-text root) "gh pr merge"))))
+
+(deftest a-no-checks-notice-does-not-silence-the-notice-of-a-blocked-pull-request
+  (let (root (unwrap-ok (setup-blocked "stalled-after-no-checks"
+                                       (blocked-view)
+                                       (vec (head-recorded merging-head
+                                                           long-ago)
+                                            (no-checks-notice)))))
+    (assert (= (exit-code (unwrap-ok (run root))) 0))
+    (assert (records-command? (sequence-text root)
+                              (as-str (blocked-lines))))))
+
+(deftest sends-no-blocked-notice-before-the-stall-time-has-passed-since-the-last-check
+  (let (view (replace-text (blocked-view)
+                           (clone last-check-finish)
+                           (str "2999-01-01T00:00:00Z"))
+        root (unwrap-ok (setup-blocked
+                          "stalled-fresh-checks" view
+                          (vec (head-recorded merging-head long-ago)))))
+    (assert (= (exit-code (unwrap-ok (run root))) 0))
+    (assert (not (records-command? (sequence-text root) "ringleader send")))))
+
+(deftest sends-no-blocked-notice-while-a-check-runs
+  (let (root (unwrap-ok (setup-blocked "stalled-running-check"
+                                       (running-view)
+                                       (vec (head-recorded merging-head
+                                                           long-ago)))))
+    (assert (= (exit-code (unwrap-ok (run root))) 0))
+    (assert (not (records-command? (sequence-text root) "ringleader send")))))
