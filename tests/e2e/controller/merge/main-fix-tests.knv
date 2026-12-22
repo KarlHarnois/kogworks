@@ -60,6 +60,10 @@ Suspect: rm-8089, which merged the oldest red commit. --criterion WHEN CI runs o
            "log-rm-0002.json"
            (fixture "rmap/main-red/untold-fix-log.json"))
     (write (ref root) "items-after-add.json" (listed-with-fix))
+    (write-fix (ref root))
+    (write (ref root)
+           "item-rm-8089.json"
+           (fixture "rmap/main-red/merged-build.json"))
     root))
 
 (type write-red-main
@@ -147,6 +151,22 @@ Suspect: rm-8089, which merged the oldest red commit. --criterion WHEN CI runs o
               "\",\"merge_commit_sha\":\"" pending-commit
               "\",\"number\":301}]\n")))
 
+(type write-fix
+  (fn ((ref string)) unit))
+
+(defn write-fix (root)
+  (write root "item-rm-0002.json"
+         (join (collect (split (as-str (fixture "convergence/stages/fix-filed/item.json"))
+                               "\"on\":\"rm-0001\""))
+               "\"on\":\"rm-8089\"")))
+
+(type write-planned-build
+  (fn ((ref string)) unit))
+
+(defn write-planned-build (root)
+  (write root "item-rm-7d28.json"
+         (fixture "rmap/main-red/planned-item.json")))
+
 (type run-once
   (fn ((ref string)) string))
 
@@ -185,6 +205,13 @@ Suspect: rm-8089, which merged the oldest red commit. --criterion WHEN CI runs o
 
 (defn fixture (path)
   (unwrap-ok (read-text (as-str (str "tests/fixtures/" path)))))
+
+(type fix-from (fn ((ref str)) string))
+
+(defn fix-from (source)
+  (join (collect (split (as-str (fixture "rmap/main-red/fix-item.json"))
+                        "\"on\":\"rm-8089\""))
+        (as-str (str "\"on\":\"" source "\""))))
 
 (deftest files-one-fix-from-the-build-of-the-oldest-red-commit-and-tells-the-manager
   (let (root (red-root "files" (as-str (listed-build)))
@@ -237,9 +264,7 @@ Suspect: rm-8089, which merged the oldest red commit. --criterion WHEN CI runs o
                        (as-str (item-list->json (vec (merged-build)
                                                      (assoc (an-item-document)
                                                             :id (str "rm-7d28")))))))
-    (write (ref root)
-           "item-rm-7d28.json"
-           (fixture "rmap/main-red/planned-item.json"))
+    (write-planned-build (ref root))
     (run-once (ref root))
     (assert (= (count-command (ref (recorded (ref root)))
                               "rmap item add")
@@ -285,9 +310,7 @@ Suspect: rm-8089, which merged the oldest red commit. --criterion WHEN CI runs o
                        (as-str (item-list->json (vec (merged-build)
                                                      (assoc (merged-build)
                                                             :id (str "rm-7d28")))))))
-    (write (ref root)
-           "item-rm-7d28.json"
-           (fixture "rmap/main-red/planned-item.json"))
+    (write-planned-build (ref root))
     (write-pending-merge (ref root) "build-rm-7d28")
     (run-once (ref root))
     (assert (= (count-command (ref (recorded (ref root)))
@@ -304,3 +327,62 @@ Suspect: rm-8089, which merged the oldest red commit. --criterion WHEN CI runs o
       (assert (= (count-command (ref sequence) "rmap item add") 0))
       (assert (= (count-command (ref sequence) "rmap item notify rm-0002")
                  1)))))
+
+(deftest files-a-new-fix-after-a-dropped-one-and-tells-the-manager
+  (let (dropped (assoc (filed-fix)
+                       :id (str "rm-c674")
+                       :status (str "dropped")
+                       :closed-at (some (str "2026-12-22T05:10:00.000Z")))
+        root (red-root "dropped"
+                       (as-str (item-list->json (vec (merged-build) dropped)))))
+    (write (ref root)
+           "item-rm-c674.json"
+           (fixture "rmap/main-red/fix-item.json"))
+    (run-once (ref root))
+    (let (sequence (recorded (ref root)))
+      (assert (= (count-command (ref sequence) filed-command) 1))
+      (assert (= (count-command (ref sequence) "rmap item notify rm-0002")
+                 1)))))
+
+(deftest files-the-fix-beside-a-planned-build-that-names-the-red-commit
+  (let (root (red-root "planned-name"
+                       (as-str (item-list->json (vec (merged-build)
+                                                     (assoc (an-item-document)
+                                                            :id (str "rm-7d28")
+                                                            :title (str "Investigate slow test at b25d557")))))))
+    (write-planned-build (ref root))
+    (run-once (ref root))
+    (let (sequence (recorded (ref root)))
+      (assert (= (count-command (ref sequence) filed-command) 1))
+      (assert (= (count-command (ref sequence) "rmap item notify rm-7d28")
+                 0))
+      (assert (= (count-command (ref sequence) "rmap item notify rm-0002")
+                 1)))))
+
+(deftest accepts-a-named-user-bug-only-from-a-source-that-the-hold-accepts
+  (let (named (assoc (known-bug) :title (str "Fix main, red at b25d557"))
+        items (item-list->json (vec (merged-build) named))
+        merged-root (red-root "named-merged" (as-str items))
+        planned-root (red-root "named-planned" (as-str items)))
+    (write (ref merged-root)
+           "item-rm-c674.json"
+           (fix-from "rm-1111"))
+    (write (ref merged-root)
+           "item-rm-1111.json"
+           (fixture "rmap/main-red/merged-build.json"))
+    (write (ref merged-root)
+           "log-rm-c674.json"
+           (fixture "rmap/main-red/untold-fix-log.json"))
+    (write (ref planned-root)
+           "item-rm-c674.json"
+           (fix-from "rm-7d28"))
+    (write-planned-build (ref planned-root))
+    (run-once (ref merged-root))
+    (run-once (ref planned-root))
+    (let (merged-sequence (recorded (ref merged-root))
+          planned-sequence (recorded (ref planned-root)))
+      (assert (= (count-command (ref merged-sequence) "rmap item add") 0))
+      (assert (= (count-command (ref merged-sequence)
+                                "rmap item notify rm-c674")
+                 1))
+      (assert (= (count-command (ref planned-sequence) "rmap item add") 1)))))
