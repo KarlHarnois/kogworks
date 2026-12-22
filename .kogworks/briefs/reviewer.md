@@ -174,7 +174,7 @@ rmap pr review {{item}} --verdict <approve|changes> --kind behavior --head {{hea
 
 - Change no file except the findings document.
 - Open no pull request.
-- Post no GitHub review.
+- Post no {{host}} review.
 - NEVER merge a pull request.
 - NEVER switch branches.
 - NEVER decide an open question.
