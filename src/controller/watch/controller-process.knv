@@ -73,11 +73,15 @@
           return Err(error.to_string());
         }}
       }}
-      CONTROLLER.store(0, Ordering::SeqCst);
       Ok(std::process::ExitStatus::from_raw(status))
     }}
 
-    fn split() -> Result<Option<std::process::ExitStatus>, String> {{
+    fn keep_ended_children_readable() {{
+      unsafe {{ libc::signal(libc::SIGCHLD, libc::SIG_DFL) }};
+    }}
+
+    fn split() -> Result<Option<Result<std::process::ExitStatus, String>>, String> {{
+      keep_ended_children_readable();
       let watcher = unsafe {{ libc::getpid() }};
       let previous = blocked_signals();
       match unsafe {{ libc::fork() }} {{
@@ -95,14 +99,16 @@
           CONTROLLER.store(controller, Ordering::SeqCst);
           relay_signals();
           restore_signals(&previous);
-          wait_for(controller).map(Some)
+          let ended = wait_for(controller);
+          CONTROLLER.store(0, Ordering::SeqCst);
+          Ok(Some(ended))
         }}
       }}
     }}
     split()
   }}"
     (fn ()
-      (result (option exit-status) string))))
+      (result (option (result exit-status string)) string))))
 
 (def exit-code
   (rust "{0}.code()"
@@ -125,9 +131,16 @@
   (map-ok (fork-and-wait)
     (fn (ended)
       (match ended
-        ((some status)
-         (split-side/watcher (status->end (ref status))))
+        ((some waited) (split-side/watcher (waited->end waited)))
         (none split-side/controller)))))
+
+(type waited->end
+  (fn ((result exit-status string)) controller-end))
+
+(defn waited->end (waited)
+  (match waited
+    ((ok status) (status->end (ref status)))
+    ((err reason) (controller-end/unread reason))))
 
 (defn status->end (status)
   (match (exit-code status)

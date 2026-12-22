@@ -4,8 +4,9 @@
 (use support/fixtures/controller-fixture process-output
                                          write-fake-notify-send)
 
-(export read-notifications run-with-only-path signal-target
-        signal-watched-run status-text)
+(export read-notifications run-with-ignored-children
+        run-with-only-path signal-target signal-watched-run
+        status-text)
 
 (def signal-after-first-line
   (rust "(|| -> Result<std::process::Output, String> {{
@@ -49,6 +50,30 @@
     (fn ((ref str) (ref str))
       (result process-output string))))
 
+(def spawn-with-ignored-children
+  (rust "(|| -> Result<std::process::Output, String> {{
+    use std::os::unix::process::CommandExt;
+    let root = std::fs::canonicalize({0}).map_err(|error| error.to_string())?;
+    let path = format!(\"{{}}:{{}}\",
+                       root.join(\"bin\").display(),
+                       std::env::var(\"PATH\").unwrap_or_default());
+    let mut watcher = std::process::Command::new(\"./target/knave/kogworks/kogworks\");
+    watcher
+      .args([\"controller\", \"--once\", \"--repo\"])
+      .arg(root.join(\"repo\"))
+      .env(\"PATH\", path)
+      .env(\"XDG_CACHE_HOME\", root.join(\"cache\"));
+    unsafe {{
+      watcher.pre_exec(|| {{
+        libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+        Ok(())
+      }});
+    }}
+    watcher.output().map_err(|error| error.to_string())
+  }})()"
+    (fn ((ref str))
+      (result process-output string))))
+
 (def status-text
   (rust "{0}.status.to_string()"
     (fn ((ref process-output)) string)))
@@ -64,6 +89,10 @@
 (defn signal-watched-run (root signal target)
   (let-try (_ (write-fake-notify-send (as-str (str root "/bin"))))
     (signal-after-first-line root signal (pid-sign target))))
+
+(defn run-with-ignored-children (root)
+  (let-try (_ (write-fake-notify-send (as-str (str root "/bin"))))
+    (spawn-with-ignored-children root)))
 
 (defn read-notifications (root)
   (read-lines (as-str (str root "/notifications"))))
