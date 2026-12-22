@@ -1,67 +1,82 @@
 (module
-  "Reads the state of main through the code host, from the newest commit back to the first one with a verdict.")
+  "Reads the state of main through the code host, from the newest commit back to the first one that settles main or needs a rerun.")
 
 (use code-host/code-host code-host read-commit-checks
+                         read-commit-runs
                          read-recent-commits
                          read-required-checks)
 
-(use code-host/commit-verdict commit-verdict-of)
+(use code-host/commit-verdict commit-verdict
+                              commit-verdict-of)
+
 (use controller/main-branch/base-branch base-branch)
 
-(use controller/main-branch/main-state main-state
-                                       settled-state)
+(use controller/main-branch/main-finding failed-finding
+                                         main-finding
+                                         passed-finding
+                                         recovered-finding)
 
 (use controller/outage/host-failure host-failure)
 
-(export read-main-state)
+(export read-main-finding)
 
-(type read-main-state
+(type read-main-finding
   (fn ((ref code-host) (ref str))
-    (result (option main-state) host-failure)))
+    (result main-finding host-failure)))
 
-(defn read-main-state (host repo)
+(defn read-main-finding (host repo)
   (let-try (commits (read-recent-commits host repo (ref (str base-branch))))
     (if (empty? commits)
-      (ok none)
-      (read-commits-state host repo (ref commits)))))
+      (ok main-finding/unsettled)
+      (read-commits-finding host repo (ref commits)))))
 
-(type read-commits-state
+(type read-commits-finding
   (fn ((ref code-host)
        (ref str)
        (ref (vec string)))
-    (result (option main-state) host-failure)))
+    (result main-finding host-failure)))
 
-(defn read-commits-state (host repo commits)
+(defn read-commits-finding (host repo commits)
   (let-try (required (read-required-checks host repo (ref (str base-branch))))
     (if (empty? (:names required))
-      (ok none)
-      (newest-state host repo (ref (:names required)) commits 0))))
+      (ok main-finding/unsettled)
+      (newest-finding host repo (ref (:names required)) commits 0))))
 
-(type newest-state
+(type newest-finding
   (fn ((ref code-host)
        (ref str)
        (ref (vec string))
        (ref (vec string))
        int)
-    (result (option main-state) host-failure)))
+    (result main-finding host-failure)))
 
-(defn newest-state (host repo required commits index)
+(defn newest-finding (host repo required commits index)
   (match (get commits index)
-    (none (ok none))
+    (none (ok main-finding/unsettled))
     ((some commit)
-     (let-try (state (read-commit-state host repo required commit))
-       (if (some? state)
-         (ok state)
-         (newest-state host repo required commits (inc index)))))))
+     (let-try (finding (read-commit-finding host repo required commit))
+       (if (= finding main-finding/unsettled)
+         (newest-finding host repo required commits (inc index))
+         (ok finding))))))
 
-(type read-commit-state
+(type read-commit-finding
   (fn ((ref code-host)
        (ref str)
        (ref (vec string))
        (ref string))
-    (result (option main-state) host-failure)))
+    (result main-finding host-failure)))
 
-(defn read-commit-state (host repo required commit)
+(defn read-commit-finding (host repo required commit)
   (let-try (checks (read-commit-checks host repo commit))
-    (ok (settled-state (commit-verdict-of required (ref checks))
-                       commit))))
+    (match (commit-verdict-of required (ref checks))
+      (green (ok (passed-finding commit)))
+      ((recovered suites)
+       (map-ok (read-commit-runs host repo commit)
+         (fn (runs)
+           (recovered-finding (ref suites) (ref runs) commit))))
+      ((red suites)
+       (map-ok (read-commit-runs host repo commit)
+         (fn (runs)
+           (failed-finding (ref suites) (ref runs) commit))))
+      (pending (ok main-finding/unsettled))
+      (no-verdict (ok main-finding/unsettled)))))

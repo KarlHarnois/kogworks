@@ -1,0 +1,96 @@
+(use code-host/ci-run ci-run ci-run-progress)
+
+(use controller/main-branch/main-finding ->due-rerun
+                                         failed-finding
+                                         main-finding
+                                         passed-finding
+                                         recovered-finding)
+
+(use controller/main-branch/main-state main-verdict)
+(use support/factories/ci-runs a-ci-run)
+(use support/factories/main-states a-main-state)
+
+(def commit
+  (str "a14c44660fd202a804dfdae581c448eaaa5885da"))
+
+(def suites (vec (str "first-suite")))
+
+(def two-suites
+  (vec (str "first-suite") (str "second-suite")))
+
+(defn finished-run (id suite attempt)
+  (run-at id suite (ci-run-progress/finished-attempt attempt)))
+
+(defn unfinished-run (id suite)
+  (run-at id suite ci-run-progress/unfinished))
+
+(type run-at
+  (fn ((ref str) (ref str) ci-run-progress)
+    ci-run))
+
+(defn run-at (id suite progress)
+  (assoc (a-ci-run)
+         :id (str id)
+         :suite (str suite)
+         :progress progress))
+
+(defn settled-at (verdict)
+  (main-finding/settled
+    (assoc (a-main-state) :verdict verdict :head (clone commit))))
+
+(defn rerun-of (runs)
+  (main-finding/rerun-due (->due-rerun :commit (clone commit) :runs runs)))
+
+(deftest a-passed-commit-settles-main-as-green
+  (assert (= (passed-finding commit) (settled-at main-verdict/green))))
+
+(deftest a-first-failed-attempt-is-due-for-a-rerun
+  (assert (= (failed-finding suites
+                             (ref (vec (finished-run "1" "first-suite" 1)
+                                       (finished-run "2" "other-suite" 1)))
+                             commit)
+             (rerun-of (vec (str "1"))))))
+
+(deftest a-failed-run-that-still-runs-settles-nothing
+  (assert (= (failed-finding suites
+                             (ref (vec (unfinished-run "1" "first-suite")))
+                             commit)
+             main-finding/unsettled)))
+
+(deftest a-failed-second-attempt-settles-main-as-red
+  (assert (= (failed-finding suites
+                             (ref (vec (finished-run "1" "first-suite" 2)))
+                             commit)
+             (settled-at main-verdict/red))))
+
+(deftest a-failure-without-a-run-to-rerun-settles-main-as-red
+  (assert (= (failed-finding suites
+                             (ref (vec (finished-run "2" "other-suite" 1)))
+                             commit)
+             (settled-at main-verdict/red))))
+
+(deftest one-failed-second-attempt-settles-main-beside-a-first-attempt
+  (assert (= (failed-finding two-suites
+                             (ref (vec (finished-run "1" "first-suite" 1)
+                                       (finished-run "2" "second-suite" 2)))
+                             commit)
+             (settled-at main-verdict/red))))
+
+(deftest only-the-finished-first-attempts-are-due-for-a-rerun
+  (assert (= (failed-finding two-suites
+                             (ref (vec (finished-run "1" "first-suite" 1)
+                                       (unfinished-run "2" "second-suite")))
+                             commit)
+             (rerun-of (vec (str "1"))))))
+
+(deftest a-commit-that-passed-on-a-finished-rerun-is-a-flake
+  (assert (= (recovered-finding suites
+                                (ref (vec (finished-run "1" "first-suite" 2)))
+                                commit)
+             (main-finding/flaked (clone commit)))))
+
+(deftest a-commit-whose-rerun-still-runs-settles-nothing
+  (assert (= (recovered-finding suites
+                                (ref (vec (unfinished-run "1" "first-suite")))
+                                commit)
+             main-finding/unsettled)))

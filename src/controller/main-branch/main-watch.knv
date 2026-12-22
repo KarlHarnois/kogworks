@@ -3,7 +3,8 @@
 
 (use commit-head short-head)
 
-(use controller/main-branch/main-state main-state
+(use controller/main-branch/main-state ->main-state
+                                       main-state
                                        main-verdict)
 
 (export after-read main-read main-watch read-line-text
@@ -11,20 +12,27 @@
 
 (defstruct main-watch
   :verdict (option main-verdict)
+  :flaked-head (option string)
   :reading main-reading)
 
 (defenum main-reading
   readable
-  unreadable)
+  unreadable
+  rerun-blocked)
 
 (defenum main-read
   (settled main-state)
+  (flaked string)
+  (rerun-started string)
+  (rerun-failed string)
   unsettled
   interrupted
   (failed string))
 
 (defn unread-main ()
-  (->main-watch :verdict none :reading main-reading/readable))
+  (->main-watch :verdict none
+                :flaked-head none
+                :reading main-reading/readable))
 
 (type after-read
   (fn ((ref main-watch) (ref main-read))
@@ -33,12 +41,21 @@
 (defn after-read (watch read)
   (match read
     ((settled state)
-     (->main-watch :verdict (some (clone (:verdict state)))
-                   :reading main-reading/readable))
-    (unsettled (assoc (clone watch) :reading main-reading/readable))
+     (assoc (clone watch)
+            :verdict (some (clone (:verdict state)))
+            :reading main-reading/readable))
+    ((flaked head)
+     (assoc (clone watch)
+            :verdict (some main-verdict/green)
+            :flaked-head (some (clone head))
+            :reading main-reading/readable))
+    ((rerun-started _)
+     (with-reading watch main-reading/readable))
+    ((rerun-failed _)
+     (with-reading watch main-reading/rerun-blocked))
+    (unsettled (with-reading watch main-reading/readable))
     (interrupted (clone watch))
-    ((failed _)
-     (assoc (clone watch) :reading main-reading/unreadable))))
+    ((failed _) (with-reading watch main-reading/unreadable))))
 
 (type read-line-text
   (fn ((ref main-watch) (ref main-read))
@@ -47,10 +64,37 @@
 (defn read-line-text (watch read)
   (match read
     ((settled state) (state-line-text (:verdict watch) state))
+    ((flaked head) (flake-line-text watch head))
+    ((rerun-started commit)
+     (some (str "main failed at "
+                (short-head commit)
+                ", so its failed checks run again")))
+    ((rerun-failed reason)
+     (rerun-failure-text (:reading watch) reason))
     (unsettled none)
     (interrupted none)
     ((failed reason)
      (failure-line-text (:reading watch) reason))))
+
+(type with-reading
+  (fn ((ref main-watch) main-reading) main-watch))
+
+(defn with-reading (watch reading)
+  (assoc (clone watch) :reading reading))
+
+(type flake-line-text
+  (fn ((ref main-watch) (ref string))
+    (option string)))
+
+(defn flake-line-text (watch head)
+  (if (= (:flaked-head watch)
+         (ref (some (clone head))))
+    (state-line-text (:verdict watch)
+                     (ref (->main-state :verdict main-verdict/green
+                                        :head (clone head))))
+    (some (str "main is green at "
+               (short-head head)
+               " after a rerun, so its first failure was a flake"))))
 
 (type state-line-text
   (fn ((ref (option main-verdict))
@@ -69,11 +113,20 @@
 (defn verdict->text (verdict)
   (match verdict (green "green") (red "red")))
 
+(type rerun-failure-text
+  (fn ((ref main-reading) (ref string))
+    (option string)))
+
+(defn rerun-failure-text (reading reason)
+  (if (= reading main-reading/rerun-blocked)
+    none
+    (some (str "cannot rerun the failed checks of main: " reason))))
+
 (type failure-line-text
   (fn ((ref main-reading) (ref string))
     (option string)))
 
 (defn failure-line-text (reading reason)
-  (match reading
-    (readable (some (str "cannot read the checks of main: " reason)))
-    (unreadable none)))
+  (if (= reading main-reading/unreadable)
+    none
+    (some (str "cannot read the checks of main: " reason))))

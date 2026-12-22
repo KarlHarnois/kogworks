@@ -1,5 +1,5 @@
 (module
-  "Classifies a commit from the latest runs of the required checks that report on it.")
+  "Classifies a commit from the latest runs of the required checks that report on it, and names the suites of the checks that failed or that passed after a failure.")
 
 (use code-host/check-run latest-run?)
 (use code-host/commit-check commit-check commit-outcome)
@@ -8,7 +8,8 @@
 
 (defenum commit-verdict
   green
-  red
+  (recovered (vec string))
+  (red (vec string))
   pending
   no-verdict)
 
@@ -18,30 +19,26 @@
     commit-verdict))
 
 (defn commit-verdict-of (required checks)
-  (outcomes-verdict (ref (latest-outcomes required checks))))
+  (let (latest (latest-required required checks)
+        outcomes (collect (map latest
+                            (fn (check) (clone (:outcome check))))))
+    (cond
+      ((contains? outcomes commit-outcome/failed)
+       (commit-verdict/red (failed-suites (ref latest))))
+      ((or (empty? outcomes)
+           (contains? outcomes commit-outcome/running))
+       commit-verdict/pending)
+      ((or (contains? outcomes commit-outcome/undecided)
+           (not (contains? outcomes commit-outcome/passed)))
+       commit-verdict/no-verdict)
+      (else (passed-verdict (recovered-suites (ref latest) checks))))))
 
-(type outcomes-verdict
-  (fn ((ref (vec commit-outcome)))
-    commit-verdict))
-
-(defn outcomes-verdict (outcomes)
-  (cond
-    ((contains? outcomes commit-outcome/failed)
-     commit-verdict/red)
-    ((or (empty? outcomes)
-         (contains? outcomes commit-outcome/running))
-     commit-verdict/pending)
-    ((or (contains? outcomes commit-outcome/undecided)
-         (not (contains? outcomes commit-outcome/passed)))
-     commit-verdict/no-verdict)
-    (else commit-verdict/green)))
-
-(type latest-outcomes
+(type latest-required
   (fn ((ref (vec string))
        (ref (vec commit-check)))
-    (vec commit-outcome)))
+    (vec commit-check)))
 
-(defn latest-outcomes (required checks)
+(defn latest-required (required checks)
   (let (runs (collect (map checks
                         (fn (check) (clone (:run check))))))
     (-> checks
@@ -50,5 +47,52 @@
                              (clone (:name (:run check))))))
         (filter (fn (check)
                   (latest-run? (ref runs) (:run check))))
-        (map (fn (check) (clone (:outcome check))))
+        (map (fn (check) (clone check)))
         collect)))
+
+(type failed-suites
+  (fn ((ref (vec commit-check)))
+    (vec string)))
+
+(defn failed-suites (latest)
+  (-> latest
+      (filter (fn (check) (failed? check)))
+      (map (fn (check) (clone (:suite check))))
+      collect))
+
+(type failed?
+  (fn ((ref commit-check)) bool))
+
+(defn failed? (check)
+  (= (:outcome check) commit-outcome/failed))
+
+(type passed-verdict
+  (fn ((vec string)) commit-verdict))
+
+(defn passed-verdict (suites)
+  (if (empty? suites)
+    commit-verdict/green
+    (commit-verdict/recovered suites)))
+
+(type recovered-suites
+  (fn ((ref (vec commit-check))
+       (ref (vec commit-check)))
+    (vec string)))
+
+(defn recovered-suites (latest checks)
+  (-> latest
+      (filter (fn (check)
+                (any? checks
+                  (fn (other) (failed-before? other check)))))
+      (map (fn (check) (clone (:suite check))))
+      collect))
+
+(type failed-before?
+  (fn ((ref commit-check) (ref commit-check))
+    bool))
+
+(defn failed-before? (other check)
+  (and (failed? other)
+       (= (:suite other) (:suite check))
+       (= (:name (:run other))
+          (:name (:run check)))))
