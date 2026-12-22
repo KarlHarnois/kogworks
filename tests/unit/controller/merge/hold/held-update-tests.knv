@@ -1,0 +1,112 @@
+(use code-host/code-host code-host)
+(use code-host/commits/containment containment)
+(use code-host/pull-request-view pull-request-view)
+(use controller/failure/failure controller-error)
+(use controller/main-branch/main-guard main-guard)
+(use controller/merge/hold/held-update update-held-build)
+(use controller/merge/merge-step merge-budget)
+
+(use controller/merge/pass/build-turn ->merge-turn
+                                      merge-turn)
+
+(use controller/merge/refresh/refresh-outcome refresh-outcome)
+(use controller/outage/host-failure host-failure)
+(use controller/outage/outage-failure host-error)
+(use controller/rmap/program/rmap-command rmap-command)
+(use controller/rmap/program/rmap-failure rmap-failure)
+(use controller/pass/context/action-route session-route-of)
+(use controller/worker/hand-back-route hand-back-route-of)
+(use support/factories/code-hosts a-code-host)
+(use support/factories/failed-commands a-failed-command)
+(use support/factories/merge-targets a-merge-target)
+(use support/factories/pass-contexts a-pass-context)
+(use support/factories/pull-request-views a-pull-request-view)
+(use support/factories/recoveries a-recovery)
+(use support/factories/rmap-accesses an-rmap-access)
+(use support/factories/session-watches a-session-watch)
+(use support/fixtures/controller-fixture read-text)
+
+(type outcome-of
+  (fn (code-host merge-turn) refresh-outcome))
+
+(defn outcome-of (host turn)
+  (let (rmap (assoc (an-rmap-access) :run-rmap show-other-build)
+        route (hand-back-route-of (session-route-of (ref (a-pass-context)))
+                                  (ref (a-session-watch))))
+    (clone (:value (update-held-build (ref rmap)
+                                      "/repo"
+                                      (ref route)
+                                      (ref host)
+                                      (ref (assoc (a-merge-target)
+                                                  :id (str "rm-0001")
+                                                  :pull-request (str "12")))
+                                      (ref (a-recovery))
+                                      (ref turn))))))
+
+(type show-other-build
+  (fn ((ref str) (ref rmap-command))
+    (result string rmap-failure)))
+
+(defn show-other-build (_repo _command)
+  (ok (unwrap-ok (read-text
+                   "tests/fixtures/rmap/refresh/refresh-item-rm-b156.json"))))
+
+(defn turn-with (update-budget)
+  (->merge-turn :budget merge-budget/available
+                :update-budget update-budget
+                :stall 600
+                :guard (main-guard/recovered (a-recovery))
+                :merging (vec (str "rm-0001") (str "rm-b156"))))
+
+(defn held-host ()
+  (assoc (a-code-host)
+         :view-pull-request view-other-build
+         :containment miss-every-commit))
+
+(type view-other-build
+  (fn ((ref str) (ref string) (ref string))
+    (result pull-request-view host-error)))
+
+(defn view-other-build (_repo _item pull-request)
+  (if (= pull-request "101")
+    (ok (a-pull-request-view))
+    (err (host-error/lasting controller-error/clock-unreadable))))
+
+(type miss-every-commit
+  (fn ((ref str) (ref string) (ref string))
+    (result containment host-failure)))
+
+(defn miss-every-commit (_repo _base _head)
+  (ok containment/missing))
+
+(type contain-every-commit
+  (fn ((ref str) (ref string) (ref string))
+    (result containment host-failure)))
+
+(defn contain-every-commit (_repo _base _head)
+  (ok containment/contained))
+
+(type refuse-comparison
+  (fn ((ref str) (ref string) (ref string))
+    (result containment host-failure)))
+
+(defn refuse-comparison (_repo _base _head)
+  (err (host-failure/lasting (a-failed-command))))
+
+(deftest requests-an-update-while-every-other-build-is-held-too
+  (assert (= (outcome-of (held-host) (turn-with merge-budget/available))
+             refresh-outcome/requested)))
+
+(deftest updates-no-second-build-in-one-pass
+  (assert (= (outcome-of (held-host) (turn-with merge-budget/spent))
+             refresh-outcome/skipped)))
+
+(deftest waits-for-an-open-build-that-holds-the-recovery
+  (assert (= (outcome-of (assoc (held-host) :containment contain-every-commit)
+                         (turn-with merge-budget/available))
+             refresh-outcome/skipped)))
+
+(deftest waits-while-another-build-cannot-be-compared
+  (assert (= (outcome-of (assoc (held-host) :containment refuse-comparison)
+                         (turn-with merge-budget/available))
+             refresh-outcome/skipped)))
