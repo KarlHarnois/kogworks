@@ -1,0 +1,114 @@
+(module
+  "Finds the commits that can hold the break of a red main: the newest red commit and each older commit down to the last green one. Keeps the newer commits without a verdict apart.")
+
+(use controller/main-branch/commit/commit-standing commit-report
+                                                   commit-standing)
+
+(use controller/main-branch/fix/range-walk range-walk
+                                           walk-past
+                                           with-pending)
+
+(use controller/main-branch/walk/walk-step walk-step)
+
+(export range-at-end range-step-of red-range)
+
+(defstruct red-range
+  :pending (vec string)
+  :commits (vec string)
+  :oldest-red string
+  :last-green (option string))
+
+(type range-step-of
+  (fn (range-walk (ref commit-report) (ref string))
+    (walk-step (option red-range) range-walk)))
+
+(defn range-step-of (walk report commit)
+  (if (empty? (:reds walk))
+    (step-before-red walk report commit)
+    (step-after-red (ref walk) report commit)))
+
+(type range-at-end
+  (fn (range-walk) (option red-range)))
+
+(defn range-at-end (walk)
+  (let (last-green (last-green-of (ref walk))
+        commits (newer-than (:commits walk) (ref last-green)))
+    (map-some (last (kept-in (:reds walk) (ref commits)))
+      (fn (oldest)
+        (->red-range :pending (clone (:pending walk))
+                     :commits (clone commits)
+                     :oldest-red (clone oldest)
+                     :last-green (clone last-green))))))
+
+(type step-before-red
+  (fn (range-walk (ref commit-report) (ref string))
+    (walk-step (option red-range) range-walk)))
+
+(defn step-before-red (walk report commit)
+  (match (:standing report)
+    ((red _)
+     (walk-step/read-older (walk-past (ref walk) report commit)))
+    ((half-recovered _ _)
+     (walk-step/read-older (walk-past (ref walk) report commit)))
+    ((passed _) (step-past-newer-green walk report commit))
+    ((open _) (walk-step/read-older (with-pending walk commit)))))
+
+(type step-past-newer-green
+  (fn (range-walk (ref commit-report) (ref string))
+    (walk-step (option red-range) range-walk)))
+
+(defn step-past-newer-green (walk report commit)
+  (if (empty? (:unanswered report))
+    (walk-step/done none)
+    (walk-step/read-older (with-pending walk commit))))
+
+(type step-after-red
+  (fn ((ref range-walk)
+       (ref commit-report)
+       (ref string))
+    (walk-step (option red-range) range-walk)))
+
+(defn step-after-red (walk report commit)
+  (let (older (walk-past walk report commit))
+    (if (last-green-known? (ref older))
+      (walk-step/done (range-at-end older))
+      (walk-step/read-older older))))
+
+(type last-green-known?
+  (fn ((ref range-walk)) bool))
+
+(defn last-green-known? (walk)
+  (match (get (:greens walk) 0)
+    ((some green) (empty? (:unanswered green)))
+    (none false)))
+
+(type last-green-of
+  (fn ((ref range-walk)) (option string)))
+
+(defn last-green-of (walk)
+  (map-some (get (:greens walk) 0)
+    (fn (green) (clone (:commit green)))))
+
+(type newer-than
+  (fn ((ref (vec string))
+       (ref (option string)))
+    (vec string)))
+
+(defn newer-than (commits last-green)
+  (-> commits
+      (take-while (fn (commit)
+                    (not= (some (clone commit))
+                          (clone last-green))))
+      (map (fn (commit) (clone commit)))
+      collect))
+
+(type kept-in
+  (fn ((ref (vec string)) (ref (vec string)))
+    (vec string)))
+
+(defn kept-in (commits kept)
+  (-> commits
+      (filter (fn (commit)
+                (contains? kept (clone commit))))
+      (map (fn (commit) (clone commit)))
+      collect))

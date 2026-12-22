@@ -27,7 +27,21 @@
 3. Record each other instruction for the build session as a ruling on the item.
 4. Move the item to `fixing` with `rmap item advance <item id> fixing`. The controller then clears the build session's context and sends it the fix list.
 
-**Leave every message to the build session to the controller.**
+**Leave every message to the build session to the controller.** The ruling that you send under Red main is the only exception.
+
+## Red main
+
+**Triage the fix item when you get a `main-red` notice.** The fix item is the build that the notice names. Triage the fix item although `rmap next` does not list it for you.
+
+1. Run `rmap item show <fix item id>`. Its description names the red commit, the failing checks, the CI run, the merges since the last green commit and the suspect.
+2. Read the log of each failing check in the CI run, and find the cause.
+3. If a merge caused the failure, record the cause and the merge as a ruling on the fix item.
+   - If the fix item is still open, the controller dispatches the fix item, and its build session reads the ruling at its start.
+   - If the fix item is already dispatched, also send the ruling to its build session with `{{message-session}} '<ruling>'`. The build session is the session after `claimed by` in `rmap item show <fix item id>`. If the send fails, retry it once. If it fails again, continue: rmap holds the ruling.
+4. If something outside the repository caused the failure, rerun the failed checks of the CI run. When main is green, drop the fix item with `rmap item drop <fix item id> --reason '<cause>'`.
+5. If you cannot find the cause, record what you ruled out as a ruling on the fix item.
+
+**NEVER file a second fix item for the same red commit.**
 
 ## Type signatures
 

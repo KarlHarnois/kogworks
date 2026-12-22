@@ -1,0 +1,133 @@
+(use controller/main-branch/commit/commit-pass commit-pass)
+
+(use controller/main-branch/commit/commit-standing commit-report
+                                                   commit-standing)
+
+(use controller/main-branch/commit/verdict-reading open-commit)
+
+(use controller/main-branch/fix/range-walk new-range-walk
+                                           range-walk)
+
+(use controller/main-branch/fix/red-range range-at-end
+                                          range-step-of
+                                          red-range)
+
+(use controller/main-branch/walk/walk-step walk-step)
+(use support/factories/commit-reports a-commit-report)
+
+(defstruct history-commit
+  :sha string
+  :report commit-report)
+
+(type commit
+  (fn ((ref str) commit-report) history-commit))
+
+(defn commit (sha report)
+  (->history-commit :sha (str sha) :report report))
+
+(defn red-report ()
+  (assoc (a-commit-report)
+         :standing (commit-standing/red (vec (str "check")))
+         :passed (vec)
+         :failing (vec (str "check"))))
+
+(defn open-report ()
+  (assoc (a-commit-report)
+         :standing (commit-standing/open open-commit/unsettled)
+         :passed (vec)))
+
+(type green-without
+  (fn ((vec string)) commit-report))
+
+(defn green-without (unanswered)
+  (assoc (a-commit-report)
+         :standing (commit-standing/passed commit-pass/clean)
+         :unanswered unanswered))
+
+(type range-of
+  (fn ((ref (vec history-commit)))
+    (option red-range)))
+
+(defn range-of (commits)
+  (read-from commits 0 (new-range-walk)))
+
+(type read-from
+  (fn ((ref (vec history-commit)) int range-walk)
+    (option red-range)))
+
+(defn read-from (commits index walk)
+  (match (get commits index)
+    ((some commit)
+     (after-step commits index
+                 (range-step-of walk (:report commit) (:sha commit))))
+    (none (range-at-end walk))))
+
+(type after-step
+  (fn ((ref (vec history-commit))
+       int
+       (walk-step (option red-range) range-walk))
+    (option red-range)))
+
+(defn after-step (commits index step)
+  (match step
+    ((done range) range)
+    ((read-older older) (read-from commits (inc index) older))))
+
+(type range->text
+  (fn ((option red-range)) string))
+
+(defn range->text (found)
+  (match found
+    ((some range)
+     (str (join (:commits range) ",")
+          " pending "
+          (join (:pending range) ",")
+          " oldest "
+          (:oldest-red range)
+          " after "
+          (unwrap-or (clone (:last-green range))
+                     (str "none"))))
+    (none (str "no range"))))
+
+(deftest holds-each-commit-from-the-newest-red-one-to-the-last-green-one
+  (assert (= (range->text (range-of (ref (vec (commit "c" (red-report))
+                                              (commit "b" (red-report))
+                                              (commit "a" (green-without (vec)))
+                                              (commit "z" (red-report))))))
+             "c,b pending  oldest b after a")))
+
+(deftest skips-the-commits-above-the-newest-red-one-that-lack-a-check
+  (assert (= (range->text (range-of (ref (vec (commit "d"
+                                                      (green-without (vec (str "check"))))
+                                              (commit "c" (red-report))
+                                              (commit "a"
+                                                      (green-without (vec)))))))
+             "c pending d oldest c after a")))
+
+(deftest goes-on-past-a-green-commit-whose-missing-check-failed-before
+  (assert (= (range->text (range-of (ref (vec (commit "c" (red-report))
+                                              (commit "b"
+                                                      (green-without (vec (str "check"))))
+                                              (commit "a" (red-report))
+                                              (commit "z"
+                                                      (green-without (vec)))))))
+             "c,b,a pending  oldest a after z")))
+
+(deftest names-no-green-commit-when-the-commits-hold-none
+  (assert (= (range->text (range-of (ref (vec (commit "b" (red-report))
+                                              (commit "a" (red-report))))))
+             "b,a pending  oldest a after none")))
+
+(deftest finds-no-range-below-a-green-commit
+  (assert (= (range->text (range-of (ref (vec (commit "b" (green-without (vec)))
+                                              (commit "a" (red-report))))))
+             "no range")))
+
+(deftest keeps-the-commits-without-a-verdict-apart
+  (assert (= (range->text (range-of (ref (vec (commit "e" (open-report))
+                                              (commit "d"
+                                                      (green-without (vec (str "check"))))
+                                              (commit "c" (red-report))
+                                              (commit "a"
+                                                      (green-without (vec)))))))
+             "c pending e,d oldest c after a")))
