@@ -1,0 +1,125 @@
+(module
+  "Holds the newest commit of main that passed and whose standing no unfinished check of it or of an older commit can change, with a report that answers for the older commits too.")
+
+(use code-host/commits/check-names joined-names names-where)
+
+(use controller/main-branch/commit/commit-standing awaiting-answers
+                                                   commit-report
+                                                   commit-standing)
+
+(export ->walked-commit newest-settled settled-commit
+        settled-for? walk-end walked-commit)
+
+(defstruct settled-commit
+  :commit string
+  :report commit-report)
+
+(defstruct walked-commit
+  :commit string
+  :report commit-report)
+
+(defenum walk-end
+  no-commit-left
+  older-commits-unread)
+
+(defstruct walked-span
+  :report (option commit-report)
+  :settled (option settled-commit))
+
+(type newest-settled
+  (fn ((ref (vec walked-commit)) walk-end)
+    (option settled-commit)))
+
+(defn newest-settled (walked end)
+  (let (oldest (->walked-span :report none :settled none)
+        span (reduce (reverse walked) oldest
+               (fn (older newer)
+                 (span-from newer (ref older) (ref end)))))
+    (clone (:settled span))))
+
+(type settled-for?
+  (fn ((ref settled-commit)
+       (ref (vec string)))
+    bool))
+
+(defn settled-for? (settled required)
+  (let (report (:report settled)
+        known (joined-names (:passed report) (:unanswered report)))
+    (and (= (len known) (len required))
+         (every? required
+           (fn (name)
+             (contains? known (clone name)))))))
+
+(type span-from
+  (fn ((ref walked-commit)
+       (ref walked-span)
+       (ref walk-end))
+    walked-span))
+
+(defn span-from (walked older end)
+  (let (report (match (:report older)
+                 ((some below) (answered-by (:report walked) below))
+                 (none (oldest-report (:report walked) end))))
+    (->walked-span :settled (if (settled? (ref report))
+                              (some (->settled-commit :commit (clone (:commit
+                                                                       walked))
+                                                      :report (clone report)))
+                              (clone (:settled older)))
+                   :report (some report))))
+
+(type oldest-report
+  (fn ((ref commit-report) (ref walk-end))
+    commit-report))
+
+(defn oldest-report (report end)
+  (match end
+    (no-commit-left (clone report))
+    (older-commits-unread (awaiting-answers report))))
+
+(type answered-by
+  (fn ((ref commit-report) (ref commit-report))
+    commit-report))
+
+(defn answered-by (report older)
+  (let (asked (names-where (:unanswered report)
+                (fn (name)
+                  (not (contains? (:pending report) (clone name))))))
+    (assoc (clone report)
+           :passed (with-shared (:passed report)
+                                (ref asked)
+                                (:passed older))
+           :failing (with-shared (:failing report)
+                                 (ref asked)
+                                 (:failing older))
+           :pending (with-shared (:pending report)
+                                 (ref asked)
+                                 (:pending older))
+           :unanswered (shared (ref asked) (:unanswered older)))))
+
+(type with-shared
+  (fn ((ref (vec string))
+       (ref (vec string))
+       (ref (vec string)))
+    (vec string)))
+
+(defn with-shared (names asked answers)
+  (joined-names names (ref (shared asked answers))))
+
+(type shared
+  (fn ((ref (vec string)) (ref (vec string)))
+    (vec string)))
+
+(defn shared (names others)
+  (names-where names
+    (fn (name)
+      (contains? others (clone name)))))
+
+(type settled?
+  (fn ((ref commit-report)) bool))
+
+(defn settled? (report)
+  (and (empty? (:failing report))
+       (empty? (:pending report))
+       (match (:standing report)
+         ((passed _) true)
+         (_ false))))
