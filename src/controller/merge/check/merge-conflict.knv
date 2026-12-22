@@ -6,22 +6,21 @@
 (use controller/worker/hand-back ->hand-back-request
                                  send-build-back)
 
-(use controller/merge/merge-commands update-branch-command)
 (use controller/rmap/rmap-commands record-head-command)
-
-(use controller/outage/github-command execute-github
-                                      github-reply)
-
 (use controller/outage/outage-failure after-change)
-(use code-host/code-host code-host view-pull-request)
+
+(use code-host/branch-update branch-update refused-update
+                             refused-update->text)
+
+(use code-host/code-host code-host update-branch
+                         view-pull-request)
+
 (use code-host/pull-request-view pull-request-view)
-(use controller/process/outcome command-detail outcome-code)
 (use controller/worker/hand-back-route hand-back-route)
 
 (use controller/worker/revived revived revived-map
                                unrevived)
 
-(use controller/merge/refresh/update-refusal refused-update-text)
 (use controller/merge/merge-outcome conflict-resolution)
 (use controller/worker/hand-back-record hand-back-reason)
 (use controller/merge/check/merge-target-record merge-target)
@@ -39,8 +38,8 @@
   :failure update-failure)
 
 (defenum update-failure
-  (refused int string)
-  stalled)
+  (refused refused-update)
+  (stalled string))
 
 (type resolve-conflict
   (fn ((ref rmap-access)
@@ -53,20 +52,20 @@
     (revived (result conflict-resolution controller-error))))
 
 (defn resolve-conflict (rmap repo route host item target view)
-  (let (command (update-branch-command (:pull-request target))
-        outcome (execute-github repo command))
-    (match (github-reply item command outcome)
-      (succeeded (record-updated-head rmap repo route host item target view))
-      (refused (send-refused-back rmap repo route item target view outcome))
-      ((failed failure)
-       (unrevived (after-change "merge" (err failure)))))))
+  (match (update-branch host repo item (:pull-request target))
+    ((ok (branch-update/requested command))
+     (record-updated-head rmap repo route host item target
+                          view command))
+    ((ok (branch-update/refused refused))
+     (send-refused-back rmap repo route item target view refused))
+    ((err failure)
+     (unrevived (after-change "merge" (err failure))))))
 
-(defn send-refused-back (rmap repo route item target view outcome)
+(defn send-refused-back (rmap repo route item target view refused)
   (send-conflict-back rmap repo route item target
                       (->branch-conflict :base (clone (:base view))
                                          :failure (update-failure/refused
-                                                    (outcome-code outcome)
-                                                    (command-detail outcome)))))
+                                                    refused))))
 
 (defn read-moved-head (repo host item target read)
   (let-try (view (view-pull-request host repo item (:pull-request target)))
@@ -74,15 +73,15 @@
       (wait-for-head repo host item target read)
       (ok (some view)))))
 
-(defn record-updated-head (rmap repo route host item target view)
+(defn record-updated-head (rmap repo route host item target view command)
   (match (after-change "merge"
                        (read-moved-head repo host item target 1))
     ((ok moved)
      (record-moved-or-send-back rmap repo route item target
-                                view moved))
+                                view command moved))
     ((err failure) (unrevived (err failure)))))
 
-(defn record-moved-or-send-back (rmap repo route item target view moved)
+(defn record-moved-or-send-back (rmap repo route item target view command moved)
   (match moved
     ((some moved)
      (unrevived (map-ok (run-rmap-merge-step
@@ -90,9 +89,9 @@
                           (record-head-command item (:head moved)))
                         (fn (_) conflict-resolution/updated))))
     (none (send-conflict-back rmap repo route item target
-                              (->branch-conflict
-                                :base (clone (:base view))
-                                :failure update-failure/stalled)))))
+                              (->branch-conflict :base (clone (:base view))
+                                                 :failure (update-failure/stalled
+                                                            command))))))
 
 (defn wait-for-head (repo host item target read)
   (if (>= read head-reads)
@@ -124,18 +123,16 @@
   (str "rebase: " item ": PR "
        (:pull-request target)
        " has merge conflicts and "
-       (update-failure->text (:failure conflict)
-                             (:pull-request target))
+       (update-failure->text (:failure conflict))
        ". Rebase the pull request branch on "
        (:base conflict)
        ", push it, and record"
        " a fixed report with the new head. A fresh review is needed"
        " at the new head."))
 
-(defn update-failure->text (failure pull-request)
+(defn update-failure->text (failure)
   (match failure
-    ((refused code detail)
-     (refused-update-text pull-request code detail))
-    (stalled (str "its head did not move in " head-reads
-                  " reads after `gh pr update-branch "
-                  pull-request "`"))))
+    ((refused refused) (refused-update->text refused))
+    ((stalled command)
+     (str "its head did not move in " head-reads
+          " reads after `" command "`"))))

@@ -1,0 +1,73 @@
+(use code-host/code-host code-host)
+(use code-host/merge-answer merge-answer)
+
+(use code-host/pull-request-view pull-request-state
+                                 pull-request-view)
+
+(use controller/failure/failure controller-error
+                                error->message)
+
+(use controller/merge/run/merge-run run-merge)
+(use controller/merge/run/merge-run-outcome merge-run-outcome)
+(use controller/outage/outage-failure host-error)
+(use support/factories/code-hosts a-code-host)
+(use support/factories/failures a-host-outage)
+(use support/factories/merge-targets a-merge-target)
+(use support/factories/pull-request-views a-pull-request-view)
+(use support/factories/rmap-accesses an-rmap-access)
+
+(type run-on
+  (fn ((ref code-host))
+    (result merge-run-outcome controller-error)))
+
+(defn run-on (host)
+  (run-merge (ref (an-rmap-access))
+             host "/repo"
+             (ref (str "rm-0001"))
+             (ref (a-merge-target))))
+
+(type refuse-merge
+  (fn ((ref str)
+       (ref string)
+       (ref string)
+       (ref string))
+    (result merge-answer host-error)))
+
+(defn refuse-merge (_repo _item _pull-request _head)
+  (ok merge-answer/refused))
+
+(type fail-merge
+  (fn ((ref str)
+       (ref string)
+       (ref string)
+       (ref string))
+    (result merge-answer host-error)))
+
+(defn fail-merge (_repo _item _pull-request _head)
+  (err (host-error/retryable (assoc (a-host-outage)
+                                    :item (str "rm-0001")
+                                    :command (str "host merge 12")
+                                    :code 1
+                                    :detail (str "timed out")))))
+
+(type view-open
+  (fn ((ref str) (ref string) (ref string))
+    (result pull-request-view host-error)))
+
+(defn view-open (_repo _item _pull-request)
+  (ok (assoc (a-pull-request-view) :state pull-request-state/open)))
+
+(deftest a-refused-merge-leaves-the-build
+  (let (host (assoc (a-code-host) :merge-pull-request refuse-merge))
+    (assert (= (unwrap-ok (run-on (ref host)))
+               merge-run-outcome/refused))))
+
+(deftest an-accepted-merge-waits-while-the-pull-request-shows-open
+  (let (host (assoc (a-code-host) :view-pull-request view-open))
+    (assert (= (unwrap-ok (run-on (ref host)))
+               merge-run-outcome/requested))))
+
+(deftest a-host-outage-names-the-command-the-host-ran
+  (let (host (assoc (a-code-host) :merge-pull-request fail-merge))
+    (assert (= (error->message (unwrap-err (run-on (ref host))))
+               (str "merge: rm-0001: `host merge 12` exited 1: timed out")))))
