@@ -1,0 +1,96 @@
+(use code-host/check-start check-start)
+(use code-host/ci-run ci-run-progress)
+(use code-host/commit-check commit-check commit-outcome)
+
+(use controller/main-branch/commit/commit-standing commit-report
+                                                   commit-report-of
+                                                   commit-standing
+                                                   still-unanswered)
+
+(use controller/main-branch/main-finding main-finding)
+(use support/factories/check-runs a-check-run)
+(use support/factories/ci-runs a-ci-run)
+(use support/factories/commit-checks a-commit-check)
+(use support/factories/commit-reports a-commit-report)
+(use support/factories/main-states a-main-state)
+(use support/factories/recoveries a-recovery)
+
+(type report-of
+  (fn ((vec commit-check)) commit-report))
+
+(defn report-of (checks)
+  (commit-report-of (ref (vec (str "check") (str "factory")))
+                    (ref checks)
+                    (ref (vec (assoc (a-ci-run)
+                                     :id (str "check")
+                                     :suite (str "check")
+                                     :progress (ci-run-progress/finished-attempt
+                                                 3))))
+                    (ref (str "commit"))))
+
+(defn recovered-check ()
+  (attempts-of "check"
+               (vec commit-outcome/failed
+                    commit-outcome/failed
+                    commit-outcome/passed)))
+
+(type attempts-of
+  (fn ((ref str) (vec commit-outcome))
+    (vec commit-check)))
+
+(defn attempts-of (name outcomes)
+  (collect (map (range 0 (len outcomes))
+             (fn (hour)
+               (assoc (a-commit-check)
+                      :run (assoc (a-check-run)
+                                  :name (str name)
+                                  :start (check-start/started
+                                           (str "2026-12-20T1" hour ":00:00Z")))
+                      :outcome (clone (at outcomes hour))
+                      :suite (str name))))))
+
+(deftest reports-the-check-that-a-passed-commit-does-not-list
+  (let (report (report-of (attempts-of "check" (vec commit-outcome/passed))))
+    (assert (= (:standing report)
+               (commit-standing/passed (main-finding/settled (assoc (a-main-state)
+                                                                    :head (str "commit"))))))
+    (assert (= (:passed report) (vec (str "check"))))
+    (assert (= (:unanswered report)
+               (vec (str "factory"))))))
+
+(deftest names-the-check-that-fails-for-good
+  (let (report (report-of (attempts-of "check"
+                                       (vec commit-outcome/failed
+                                            commit-outcome/failed
+                                            commit-outcome/failed))))
+    (assert (= (:standing report)
+               (commit-standing/red (vec (str "check")
+                                         (str "check")
+                                         (str "check")))))
+    (assert (contains? (:failing report) (str "check")))
+    (assert (empty? (:passed report)))))
+
+(deftest a-recovered-commit-passes-only-with-a-result-for-every-check
+  (let (all (recovered-check))
+    (assert (= (:standing (report-of (clone all)))
+               (commit-standing/half-recovered (vec (str "check") (str "check"))
+                                               (main-finding/flaked (str "commit")))))
+    (push! all
+           (clone (at (attempts-of "factory" (vec commit-outcome/skipped)) 0)))
+    (assert (= (:standing (report-of all))
+               (commit-standing/passed (main-finding/recovered
+                                         (assoc (a-recovery)
+                                                :commit (str "commit")
+                                                :failed-checks (vec (str
+                                                                      "check")
+                                                                    (str "check")))))))))
+
+(deftest an-older-pass-or-failure-answers-for-a-check
+  (let (names (vec (str "check")
+                   (str "factory")
+                   (str "lint"))
+        older (assoc (a-commit-report)
+                     :passed (vec (str "check"))
+                     :failing (vec (str "factory"))))
+    (assert (= (still-unanswered (ref names) (ref older))
+               (vec (str "lint"))))))

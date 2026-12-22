@@ -1,5 +1,5 @@
 (module
-  "Decides how a commit of main stands: red, red with a required check that an older commit must answer for, red before but not passed yet, passed, or open.")
+  "Reports how a commit of main stands: red, red before but not passed yet, passed, or open, with its required checks that passed, that fail for good and that have no result.")
 
 (use code-host/ci-run ci-run)
 (use code-host/commit-check commit-check)
@@ -7,11 +7,15 @@
 (use code-host/commit-verdict commit-verdict
                               commit-verdict-of)
 
-(use controller/main-branch/commit/check-results every-check-passed?
-                                                 missing-result?
-                                                 reported-checks)
+(use controller/main-branch/commit/check-names names-where)
 
-(use controller/main-branch/commit/red-past red-past
+(use controller/main-branch/commit/check-results every-check-passed?
+                                                 passed-names
+                                                 reported-checks
+                                                 unanswered-names)
+
+(use controller/main-branch/commit/red-past failing-names
+                                            red-past
                                             red-past-of)
 
 (use controller/main-branch/main-finding main-finding
@@ -20,14 +24,44 @@
 (use controller/main-branch/main-recovery ->recovery)
 (use controller/main-branch/main-state green-at)
 
-(export commit-standing commit-standing-of)
+(export ->commit-report commit-report commit-report-of
+        commit-standing still-unanswered)
+
+(defstruct commit-report
+  :standing commit-standing
+  :passed (vec string)
+  :failing (vec string)
+  :unanswered (vec string))
 
 (defenum commit-standing
   (red (vec string))
-  (red-in-part (vec string))
   (half-recovered (vec string) main-finding)
   (passed main-finding)
   (open main-finding))
+
+(type commit-report-of
+  (fn ((ref (vec string))
+       (ref (vec commit-check))
+       (ref (vec ci-run))
+       (ref string))
+    commit-report))
+
+(defn commit-report-of (required checks runs commit)
+  (let (reported (reported-checks required checks))
+    (->commit-report :standing (commit-standing-of required checks runs commit)
+                     :passed (passed-names required (ref reported) runs)
+                     :failing (failing-names required checks runs)
+                     :unanswered (unanswered-names required (ref reported)))))
+
+(type still-unanswered
+  (fn ((ref (vec string)) (ref commit-report))
+    (vec string)))
+
+(defn still-unanswered (names older)
+  (names-where names
+    (fn (name)
+      (not (or (contains? (:passed older) (clone name))
+               (contains? (:failing older) (clone name)))))))
 
 (type commit-standing-of
   (fn ((ref (vec string))
@@ -40,12 +74,12 @@
   (let (verdict (commit-verdict-of required checks)
         finding (verdict-finding (clone verdict) runs commit)
         reported (reported-checks required checks)
-        all-passed (every-check-passed? (ref reported) runs))
+        all-passed (every-check-passed? (ref reported) runs)
+        complete (empty? (unanswered-names required (ref reported))))
     (match (red-past-of required checks runs)
-      ((standing names)
-       (red-standing names required (ref reported)))
+      ((standing names) (commit-standing/red names))
       ((recovered names)
-       (if all-passed
+       (if (and all-passed complete)
          (commit-standing/passed (main-finding/recovered
                                    (->recovery :commit (clone commit)
                                                :failed-checks names)))
@@ -53,17 +87,6 @@
       (clean (if all-passed
                (commit-standing/passed (passed-finding verdict commit))
                (unpassed-standing finding))))))
-
-(type red-standing
-  (fn ((vec string)
-       (ref (vec string))
-       (ref (vec commit-check)))
-    commit-standing))
-
-(defn red-standing (names required reported)
-  (if (missing-result? required reported)
-    (commit-standing/red-in-part names)
-    (commit-standing/red names)))
 
 (type passed-finding
   (fn (commit-verdict (ref string)) main-finding))

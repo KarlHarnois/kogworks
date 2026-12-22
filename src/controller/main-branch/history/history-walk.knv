@@ -1,71 +1,102 @@
 (module
-  "Decides from one more commit of main, read from the newest to the oldest, whether the history of main is known: the green commits above the last red one, and that red commit.")
+  "Decides from one more commit of main, read from the newest to the oldest, whether the history of main is known: its newest state, and the oldest green commit above the last red one.")
 
-(use controller/main-branch/commit/commit-standing commit-standing)
+(use controller/main-branch/commit/commit-standing commit-report)
 
-(use controller/main-branch/history/green-run green-run
-                                              history-at-recovery
-                                              history-at-red
-                                              history-without-red
-                                              with-older-green)
+(use controller/main-branch/history/main-history ->main-history
+                                                 main-history)
 
-(use controller/main-branch/history/main-history main-history)
 (use controller/main-branch/main-finding main-finding)
-(use controller/main-branch/red-run red-run with-older-red)
 
-(export history-at-end history-step history-step-of
-        history-walk new-walk)
+(use controller/main-branch/main-recovery ->recovery
+                                          known-recovery
+                                          recovery)
+
+(use controller/main-branch/main-state green-at main-state)
+
+(use controller/main-branch/walk/main-walk main-walk
+                                           walk-past)
+
+(use controller/main-branch/walk/red-run red-run
+                                         red-run->state)
+
+(export history-at-end history-step history-step-of)
 
 (defenum history-step
   (known main-history)
-  (read-older history-walk))
-
-(defstruct history-walk
-  :greens (option green-run)
-  :reds (option red-run))
-
-(defn new-walk () (->history-walk :greens none :reds none))
+  (read-older main-walk))
 
 (type history-step-of
-  (fn (history-walk commit-standing (ref string))
+  (fn (main-walk (ref commit-report) (ref string))
     history-step))
 
-(defn history-step-of (walk standing commit)
-  (match standing
-    ((red names)
-     (history-step/known (history-at-end (with-red walk commit names))))
-    ((red-in-part names)
-     (history-step/read-older (with-red walk commit names)))
-    ((half-recovered names _)
-     (history-step/read-older (with-red walk commit names)))
-    ((passed finding) (passed-step walk finding commit))
-    ((open _) (history-step/read-older walk))))
+(defn history-step-of (walk report commit)
+  (let (older (walk-past walk report commit))
+    (if (last-red-known? older)
+      (history-step/known (history-at-end older))
+      (history-step/read-older older))))
 
-(type history-at-end (fn (history-walk) main-history))
+(type history-at-end (fn (main-walk) main-history))
 
 (defn history-at-end (walk)
-  (match (clone (:reds walk))
-    ((some run) (history-at-red (clone (:greens walk)) run))
-    (none (history-without-red (clone (:greens walk))))))
+  (->main-history :newest (newest-state walk)
+                  :recovery (last-recovery walk)))
 
-(type with-red
-  (fn (history-walk (ref string) (vec string))
-    history-walk))
+(type last-red-known?
+  (fn ((ref main-walk)) bool))
 
-(defn with-red (walk commit names)
-  (assoc (clone walk)
-         :reds (some (with-older-red (clone (:reds walk)) commit names))))
+(defn last-red-known? (walk)
+  (and (every? (:greens walk)
+         (fn (green)
+           (empty? (:unanswered green))))
+       (match (clone (:reds walk))
+         ((some run) (empty? (:unanswered run)))
+         (none (some? (own-recovery walk))))))
 
-(type passed-step
-  (fn (history-walk main-finding (ref string)) history-step))
+(type newest-state
+  (fn ((ref main-walk))
+    (option main-state)))
 
-(defn passed-step (walk finding commit)
-  (match (pair (clone (:reds walk)) finding)
-    ((pair (some _) _)
-     (history-step/known (history-at-end walk)))
-    ((pair none (recovered recovery))
-     (history-step/known (history-at-recovery (clone (:greens walk)) recovery)))
-    (_ (history-step/read-older (assoc (clone walk)
-                                       :greens (some (with-older-green
-                                                       (clone (:greens walk))
-                                                       commit)))))))
+(defn newest-state (walk)
+  (match (get (:greens walk) 0)
+    ((some green) (some (green-at (:commit green))))
+    (none (map-some (clone (:reds walk)) red-run->state))))
+
+(type last-recovery
+  (fn ((ref main-walk)) known-recovery))
+
+(defn last-recovery (walk)
+  (match (pair (own-recovery walk)
+               (clone (:reds walk)))
+    ((pair (some recovery) none)
+     (known-recovery/found recovery))
+    ((pair _ (some run)) (recovery-above walk run))
+    (_ known-recovery/absent)))
+
+(type own-recovery
+  (fn ((ref main-walk)) (option recovery)))
+
+(defn own-recovery (walk)
+  (match (last (:greens walk))
+    ((some green) (recovery-in (:finding green)))
+    (none none)))
+
+(type recovery-in
+  (fn ((ref main-finding))
+    (option recovery)))
+
+(defn recovery-in (finding)
+  (match finding
+    ((recovered recovery) (some (clone recovery)))
+    (_ none)))
+
+(type recovery-above
+  (fn ((ref main-walk) red-run) known-recovery))
+
+(defn recovery-above (walk run)
+  (match (last (:greens walk))
+    ((some green)
+     (known-recovery/found (->recovery :commit (clone (:commit green))
+                                       :failed-checks (clone (:failed-checks
+                                                               run)))))
+    (none known-recovery/absent)))
