@@ -1,0 +1,87 @@
+(module
+  "Decides how a commit of main stands: red, red with a required check that an older commit must answer for, red before but not passed yet, passed, or open.")
+
+(use code-host/ci-run ci-run)
+(use code-host/commit-check commit-check)
+
+(use code-host/commit-verdict commit-verdict
+                              commit-verdict-of)
+
+(use controller/main-branch/commit/check-results every-check-passed?
+                                                 missing-result?
+                                                 reported-checks)
+
+(use controller/main-branch/commit/red-past red-past
+                                            red-past-of)
+
+(use controller/main-branch/main-finding main-finding
+                                         verdict-finding)
+
+(use controller/main-branch/main-recovery ->recovery)
+(use controller/main-branch/main-state green-at)
+
+(export commit-standing commit-standing-of)
+
+(defenum commit-standing
+  (red (vec string))
+  (red-in-part (vec string))
+  (half-recovered (vec string) main-finding)
+  (passed main-finding)
+  (open main-finding))
+
+(type commit-standing-of
+  (fn ((ref (vec string))
+       (ref (vec commit-check))
+       (ref (vec ci-run))
+       (ref string))
+    commit-standing))
+
+(defn commit-standing-of (required checks runs commit)
+  (let (verdict (commit-verdict-of required checks)
+        finding (verdict-finding (clone verdict) runs commit)
+        reported (reported-checks required checks)
+        all-passed (every-check-passed? (ref reported) runs))
+    (match (red-past-of required checks runs)
+      ((standing names)
+       (red-standing names required (ref reported)))
+      ((recovered names)
+       (if all-passed
+         (commit-standing/passed (main-finding/recovered
+                                   (->recovery :commit (clone commit)
+                                               :failed-checks names)))
+         (commit-standing/half-recovered names finding)))
+      (clean (if all-passed
+               (commit-standing/passed (passed-finding verdict commit))
+               (unpassed-standing finding))))))
+
+(type red-standing
+  (fn ((vec string)
+       (ref (vec string))
+       (ref (vec commit-check)))
+    commit-standing))
+
+(defn red-standing (names required reported)
+  (if (missing-result? required reported)
+    (commit-standing/red-in-part names)
+    (commit-standing/red names)))
+
+(type passed-finding
+  (fn (commit-verdict (ref string)) main-finding))
+
+(defn passed-finding (verdict commit)
+  (match verdict
+    ((recovered _) (main-finding/flaked (clone commit)))
+    ((inconclusive-rerun _)
+     (main-finding/flaked (clone commit)))
+    (rerunning (main-finding/flaked (clone commit)))
+    (_ (main-finding/settled (green-at commit)))))
+
+(type unpassed-standing (fn (main-finding) commit-standing))
+
+(defn unpassed-standing (finding)
+  (match finding
+    ((settled state)
+     (commit-standing/passed (main-finding/settled state)))
+    ((flaked head)
+     (commit-standing/passed (main-finding/flaked head)))
+    (other (commit-standing/open other))))

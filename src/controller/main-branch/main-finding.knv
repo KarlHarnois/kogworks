@@ -1,22 +1,15 @@
 (module
-  "Decides what a commit of main says about main, so that a failure counts only when the second attempt of its CI run fails too, and then counts until the failed check passes.")
+  "Holds what a read of main found, and decides what the latest runs of a commit say when none of its checks failed for good: a first failure is due for a rerun, and it is a flake when that rerun passes.")
 
 (use code-host/ci-run ci-run)
 (use code-host/commit-verdict commit-verdict)
+(use controller/main-branch/main-recovery recovery)
+(use controller/main-branch/main-state green-at main-state)
 
-(use controller/main-branch/main-recovery ->recovery
-                                          recovery)
+(use controller/main-branch/commit/suite-runs any-unfinished?
+                                              first-attempt-ids)
 
-(use controller/main-branch/main-state ->main-state
-                                       main-state
-                                       main-verdict)
-
-(use controller/main-branch/red-past red-past)
-
-(use controller/main-branch/suite-runs any-unfinished?
-                                       first-attempt-ids)
-
-(export ->due-rerun commit-finding due-rerun main-finding)
+(export ->due-rerun due-rerun main-finding verdict-finding)
 
 (defenum main-finding
   unsettled
@@ -30,23 +23,6 @@
   :commit string
   :runs (vec string))
 
-(type commit-finding
-  (fn (commit-verdict (ref red-past)
-                      (ref (vec ci-run))
-                      (ref string))
-    main-finding))
-
-(defn commit-finding (verdict past runs commit)
-  (match past
-    (clean (verdict-finding verdict runs commit))
-    ((standing failed-checks)
-     (settled-finding (main-verdict/red (clone failed-checks))
-                      commit))
-    ((recovered failed-checks)
-     (unless-rerun-due (verdict-finding verdict runs commit)
-                       (->recovery :commit (clone commit)
-                                   :failed-checks (clone failed-checks))))))
-
 (type verdict-finding
   (fn (commit-verdict (ref (vec ci-run))
                       (ref string))
@@ -54,7 +30,7 @@
 
 (defn verdict-finding (verdict runs commit)
   (match verdict
-    (green (settled-finding main-verdict/green commit))
+    (green (main-finding/settled (green-at commit)))
     ((red suites) (failed-finding (ref suites) runs commit))
     ((recovered suites)
      (finished-finding (ref suites)
@@ -65,14 +41,6 @@
     (rerunning main-finding/undecided-failure)
     (pending main-finding/unsettled)
     (no-verdict main-finding/unsettled)))
-
-(type unless-rerun-due
-  (fn (main-finding recovery) main-finding))
-
-(defn unless-rerun-due (finding recovery)
-  (match finding
-    ((rerun-due rerun) (main-finding/rerun-due rerun))
-    (_ (main-finding/recovered recovery))))
 
 (type finished-finding
   (fn ((ref (vec string))
@@ -96,9 +64,3 @@
       main-finding/undecided-failure
       (main-finding/rerun-due (->due-rerun :commit (clone commit)
                                            :runs first-attempts)))))
-
-(type settled-finding
-  (fn (main-verdict (ref string)) main-finding))
-
-(defn settled-finding (verdict commit)
-  (main-finding/settled (->main-state :verdict verdict :head (clone commit))))

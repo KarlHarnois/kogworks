@@ -4,19 +4,15 @@
 (use code-host/code-host code-host read-required-checks)
 (use code-host/commits/commit-reads read-recent-commits)
 (use controller/main-branch/base-branch base-branch)
-(use controller/main-branch/main-finding main-finding)
 
-(use controller/main-branch/history/green-run green-run
-                                              history-at-recovery
-                                              history-at-red
-                                              history-without-red
-                                              with-older-green)
+(use controller/main-branch/history/history-walk history-at-end
+                                                 history-step
+                                                 history-step-of
+                                                 history-walk
+                                                 new-walk)
 
 (use controller/main-branch/history/main-history main-history)
 (use controller/main-branch/main-read read-commit)
-(use controller/main-branch/main-recovery ->recovery)
-(use controller/main-branch/main-state main-verdict)
-(use controller/main-branch/red-past red-past)
 (use controller/outage/host-failure host-failure)
 
 (export read-history)
@@ -32,7 +28,7 @@
 (defn read-history (host repo)
   (let-try (commits (read-recent-commits host repo (ref (str base-branch))))
     (if (empty? commits)
-      (ok (history-without-red none))
+      (ok (history-at-end (new-walk)))
       (read-commits-history host repo commits))))
 
 (type read-commits-history
@@ -44,49 +40,22 @@
     (history-from host repo
                   (ref (->recent-main :commits commits
                                       :required (clone (:names required))))
-                  0 none)))
+                  0
+                  (new-walk))))
 
 (type history-from
   (fn ((ref code-host)
        (ref str)
        (ref recent-main)
-       int
-       (option green-run))
+       int history-walk)
     (result main-history host-failure)))
 
-(defn history-from (host repo main index greens)
+(defn history-from (host repo main index walk)
   (match (get (:commits main) index)
-    (none (ok (history-without-red greens)))
+    (none (ok (history-at-end walk)))
     ((some commit)
-     (let-try (reading (read-commit host repo (:required main) commit))
-       (match (:past reading)
-         ((standing failed-checks)
-          (ok (history-at-red greens commit (clone failed-checks))))
-         ((recovered failed-checks)
-          (ok (history-at-recovery greens
-                                   (->recovery :commit (clone commit)
-                                               :failed-checks (clone failed-checks)))))
-         (clean (history-from host repo main
-                              (inc index)
-                              (greens-with greens commit
-                                           (:finding reading)))))))))
-
-(type greens-with
-  (fn ((option green-run)
-       (ref string)
-       (ref main-finding))
-    (option green-run)))
-
-(defn greens-with (greens commit finding)
-  (if (green? finding)
-    (some (with-older-green greens commit))
-    greens))
-
-(type green?
-  (fn ((ref main-finding)) bool))
-
-(defn green? (finding)
-  (match finding
-    ((settled state) (= (:verdict state) main-verdict/green))
-    ((flaked _) true)
-    (_ false)))
+     (let-try (standing (read-commit host repo (:required main) commit))
+       (match (history-step-of walk standing commit)
+         ((known history) (ok history))
+         ((read-older older-walk)
+          (history-from host repo main (inc index) older-walk)))))))

@@ -23,6 +23,9 @@
 (def newer-commit
   "b25d55771ae313b915eaebf692d559dbb6996beb")
 
+(def pending-commit
+  "c36e66882bf424ca26fbfca3a36ae66accc7a7fc")
+
 (def first-head "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 (def second-head "cccccccccccccccccccccccccccccccccccccccc")
@@ -42,6 +45,7 @@
 
 (defenum third-attempt
   passed
+  failed
   running
   cancelled)
 
@@ -97,18 +101,29 @@
   (fn ((ref string) third-attempt) unit))
 
 (defn rerun-red-commit (root attempt)
+  (write-third-attempt root red-commit attempt "")
+  (write root "commits-count" (str "0")))
+
+(type write-third-attempt
+  (fn ((ref string)
+       (ref str)
+       third-attempt
+       (ref str))
+    unit))
+
+(defn write-third-attempt (root commit attempt other-check-runs)
   (let (failed (fixture "gh/main/check-runs-failed.json"))
     (write root
-           (as-str (str "check-runs-" red-commit ".json"))
+           (as-str (str "check-runs-" commit ".json"))
            (str (clone failed)
                 (replaced (clone failed) "2026-12-14T" "2026-12-15T")
-                (third-check-runs failed attempt)))
+                (third-check-runs failed attempt)
+                other-check-runs))
     (write root
-           (as-str (str "ci-runs-" red-commit ".json"))
+           (as-str (str "ci-runs-" commit ".json"))
            (-> (fixture "gh/main/ci-runs-failed.json")
                (replaced "\"attempt\":1" "\"attempt\":3")
-               (replaced "\"status\":\"completed\"" (third-status attempt))))
-    (write root "commits-count" (str "0"))))
+               (replaced "\"status\":\"completed\"" (third-status attempt))))))
 
 (defn third-check-runs (failed attempt)
   (-> failed
@@ -123,6 +138,7 @@
 (defn third-conclusion (attempt)
   (match attempt
     (passed "\"conclusion\":\"success\"")
+    (failed "\"conclusion\":\"failure\"")
     (running "\"conclusion\":null")
     (cancelled "\"conclusion\":\"cancelled\"")))
 
@@ -269,6 +285,28 @@
   (write root "item-rm-8089.json"
          (fixture "rmap/main-red/merged-build.json")))
 
+(type write-half-recovered-main
+  (fn ((ref string)) unit))
+
+(defn write-half-recovered-main (root)
+  (write-third-attempt root newer-commit
+                       third-attempt/passed
+                       "[{\"conclusion\":null,\"name\":\"check\",\"started_at\":\"2026-12-16T18:00:00Z\",\"status\":\"in_progress\",\"suite\":133999999999}]\n")
+  (write root
+         (as-str (str "check-runs-" pending-commit ".json"))
+         (fixture "gh/main/check-runs-running.json"))
+  (let (commits (str "["
+                     (commit-entry pending-commit
+                                   (as-str (str "\"" newer-commit "\"")))
+                     ","
+                     (commit-entry newer-commit
+                                   (as-str (str "\"" red-commit "\"")))
+                     ","
+                     (commit-entry red-commit "")
+                     "]"))
+    (write root "commits-1.json" (clone commits))
+    (write root "commits-2.json" commits)))
+
 (deftest merges-only-a-head-that-contains-the-red-main
   (let (root (merging-root "merge" main-history/red))
     (write-view (ref root) "101" (passed-view first-head))
@@ -345,6 +383,22 @@
     (write (ref root) "commits-1.json" (red-above-green))
     (write (ref root) "commits-2.json" (red-above-green))
     (assert (holds-every-build? (ref (run-once (ref root)))))))
+
+(deftest holds-every-build-while-a-check-runs-beside-the-recovered-one-above-a-red-commit
+  (let (root (held-root "half-recovered" third-attempt/failed))
+    (write-half-recovered-main (ref root))
+    (assert (holds-every-build? (ref (run-once (ref root)))))))
+
+(deftest dispatches-no-other-build-while-a-check-runs-beside-the-recovered-one
+  (let (root (setup "dispatch-half-recovered"
+                    main-history/red
+                    (default-settings (next-list->json (vec))
+                                      (ready-list->json
+                                        (vec (ready-item "rm-7d28" "build"))))))
+    (write-half-recovered-main (ref root))
+    (write-bug-items (ref root))
+    (assert (not (records-command? (ref (run-once (ref root)))
+                                   "rmap item claim")))))
 
 (deftest dispatches-no-other-build-while-the-third-attempt-of-the-red-main-runs
   (let (root (setup "dispatch-rerun" main-history/red
