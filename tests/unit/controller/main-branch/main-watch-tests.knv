@@ -1,0 +1,92 @@
+(use controller/main-branch/main-state main-verdict)
+(use support/factories/main-states a-main-state)
+
+(use controller/main-branch/main-watch after-read main-read
+                                       read-line-text
+                                       unread-main)
+
+(defn green-read ()
+  (settled-at main-verdict/green
+              "a1a9820738d839441839ce5ac994171960ac676c"))
+
+(defn later-green-read ()
+  (settled-at main-verdict/green
+              "55c796efc24f682a979c35d4e7439a29b77b4931"))
+
+(defn red-read ()
+  (settled-at main-verdict/red
+              "a14c44660fd202a804dfdae581c448eaaa5885da"))
+
+(type settled-at
+  (fn (main-verdict (ref str)) main-read))
+
+(defn settled-at (verdict head)
+  (main-read/settled (assoc (a-main-state) :verdict verdict :head (str head))))
+
+(defn failed-read ()
+  (main-read/failed (str "HTTP 502")))
+
+(type line-after
+  (fn ((ref (vec main-read)) (ref main-read))
+    (option string)))
+
+(defn line-after (earlier read)
+  (read-line-text (ref (reduce earlier (unread-main)
+                         (fn (watch seen)
+                           (after-read (ref watch) seen))))
+                  read))
+
+(deftest logs-the-first-state-with-its-short-sha
+  (assert (= (line-after (ref (vec))
+                         (ref (green-read)))
+             (some (str "main is green at a1a9820")))))
+
+(deftest logs-a-change-of-the-verdict
+  (assert (= (line-after (ref (vec (green-read)))
+                         (ref (red-read)))
+             (some (str "main is red at a14c446"))))
+  (assert (= (line-after (ref (vec (red-read)))
+                         (ref (green-read)))
+             (some (str "main is green at a1a9820")))))
+
+(deftest logs-nothing-when-a-newer-commit-has-the-same-verdict
+  (assert (none? (line-after (ref (vec (green-read)))
+                             (ref (later-green-read))))))
+
+(deftest keeps-the-last-verdict-through-an-unsettled-read
+  (assert (none? (line-after (ref (vec))
+                             (ref main-read/unsettled))))
+  (assert (none? (line-after (ref (vec (green-read) main-read/unsettled))
+                             (ref (green-read))))))
+
+(deftest logs-the-first-of-several-failed-reads
+  (assert (= (line-after (ref (vec))
+                         (ref (failed-read)))
+             (some (str "cannot read the checks of main: HTTP 502"))))
+  (assert (none? (line-after (ref (vec (failed-read)))
+                             (ref (failed-read))))))
+
+(deftest logs-a-failed-read-again-after-a-read-that-worked
+  (assert (some? (line-after (ref (vec (failed-read) main-read/unsettled))
+                             (ref (failed-read))))))
+
+(deftest keeps-the-last-verdict-through-a-failed-read
+  (assert (none? (line-after (ref (vec (green-read) (failed-read)))
+                             (ref (green-read)))))
+  (assert (some? (line-after (ref (vec (green-read) (failed-read)))
+                             (ref (red-read))))))
+
+(deftest logs-nothing-for-an-interrupted-read
+  (assert (none? (line-after (ref (vec))
+                             (ref main-read/interrupted)))))
+
+(deftest keeps-main-unreadable-through-an-interrupted-read
+  (assert (none? (line-after (ref (vec (failed-read) main-read/interrupted))
+                             (ref (failed-read))))))
+
+(deftest keeps-the-last-verdict-through-an-interrupted-read
+  (assert (= (after-read (ref (after-read (ref (unread-main))
+                                          (ref (green-read))))
+                         (ref main-read/interrupted))
+             (after-read (ref (unread-main))
+                         (ref (green-read))))))

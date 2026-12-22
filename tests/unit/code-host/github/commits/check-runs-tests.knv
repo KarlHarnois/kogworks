@@ -1,0 +1,106 @@
+(use code-host/check-start check-start)
+(use code-host/commit-check commit-check commit-outcome)
+
+(use code-host/commit-verdict commit-verdict
+                              commit-verdict-of)
+
+(use code-host/github/commits/check-runs text->commit-checks)
+(use support/factories/commit-checks a-commit-check)
+(use support/factories/check-runs a-check-run)
+(use support/fixtures/controller-fixture read-text)
+
+(def kogworks-required
+  (vec (str "check")
+       (str "factory")
+       (str "ledelint")
+       (str "file-lengths")
+       (str "imports")))
+
+(def knave-required
+  (vec (str "cargo (ubuntu-latest)")
+       (str "flake (ubuntu-latest)")
+       (str "commit builds (ubuntu-latest)")
+       (str "front-end instruction counts")))
+
+(defn captured-verdict (required name)
+  (commit-verdict-of required (ref (captured-checks name))))
+
+(type captured-checks
+  (fn ((ref str)) (vec commit-check)))
+
+(defn captured-checks (name)
+  (unwrap-ok (text->commit-checks (as-str (unwrap-ok (read-text (as-str (str
+                                                                          "tests/fixtures/gh/main/check-runs-"
+                                                                          name
+                                                                          ".json"))))))))
+
+(defn only-check (conclusion)
+  (clone (at (unwrap-ok (text->commit-checks (as-str (str "[{\"name\":\"check\",\"status\":\"completed\",\"conclusion\":\""
+                                                          conclusion
+                                                          "\",\"started_at\":null}]"))))
+             0)))
+
+(deftest reads-the-name-the-start-and-the-outcome-of-a-run
+  (assert (= (clone (at (captured-checks "running") 1))
+             (assoc (a-commit-check)
+                    :run (assoc (a-check-run)
+                                :name (str "factory")
+                                :start (check-start/started (str "2026-12-22T05:13:45Z")))
+                    :outcome commit-outcome/running))))
+
+(deftest reads-a-run-without-a-start-as-not-started
+  (assert (= (:start (:run (only-check "success")))
+             check-start/not-started)))
+
+(deftest reads-each-conclusion
+  (assert (= (:outcome (only-check "success")) commit-outcome/passed))
+  (assert (= (:outcome (only-check "neutral")) commit-outcome/passed))
+  (assert (= (:outcome (only-check "skipped")) commit-outcome/skipped))
+  (assert (= (:outcome (only-check "failure")) commit-outcome/failed))
+  (assert (= (:outcome (only-check "timed_out"))
+             commit-outcome/failed))
+  (assert (= (:outcome (only-check "cancelled"))
+             commit-outcome/undecided))
+  (assert (= (:outcome (only-check "action_required"))
+             commit-outcome/undecided)))
+
+(deftest a-commit-whose-runs-all-passed-is-green
+  (assert (= (captured-verdict (ref kogworks-required) "passed")
+             commit-verdict/green)))
+
+(deftest a-commit-with-a-required-run-in-progress-is-pending
+  (assert (= (captured-verdict (ref kogworks-required) "running")
+             commit-verdict/pending)))
+
+(deftest a-commit-without-runs-is-pending
+  (assert (= (captured-verdict (ref knave-required) "none")
+             commit-verdict/pending)))
+
+(deftest a-commit-whose-required-runs-were-all-cancelled-has-no-verdict
+  (assert (= (captured-verdict (ref knave-required) "cancelled")
+             commit-verdict/no-verdict)))
+
+(deftest a-commit-with-one-required-run-cancelled-has-no-verdict
+  (assert (= (captured-verdict (ref kogworks-required)
+                               "partly-cancelled")
+             commit-verdict/no-verdict)))
+
+(deftest a-commit-whose-only-required-run-was-skipped-on-push-has-no-verdict
+  (assert (= (captured-verdict (ref knave-required) "skipped-on-push")
+             commit-verdict/no-verdict)))
+
+(deftest a-commit-whose-only-failure-is-an-unrequired-macos-run-is-green
+  (assert (= (captured-verdict (ref knave-required) "macos-failed")
+             commit-verdict/green)))
+
+(deftest a-commit-with-a-failed-required-run-is-red
+  (assert (= (captured-verdict (ref knave-required) "failed")
+             commit-verdict/red)))
+
+(deftest refuses-a-document-that-is-no-array
+  (assert (= (unwrap-err (text->commit-checks "{}"))
+             "the check runs are not an array")))
+
+(deftest refuses-a-run-without-a-status
+  (assert (= (unwrap-err (text->commit-checks "[{\"name\":\"check\"}]"))
+             "`[].status` is missing")))

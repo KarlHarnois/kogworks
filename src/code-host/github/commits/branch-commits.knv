@@ -1,0 +1,116 @@
+(module
+  "Reads the newest commits that a branch itself held, newest first, by following first parents through the commits that GitHub lists, because GitHub lists the commits of merged pull requests among them.")
+
+(use json/entry-texts with-entry-texts)
+
+(use json/fields field-error->message required-array
+                 required-text)
+
+(use json json json-array json-error->message json-text
+          parse-json)
+
+(export text->branch-commits)
+
+(def recent-commit-limit 20)
+
+(defstruct listed-commit
+  :sha string
+  :parents (vec string))
+
+(type text->branch-commits
+  (fn ((ref str))
+    (result (vec string) string)))
+
+(defn text->branch-commits (text)
+  (match (parse-json text)
+    ((ok document) (document-commits (ref document)))
+    ((err failure) (err (json-error->message failure)))))
+
+(type document-commits
+  (fn ((ref json))
+    (result (vec string) string)))
+
+(defn document-commits (document)
+  (match (json-array document)
+    ((some entries)
+     (map-ok (listed-commits (ref entries))
+       (fn (commits)
+         (first-parent-chain (ref commits)))))
+    (none (err (str "the commits are not an array")))))
+
+(type listed-commits
+  (fn ((ref (vec json)))
+    (result (vec listed-commit) string)))
+
+(defn listed-commits (entries)
+  (reduce entries (ok (vec))
+    (fn (collected entry)
+      (then-ok collected
+        (fn (commits) (with-commit commits entry))))))
+
+(type with-commit
+  (fn ((vec listed-commit) (ref json))
+    (result (vec listed-commit) string)))
+
+(defn with-commit (commits entry)
+  (let-try (sha (map-err (required-text entry "sha" "[].sha")
+                         field-error->message)
+            parents (map-err (required-array entry "parents" "[].parents")
+                             field-error->message)
+            parent-shas (with-entry-texts (vec) (ref parents) parent-sha))
+    (let (all commits)
+      (push! all (->listed-commit :sha sha :parents parent-shas))
+      (ok all))))
+
+(type parent-sha
+  (fn ((ref json)) (result string string)))
+
+(defn parent-sha (parent)
+  (ok-or (json-text parent)
+         (str "`[].parents[]` is not text")))
+
+(type first-parent-chain
+  (fn ((ref (vec listed-commit)))
+    (vec string)))
+
+(defn first-parent-chain (commits)
+  (match (get commits 0)
+    ((some newest) (chain-from commits (clone newest) (vec)))
+    (none (vec))))
+
+(type chain-from
+  (fn ((ref (vec listed-commit))
+       listed-commit
+       (vec string))
+    (vec string)))
+
+(defn chain-from (commits commit older)
+  (let (chain older)
+    (push! chain (clone (:sha commit)))
+    (match (next-in-chain commits (ref commit) (len chain))
+      ((some parent) (chain-from commits parent chain))
+      (none chain))))
+
+(type next-in-chain
+  (fn ((ref (vec listed-commit))
+       (ref listed-commit)
+       int)
+    (option listed-commit)))
+
+(defn next-in-chain (commits commit length)
+  (if (>= length recent-commit-limit)
+    none
+    (first-parent commits commit)))
+
+(type first-parent
+  (fn ((ref (vec listed-commit))
+       (ref listed-commit))
+    (option listed-commit)))
+
+(defn first-parent (commits commit)
+  (match (get (:parents commit) 0)
+    ((some sha)
+     (map-some (find commits
+                 (fn (listed) (= (:sha listed) sha)))
+               clone))
+    (none none)))

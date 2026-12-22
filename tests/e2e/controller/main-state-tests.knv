@@ -1,0 +1,106 @@
+(use support/factories/rmap-items ready-list->json)
+(use support/factories/rmap-next next-list->json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(def passed-commit
+  "a1a9820738d839441839ce5ac994171960ac676c")
+
+(def failed-commit
+  "a14c44660fd202a804dfdae581c448eaaa5885da")
+
+(defn setup-main (name)
+  (let (root (str "target/scratch/main-state-" name))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root)
+                            (assoc (default-settings (next-list->json (vec))
+                                                     (ready-list->json (vec)))
+                                   :stop-after 4
+                                   :required-checks (str "[\"check\",\"cargo (ubuntu-latest)\"]"))))
+    root))
+
+(type run-passes
+  (fn ((ref string))
+    (result string string)))
+
+(defn run-passes (root)
+  (map-ok (run-controller (as-str (str root "/bin"))
+                          (as-str (str root "/repo"))
+                          (vec (str "--poll") (str "0")))
+          (fn (output) (stderr-text (ref output)))))
+
+(defn list-commits (root read commits)
+  (unwrap-ok (write-text (as-str (str root "/commits-" read ".json"))
+                         commits)))
+
+(defn copy-check-runs (root commit fixture)
+  (unwrap-ok (write-text (as-str (str root "/check-runs-" commit ".json"))
+                         (as-str (unwrap-ok (read-text (as-str (str
+                                                                 "tests/fixtures/gh/main/check-runs-"
+                                                                 fixture
+                                                                 ".json"))))))))
+
+(type lines-with
+  (fn ((ref string) (ref str)) int))
+
+(defn lines-with (output text)
+  (len (collect (filter (lines (as-str output))
+                  (fn (line) (contains? line text))))))
+
+(deftest logs-main-once-for-each-state-it-changes-to
+  (let (root (setup-main "changes")
+        passed (str "{\"sha\":\"" passed-commit "\",\"parents\":[]}")
+        failed (str "{\"sha\":\"" failed-commit
+                    "\",\"parents\":[\"" passed-commit
+                    "\"]}"))
+    (copy-check-runs root passed-commit "passed")
+    (copy-check-runs root failed-commit "failed")
+    (list-commits root 1 (as-str (str "[" passed "]")))
+    (list-commits root 2 (as-str (str "[" passed "]")))
+    (list-commits root 3
+                  (as-str (str "[" failed "," passed "]")))
+    (let (output (unwrap-ok (run-passes (ref root))))
+      (assert (= (lines-with (ref output)
+                             "controller  main is green at a1a9820")
+                 1))
+      (assert (= (lines-with (ref output)
+                             "controller  main is red at a14c446")
+                 1)))))
+
+(deftest keeps-running-and-logs-once-when-main-cannot-be-read
+  (let (root (setup-main "unreadable"))
+    (unwrap-ok (write-text (as-str (str root "/commits-error"))
+                           (as-str (unwrap-ok (read-text "tests/fixtures/gh/server-502-error.txt")))))
+    (let (output (unwrap-ok (run-passes (ref root))))
+      (assert (= (lines-with (ref output) "cannot read the checks of main: ")
+                 1))
+      (assert (contains? output "poll limit")))))
+
+(deftest names-the-commits-when-their-list-is-unreadable
+  (let (root (setup-main "malformed-commits"))
+    (list-commits root 1 "not JSON")
+    (let (output (unwrap-ok (run-passes (ref root))))
+      (assert (= (lines-with
+                   (ref output)
+                   "cannot read the checks of main: invalid commits JSON: ")
+                 1)))))
+
+(deftest names-the-check-runs-when-those-of-a-commit-are-unreadable
+  (let (root (setup-main "malformed-check-runs"))
+    (list-commits root 1
+                  (as-str (str "[{\"sha\":\"" passed-commit
+                               "\",\"parents\":[]}]")))
+    (unwrap-ok (write-text (as-str
+                             (str root "/check-runs-" passed-commit ".json"))
+                           "not JSON"))
+    (let (output (unwrap-ok (run-passes (ref root))))
+      (assert (= (lines-with
+                   (ref output)
+                   "cannot read the checks of main: invalid check runs JSON: ")
+                 1)))))
