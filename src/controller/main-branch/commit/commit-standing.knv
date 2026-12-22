@@ -1,0 +1,114 @@
+(module
+  "Reports how a commit of main stands: red, red before but not passed yet, passed, or open, with its required checks that passed, that fail for good and that have no result.")
+
+(use code-host/ci-run ci-run)
+(use code-host/commit-check commit-check)
+
+(use code-host/commit-verdict commit-verdict
+                              commit-verdict-of)
+
+(use code-host/commits/check-names names-where)
+
+(use controller/main-branch/commit/check-results every-check-passed?
+                                                 passed-names
+                                                 reported-checks
+                                                 unanswered-names)
+
+(use controller/main-branch/commit/red-past failing-names
+                                            red-past
+                                            red-past-of)
+
+(use controller/main-branch/commit/commit-pass commit-pass)
+
+(use controller/main-branch/commit/verdict-reading open-commit
+                                                   verdict-reading
+                                                   verdict-reading-of)
+
+(use controller/main-branch/main-finding due-rerun)
+
+(export ->commit-report commit-report commit-report-of
+        commit-standing still-unanswered)
+
+(defstruct commit-report
+  :standing commit-standing
+  :passed (vec string)
+  :failing (vec string)
+  :unanswered (vec string))
+
+(defenum commit-standing
+  (red (vec string))
+  (half-recovered (vec string) (option due-rerun))
+  (passed commit-pass)
+  (open open-commit))
+
+(type commit-report-of
+  (fn ((ref (vec string))
+       (ref (vec commit-check))
+       (ref (vec ci-run))
+       (ref string))
+    commit-report))
+
+(defn commit-report-of (required checks runs commit)
+  (let (reported (reported-checks required checks))
+    (->commit-report :standing (commit-standing-of required checks runs commit)
+                     :passed (passed-names required (ref reported) runs)
+                     :failing (failing-names required checks runs)
+                     :unanswered (unanswered-names required (ref reported)))))
+
+(type still-unanswered
+  (fn ((ref (vec string)) (ref commit-report))
+    (vec string)))
+
+(defn still-unanswered (names older)
+  (names-where names
+    (fn (name)
+      (not (or (contains? (:passed older) (clone name))
+               (contains? (:failing older) (clone name)))))))
+
+(type commit-standing-of
+  (fn ((ref (vec string))
+       (ref (vec commit-check))
+       (ref (vec ci-run))
+       (ref string))
+    commit-standing))
+
+(defn commit-standing-of (required checks runs commit)
+  (let (verdict (commit-verdict-of required checks)
+        reading (verdict-reading-of (clone verdict) runs commit)
+        reported (reported-checks required checks)
+        all-passed (every-check-passed? (ref reported) runs)
+        complete (empty? (unanswered-names required (ref reported))))
+    (match (red-past-of required checks runs)
+      ((standing names) (commit-standing/red names))
+      ((recovered names)
+       (if (and all-passed complete)
+         (commit-standing/passed (commit-pass/recovered names))
+         (commit-standing/half-recovered names (rerun-in reading))))
+      (clean (if all-passed
+               (commit-standing/passed (pass-by verdict))
+               (reading-standing reading))))))
+
+(type rerun-in
+  (fn (verdict-reading) (option due-rerun)))
+
+(defn rerun-in (reading)
+  (match reading
+    ((open (rerun-due rerun)) (some rerun))
+    (_ none)))
+
+(type pass-by (fn (commit-verdict) commit-pass))
+
+(defn pass-by (verdict)
+  (match verdict
+    ((recovered _) commit-pass/flaked)
+    ((inconclusive-rerun _) commit-pass/flaked)
+    (rerunning commit-pass/flaked)
+    (_ commit-pass/clean)))
+
+(type reading-standing
+  (fn (verdict-reading) commit-standing))
+
+(defn reading-standing (reading)
+  (match reading
+    ((passed pass) (commit-standing/passed pass))
+    ((open commit) (commit-standing/open commit))))

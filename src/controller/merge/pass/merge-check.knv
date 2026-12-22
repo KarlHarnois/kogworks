@@ -1,10 +1,12 @@
 (module
-  "Checks every merging build of the listed items once per pass, merges each ready pull request and closes each merged item.")
+  "Checks every merging build of the listed items once per pass, merges each ready pull request and closes each merged item. While main is red or recovered, no merge updates the other builds.")
 
 (use controller/worker/hand-back-route hand-back-route)
 (use controller/failure/failure controller-error)
 (use controller/item/listed-item listed-item)
 (use controller/item/list/merge-watch merging-ids skip-ids)
+(use controller/main-branch/main-guard main-guard)
+(use controller/merge/merge-step merge-budget)
 
 (use controller/merge/pass/build-turn ->merge-turn
                                       item-check merge-turn)
@@ -39,16 +41,18 @@
        (ref hand-back-route)
        (ref code-host)
        (ref (vec listed-item))
-       int)
+       int
+       (ref main-guard))
     (result merge-pass merge-stop)))
 
-(defn check-merges (rmap repo route host items stall)
+(defn check-merges (rmap repo route host items stall guard)
   (let (tally (check-merging-ids rmap repo route host
                                  (merging-ids items)
-                                 stall))
-    (finished-pass (skip-ids items)
-                   (ref tally)
-                   (refresh-after-merge rmap repo route host items tally))))
+                                 stall guard))
+    (finished-pass
+      (skip-ids items)
+      (ref tally)
+      (refresh-after-merge rmap repo route host items tally guard))))
 
 (type refresh-after-merge
   (fn ((ref rmap-access)
@@ -56,11 +60,13 @@
        (ref hand-back-route)
        (ref code-host)
        (ref (vec listed-item))
-       (ref merge-tally))
+       (ref merge-tally)
+       (ref main-guard))
     (vec (revived refresh-outcome))))
 
-(defn refresh-after-merge (rmap repo route host items tally)
-  (if (empty? (:merged tally))
+(defn refresh-after-merge (rmap repo route host items tally guard)
+  (if (or (empty? (:merged tally))
+          (not= guard main-guard/clear))
     (vec)
     (refresh-builds rmap repo route host
                     (refresh-candidate-ids items (settled-ids tally)))))
@@ -71,16 +77,29 @@
        (ref hand-back-route)
        (ref code-host)
        (ref (vec string))
-       int)
+       int
+       (ref main-guard))
     merge-tally))
 
-(defn check-merging-ids (rmap repo route host ids stall)
+(defn check-merging-ids (rmap repo route host ids stall guard)
   (reduce ids (empty-tally)
     (fn (tally item)
-      (let (checked (check-merging-item
-                      rmap repo route host item
-                      (->merge-turn :budget (:budget tally) :stall stall)))
+      (let (checked (check-merging-item rmap repo route host
+                                        item
+                                        (->merge-turn
+                                          :budget (:budget tally)
+                                          :update-budget (update-budget-of (ref tally))
+                                          :stall stall
+                                          :guard (clone guard)
+                                          :merging (clone ids))))
         (with-checked tally item checked)))))
+
+(type update-budget-of
+  (fn ((ref merge-tally)) merge-budget))
+
+(defn update-budget-of (tally)
+  (if (empty? (:updated tally))
+    merge-budget/available merge-budget/spent))
 
 (type check-merging-item
   (fn ((ref rmap-access)

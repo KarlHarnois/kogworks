@@ -1,0 +1,95 @@
+(use code-host/commits/containment containment)
+(use code-host/pr-check check-result pr-check)
+
+(use code-host/pull-request-view base-sync host-gate
+                                 pull-request-view)
+
+(use controller/merge/hold/merge-hold merge-hold)
+
+(use controller/merge/hold/merge-start merge-start
+                                       merge-start-of)
+
+(use support/factories/check-runs a-check-run)
+(use support/factories/pr-checks a-pr-check)
+(use support/factories/pull-request-views a-pull-request-view)
+(use support/factories/recoveries a-recovery)
+
+(type start-of
+  (fn (pull-request-view merge-hold) merge-start))
+
+(defn start-of (view hold)
+  (merge-start-of (ref view) (ref hold)))
+
+(defn ready-view ()
+  (view-of base-sync/current host-gate/open (vec)))
+
+(defn failing-view ()
+  (view-of base-sync/current host-gate/held
+           (vec (check-of check-result/failed))))
+
+(defn view-of (sync gate checks)
+  (assoc (a-pull-request-view)
+         :base-sync sync
+         :host-gate gate
+         :checks checks))
+
+(type check-of (fn (check-result) pr-check))
+
+(defn check-of (result)
+  (assoc (a-pr-check)
+         :run (assoc (a-check-run) :name (str "check"))
+         :result result))
+
+(defn red-main (failed found)
+  (merge-hold/main-red (vec (str failed)) found))
+
+(defn update-due ()
+  (merge-hold/update-due (assoc (a-recovery)
+                                :failed-checks (vec (str "check")))))
+
+(deftest starts-every-unfailed-build-without-a-hold
+  (assert (= (start-of (ready-view) merge-hold/free)
+             merge-start/move-to-merging))
+  (assert (= (start-of (view-of base-sync/behind host-gate/held (vec))
+                       merge-hold/free)
+             merge-start/move-to-merging)))
+
+(deftest starts-while-main-is-red-only-a-ready-head-that-contains-main
+  (assert (= (start-of (ready-view)
+                       (red-main "check" containment/contained))
+             merge-start/move-to-merging))
+  (assert (= (start-of (ready-view)
+                       (red-main "check" containment/missing))
+             merge-start/hold)))
+
+(deftest holds-every-build-while-the-history-of-main-is-unread
+  (assert (= (start-of (ready-view) merge-hold/main-unread)
+             merge-start/hold))
+  (assert (= (start-of (failing-view) merge-hold/main-unread)
+             merge-start/hold)))
+
+(deftest holds-while-main-is-red-a-build-whose-checks-still-run
+  (assert (= (start-of (view-of base-sync/current
+                                host-gate/held
+                                (vec (check-of check-result/running)))
+                       (red-main "check" containment/contained))
+             merge-start/hold)))
+
+(deftest holds-a-build-that-fails-only-what-main-fails
+  (assert (= (start-of (failing-view)
+                       (red-main "check" containment/missing))
+             merge-start/hold)))
+
+(deftest sends-back-a-build-with-a-failure-of-its-own
+  (assert (= (start-of (failing-view)
+                       (red-main "factory" containment/contained))
+             (merge-start/send-checks-back (vec (str "check"))))))
+
+(deftest queues-a-build-that-failed-with-main-once-main-recovered
+  (assert (= (start-of (failing-view) (update-due))
+             merge-start/move-to-merging)))
+
+(deftest resolves-a-conflict-under-every-hold
+  (assert (= (start-of (view-of base-sync/conflicting host-gate/held (vec))
+                       (red-main "check" containment/missing))
+             merge-start/resolve-conflict)))

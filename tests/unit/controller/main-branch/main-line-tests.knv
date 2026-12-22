@@ -1,0 +1,176 @@
+(use controller/main-branch/main-state main-verdict)
+(use support/factories/main-histories a-main-history)
+(use support/factories/main-states a-main-state)
+(use support/factories/recoveries a-recovery)
+
+(use controller/main-branch/main-line history-failure-text
+                                      history-line-text
+                                      read-line-text)
+
+(use controller/main-branch/main-watch after-read main-read
+                                       unread-main)
+
+(use controller/main-branch/history/watched-history with-unreadable-history)
+
+(defn green-read ()
+  (settled-at main-verdict/green
+              "a1a9820738d839441839ce5ac994171960ac676c"))
+
+(defn later-green-read ()
+  (settled-at main-verdict/green
+              "55c796efc24f682a979c35d4e7439a29b77b4931"))
+
+(defn red-read ()
+  (settled-at (main-verdict/red (vec (str "check")))
+              "a14c44660fd202a804dfdae581c448eaaa5885da"))
+
+(type settled-at
+  (fn (main-verdict (ref str)) main-read))
+
+(defn settled-at (verdict head)
+  (main-read/settled (assoc (a-main-state) :verdict verdict :head (str head))))
+
+(defn failed-read ()
+  (main-read/failed (str "HTTP 502")))
+
+(type line-after
+  (fn ((ref (vec main-read)) (ref main-read))
+    (option string)))
+
+(defn line-after (earlier read)
+  (read-line-text (ref (reduce earlier (unread-main)
+                         (fn (watch seen)
+                           (after-read (ref watch) seen))))
+                  read))
+
+(defn flaked-read ()
+  (main-read/flaked (str "a14c44660fd202a804dfdae581c448eaaa5885da")))
+
+(defn rerun-read ()
+  (main-read/rerun-started (str "a14c44660fd202a804dfdae581c448eaaa5885da")))
+
+(defn blocked-read ()
+  (main-read/rerun-failed (str "HTTP 403")))
+
+(deftest logs-the-first-state-with-its-short-sha
+  (assert (= (line-after (ref (vec))
+                         (ref (green-read)))
+             (some (str "main is green at a1a9820")))))
+
+(deftest logs-a-change-of-the-verdict
+  (assert (= (line-after (ref (vec (green-read)))
+                         (ref (red-read)))
+             (some (str "main is red at a14c446"))))
+  (assert (= (line-after (ref (vec (red-read)))
+                         (ref (green-read)))
+             (some (str "main is green at a1a9820")))))
+
+(deftest logs-nothing-when-a-newer-commit-has-the-same-verdict
+  (assert (none? (line-after (ref (vec (green-read)))
+                             (ref (later-green-read))))))
+
+(deftest keeps-the-last-verdict-through-an-unsettled-read
+  (assert (none? (line-after (ref (vec))
+                             (ref main-read/unsettled))))
+  (assert (none? (line-after (ref (vec (green-read) main-read/unsettled))
+                             (ref (green-read))))))
+
+(deftest logs-the-first-of-several-failed-reads
+  (assert (= (line-after (ref (vec))
+                         (ref (failed-read)))
+             (some (str "cannot read the checks of main: HTTP 502"))))
+  (assert (none? (line-after (ref (vec (failed-read)))
+                             (ref (failed-read))))))
+
+(deftest logs-a-failed-read-again-after-a-read-that-worked
+  (assert (some? (line-after (ref (vec (failed-read) main-read/unsettled))
+                             (ref (failed-read))))))
+
+(deftest keeps-the-last-verdict-through-a-failed-read
+  (assert (none? (line-after (ref (vec (green-read) (failed-read)))
+                             (ref (green-read)))))
+  (assert (some? (line-after (ref (vec (green-read) (failed-read)))
+                             (ref (red-read))))))
+
+(deftest logs-nothing-for-an-interrupted-read
+  (assert (none? (line-after (ref (vec))
+                             (ref main-read/interrupted)))))
+
+(deftest keeps-main-unreadable-through-an-interrupted-read
+  (assert (none? (line-after (ref (vec (failed-read) main-read/interrupted))
+                             (ref (failed-read))))))
+
+(deftest logs-a-rerun-and-keeps-the-last-verdict
+  (assert (= (line-after (ref (vec (green-read)))
+                         (ref (rerun-read)))
+             (some (str "main failed at a14c446, so its failed checks run again"))))
+  (assert (none? (line-after (ref (vec (green-read) (rerun-read)))
+                             (ref (green-read))))))
+
+(deftest logs-a-flake-once-for-each-commit
+  (assert (= (line-after (ref (vec (green-read) (rerun-read)))
+                         (ref (flaked-read)))
+             (some (str "main is green at a14c446 after a rerun, so its first failure was a flake"))))
+  (assert (none? (line-after (ref (vec (flaked-read)))
+                             (ref (flaked-read))))))
+
+(deftest counts-a-flake-as-green
+  (assert (none? (line-after (ref (vec (flaked-read)))
+                             (ref (later-green-read))))))
+
+(deftest logs-green-again-when-a-known-flake-follows-a-red-commit
+  (assert (= (line-after (ref (vec (flaked-read) (red-read)))
+                         (ref (flaked-read)))
+             (some (str "main is green at a14c446")))))
+
+(deftest logs-the-first-of-several-failed-reruns
+  (assert (= (line-after (ref (vec))
+                         (ref (blocked-read)))
+             (some (str "cannot rerun the failed checks of main: HTTP 403"))))
+  (assert (none? (line-after (ref (vec (blocked-read)))
+                             (ref (blocked-read))))))
+
+(deftest logs-nothing-when-a-newer-red-commit-fails-other-checks
+  (assert (none? (line-after (ref (vec (red-read)))
+                             (ref (settled-at (main-verdict/red (vec (str "factory")))
+                                              "b14c44660fd202a804dfdae581c448eaaa5885da"))))))
+
+(deftest logs-the-red-state-that-the-history-recalls
+  (let (state (assoc (a-main-state)
+                     :verdict (main-verdict/red (vec (str "check")))
+                     :head (str "a14c44660fd202a804dfdae581c448eaaa5885da")))
+    (assert (= (history-line-text (ref (unread-main))
+                                  (ref (assoc (a-main-history)
+                                              :newest (some state))))
+               (some (str "main is red at a14c446"))))))
+
+(deftest logs-nothing-when-the-history-recalls-the-known-color
+  (let (state (assoc (a-main-state) :verdict main-verdict/green)
+        watch (after-read (ref (unread-main))
+                          (ref (later-green-read))))
+    (assert (none? (history-line-text (ref watch)
+                                      (ref (assoc (a-main-history)
+                                                  :newest (some state))))))))
+
+(deftest logs-nothing-for-a-history-without-a-settled-commit
+  (assert (none? (history-line-text (ref (unread-main))
+                                    (ref (assoc (a-main-history)
+                                                :newest none))))))
+
+(deftest logs-the-first-of-several-failed-history-reads
+  (let (watch (after-read (ref (unread-main))
+                          (ref (green-read)))
+        reason (str "HTTP 502"))
+    (assert (= (history-failure-text (ref watch) (ref reason))
+               (some (str "cannot read the recent commits of main: HTTP 502"))))
+    (assert (none? (history-failure-text (ref (with-unreadable-history (ref watch)))
+                                         (ref reason))))))
+
+(deftest logs-the-recovery-of-a-red-commit-once-and-not-as-a-flake
+  (let (recovered (main-read/recovered (assoc (a-recovery)
+                                              :commit (str "a14c44660fd202a804dfdae581c448eaaa5885da"))))
+    (assert (= (line-after (ref (vec (red-read)))
+                           (ref recovered))
+               (some (str "main is green at a14c446 after a rerun"))))
+    (assert (none? (line-after (ref (vec (red-read) (clone recovered)))
+                               (ref recovered))))))

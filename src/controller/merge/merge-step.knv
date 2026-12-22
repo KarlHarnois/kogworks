@@ -1,5 +1,7 @@
 (module
-  "Chooses the next step of a merging build from its approved head, its pull request view and the pass's merge budget.")
+  "Chooses the next step of a merging build from its approved head, its pull request view, the pass's merge budget and the hold of main.")
+
+(use code-host/commits/containment containment)
 
 (use code-host/merge-readiness merge-readiness
                                merge-readiness-of)
@@ -7,7 +9,12 @@
 (use code-host/pull-request-view pull-request-state
                                  pull-request-view)
 
+(use controller/main-branch/main-recovery recovery)
 (use controller/merge/check/merge-target-record merge-target)
+
+(use controller/merge/hold/merge-hold merge-hold
+                                      own-failures)
+
 (use controller/outage/outage-failure outage-before-change?)
 
 (export budget-after-failure merge-budget merge-step
@@ -25,34 +32,78 @@
   (send-checks-back (vec string))
   merge
   update-branch
+  (update-when-next recovery)
   warn-no-checks
   wait)
 
 (type merge-step-of
-  (fn ((ref merge-target) (ref pull-request-view) merge-budget)
+  (fn ((ref merge-target)
+       (ref pull-request-view)
+       merge-budget
+       (ref merge-hold))
     merge-step))
 
-(defn merge-step-of (target view budget)
+(defn merge-step-of (target view budget hold)
   (if (= (:head view) (:head target))
-    (pull-request-step view budget)
+    (pull-request-step view budget hold)
     merge-step/record-head))
 
 (defn budget-after-failure (budget failure)
   (if (outage-before-change? failure)
     budget merge-budget/spent))
 
-(defn pull-request-step (view budget)
+(defn pull-request-step (view budget hold)
   (match (:state view)
     (merged merge-step/close)
     (closed merge-step/fail-closed)
-    (open (open-step view budget))))
+    (open (open-step view budget hold))))
 
-(defn open-step (view budget)
+(defn open-step (view budget hold)
   (match (merge-readiness-of view)
     (conflicting merge-step/resolve-conflict)
-    ((checks-failed names) (merge-step/send-checks-back names))
+    ((checks-failed names)
+     (failed-step hold (own-failures hold (ref names))))
+    (readiness (mergeable-step view budget hold readiness))))
+
+(type failed-step
+  (fn ((ref merge-hold) (vec string))
+    merge-step))
+
+(defn failed-step (hold names)
+  (if (empty? names)
+    (excused-step hold)
+    (merge-step/send-checks-back names)))
+
+(type excused-step
+  (fn ((ref merge-hold)) merge-step))
+
+(defn excused-step (hold)
+  (match hold
+    ((update-due recovery)
+     (merge-step/update-when-next (clone recovery)))
+    ((main-red _ _) merge-step/wait)
+    (main-unread merge-step/wait)
+    (free merge-step/wait)))
+
+(defn mergeable-step (view budget hold readiness)
+  (match hold
+    (free (free-step view budget readiness))
+    (main-unread merge-step/wait)
+    ((main-red _ found) (red-step view budget readiness found))
+    ((update-due recovery)
+     (merge-step/update-when-next (clone recovery)))))
+
+(defn free-step (view budget readiness)
+  (match readiness
     (behind merge-step/update-branch)
     (ready (budget-step budget))
+    (_ (held-step view))))
+
+(defn red-step (view budget readiness found)
+  (match (pair readiness found)
+    ((pair ready contained) (budget-step budget))
+    ((pair ready missing) merge-step/wait)
+    ((pair behind _) merge-step/wait)
     (_ (held-step view))))
 
 (defn held-step (view)

@@ -1,0 +1,102 @@
+(use controller/main-branch/commit/commit-standing commit-report
+                                                   commit-standing)
+
+(use controller/main-branch/commit/commit-pass commit-pass)
+(use controller/main-branch/walk/walk-step walk-step)
+(use support/factories/commit-reports a-commit-report)
+(use support/factories/main-states a-main-state)
+
+(use controller/main-branch/history/history-walk history-at-end
+                                                 history-step-of)
+
+(use controller/main-branch/history/main-history main-history)
+(use controller/main-branch/main-recovery known-recovery)
+(use controller/main-branch/main-state main-verdict)
+
+(use controller/main-branch/walk/main-walk main-walk
+                                           new-walk
+                                           walk-past)
+
+(use support/factories/main-histories a-main-history)
+(use support/factories/recoveries a-recovery)
+
+(defn red-in-check ()
+  (assoc (a-commit-report)
+         :standing (commit-standing/red (vec (str "check")))
+         :passed (vec)
+         :failing (vec (str "check"))
+         :unanswered (vec (str "factory"))))
+
+(defn red-in-factory ()
+  (assoc (a-commit-report)
+         :standing (commit-standing/red (vec (str "factory")))
+         :passed (vec (str "check"))
+         :failing (vec (str "factory"))))
+
+(defn green-in-part ()
+  (assoc (a-commit-report)
+         :passed (vec (str "check"))
+         :unanswered (vec (str "factory"))))
+
+(type past (fn (commit-report) main-walk))
+
+(defn past (report)
+  (walk-past (new-walk)
+             (ref report)
+             (ref (str "newer"))))
+
+(type known-from
+  (fn (main-walk commit-report) (option main-history)))
+
+(defn known-from (walk report)
+  (match (history-step-of walk
+                          (ref report)
+                          (ref (str "older")))
+    ((done history) (some history))
+    ((read-older _) none)))
+
+(defn red-history (commit names)
+  (assoc (a-main-history)
+         :newest (some (assoc (a-main-state)
+                              :verdict (main-verdict/red names)
+                              :head (str commit)))
+         :recovery known-recovery/absent))
+
+(defn green-history (recovery)
+  (assoc (a-main-history)
+         :newest (some (assoc (a-main-state) :head (str "newer")))
+         :recovery recovery))
+
+(deftest reads-past-a-green-commit-to-find-the-last-red-one
+  (assert (= (known-from (new-walk) (a-commit-report))
+             none))
+  (assert (= (history-at-end (past (a-commit-report)))
+             (green-history known-recovery/absent))))
+
+(deftest recovers-at-the-green-commit-above-the-last-red-one
+  (assert (= (known-from (past (a-commit-report))
+                         (red-in-factory))
+             (some (green-history (known-recovery/found
+                                    (assoc (a-recovery)
+                                           :commit (str "newer")
+                                           :failed-checks (vec (str "factory")))))))))
+
+(deftest knows-a-commit-that-recovered-itself
+  (let (recovery (assoc (a-recovery) :commit (str "older")))
+    (assert (= (known-from (past (a-commit-report))
+                           (assoc (a-commit-report)
+                                  :standing (commit-standing/passed (commit-pass/recovered
+                                                                      (clone (:failed-checks
+                                                                               recovery))))))
+               (some (green-history (known-recovery/found recovery)))))))
+
+(deftest stays-red-when-the-green-commit-does-not-report-the-failed-check
+  (assert (= (known-from (past (green-in-part))
+                         (red-in-factory))
+             (some (red-history "older" (vec (str "factory")))))))
+
+(deftest adds-the-checks-of-the-older-red-commit
+  (assert (= (known-from (past (red-in-check))
+                         (red-in-factory))
+             (some (red-history "newer"
+                                (vec (str "check") (str "factory")))))))

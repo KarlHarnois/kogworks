@@ -1,0 +1,101 @@
+(use controller/main-branch/commit/commit-standing commit-report
+                                                   commit-standing)
+
+(use controller/main-branch/commit/verdict-reading open-commit)
+(use controller/main-branch/walk/walk-step walk-step)
+(use controller/main-branch/main-finding main-finding)
+(use support/factories/commit-reports a-commit-report)
+(use support/factories/main-states a-main-state)
+(use controller/main-branch/main-state main-verdict)
+
+(use controller/main-branch/walk/main-walk main-walk
+                                           new-walk
+                                           walk-past)
+
+(use controller/main-branch/walk/newest-step finding-at-end
+                                             newest-step-of)
+
+(use support/factories/due-reruns a-due-rerun)
+
+(defn red-in-check ()
+  (assoc (a-commit-report)
+         :standing (commit-standing/red (vec (str "check")))
+         :passed (vec)
+         :failing (vec (str "check"))
+         :unanswered (vec (str "factory"))))
+
+(defn red-in-factory ()
+  (assoc (a-commit-report)
+         :standing (commit-standing/red (vec (str "factory")))
+         :passed (vec (str "check"))
+         :failing (vec (str "factory"))))
+
+(defn green-in-part ()
+  (assoc (a-commit-report)
+         :passed (vec (str "check"))
+         :unanswered (vec (str "factory"))))
+
+(type past (fn (commit-report) main-walk))
+
+(defn past (report)
+  (walk-past (new-walk)
+             (ref report)
+             (ref (str "newer"))))
+
+(type found-by
+  (fn (main-walk commit-report) (option main-finding)))
+
+(defn found-by (walk report)
+  (match (newest-step-of walk
+                         (ref report)
+                         (ref (str "older")))
+    ((done finding) (some finding))
+    ((read-older _) none)))
+
+(type standing-as (fn (commit-standing) commit-report))
+
+(defn standing-as (standing)
+  (assoc (a-commit-report) :standing standing :passed (vec)))
+
+(defn red-at (commit names)
+  (main-finding/settled (assoc (a-main-state)
+                               :verdict (main-verdict/red names)
+                               :head (str commit))))
+
+(defn green-at-commit (commit)
+  (main-finding/settled (assoc (a-main-state) :head (str commit))))
+
+(deftest reads-past-a-commit-that-settles-nothing
+  (assert (= (found-by (new-walk)
+                       (standing-as (commit-standing/open
+                                      open-commit/unsettled)))
+             none)))
+
+(deftest finds-main-green-when-every-check-has-a-result
+  (assert (= (found-by (new-walk) (a-commit-report))
+             (some (green-at-commit "older")))))
+
+(deftest reads-older-commits-for-a-check-that-a-green-commit-does-not-report
+  (assert (= (found-by (new-walk) (green-in-part))
+             none))
+  (assert (= (found-by (past (green-in-part))
+                       (red-in-factory))
+             (some (red-at "older" (vec (str "factory"))))))
+  (assert (= (finding-at-end (past (green-in-part)))
+             (green-at-commit "newer"))))
+
+(deftest stays-red-at-the-newer-commit-whatever-the-older-one-shows
+  (assert (= (found-by (past (red-in-check))
+                       (red-in-factory))
+             (some (red-at "newer"
+                           (vec (str "check") (str "factory"))))))
+  (assert (= (finding-at-end (past (red-in-check)))
+             (red-at "newer" (vec (str "check"))))))
+
+(deftest reruns-the-first-failure-of-a-half-recovered-commit
+  (let (due (a-due-rerun))
+    (assert (= (found-by (new-walk)
+                         (standing-as (commit-standing/half-recovered (vec (str "check"))
+                                                                      (some (clone
+                                                                              due)))))
+               (some (main-finding/rerun-due due))))))

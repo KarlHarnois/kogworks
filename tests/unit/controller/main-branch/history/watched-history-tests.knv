@@ -1,0 +1,103 @@
+(use controller/main-branch/main-recovery known-recovery)
+(use controller/main-branch/main-state main-verdict)
+(use support/factories/main-histories a-main-history)
+(use support/factories/main-states a-main-state)
+(use support/factories/recoveries a-recovery)
+
+(use controller/main-branch/main-watch after-read main-read
+                                       main-reading
+                                       main-watch
+                                       unread-main)
+
+(use controller/main-branch/history/watched-history history-missing?
+                                                    with-history
+                                                    with-recovery-over
+                                                    with-unreadable-history)
+
+(defn green-read () (settled-at main-verdict/green "green"))
+
+(defn red-read ()
+  (settled-at (main-verdict/red (vec (str "factory")))
+              "red"))
+
+(type settled-at
+  (fn (main-verdict (ref str)) main-read))
+
+(defn settled-at (verdict head)
+  (main-read/settled (assoc (a-main-state) :verdict verdict :head (str head))))
+
+(type watch-after
+  (fn ((ref (vec main-read))) main-watch))
+
+(defn watch-after (reads)
+  (reduce reads (unread-main)
+    (fn (watch read)
+      (after-read (ref watch) read))))
+
+(type recalled-as
+  (fn (main-watch known-recovery) main-watch))
+
+(defn recalled-as (watch recovery)
+  (with-history (ref watch)
+                (ref (assoc (a-main-history) :recovery recovery))))
+
+(deftest misses-the-history-again-after-it-could-not-be-read
+  (assert (history-missing? (ref (with-unreadable-history (ref (watch-after
+                                                                 (ref (vec (green-read))))))))))
+
+(deftest misses-the-history-until-it-is-read-or-main-is-red
+  (assert (history-missing? (ref (watch-after (ref (vec
+                                                     main-read/unsettled))))))
+  (assert (history-missing? (ref (watch-after (ref (vec (green-read)))))))
+  (assert (not (history-missing? (ref (watch-after (ref (vec (red-read)))))))))
+
+(deftest reads-no-history-while-main-cannot-be-read
+  (assert (not (history-missing? (ref (watch-after (ref (vec (main-read/failed
+                                                               (str "HTTP 502"))))))))))
+
+(deftest recalls-a-red-main-under-a-failure-that-runs-again
+  (let (watch (watch-after (ref (vec (main-read/rerun-failed (str
+                                                               "HTTP 502")))))
+        state (assoc (a-main-state)
+                     :verdict (main-verdict/red (vec (str "factory"))))
+        recalled (with-history (ref watch)
+                               (ref (assoc (a-main-history)
+                                           :newest (some state)
+                                           :recovery known-recovery/absent))))
+    (assert (= (:verdict recalled)
+               (some (main-verdict/red (vec (str "factory"))))))
+    (assert (= (:recovery recalled) known-recovery/absent))
+    (assert (= (:reading recalled) main-reading/rerun-blocked))))
+
+(deftest takes-the-recovery-of-a-red-commit-from-its-read
+  (let (watch (watch-after (ref (vec (red-read)
+                                     (main-read/recovered (a-recovery))))))
+    (assert (= (:verdict watch) (some main-verdict/green)))
+    (assert (= (:recovery watch)
+               (known-recovery/found (a-recovery))))
+    (assert (not (history-missing? (ref watch))))))
+
+(deftest reads-the-history-again-when-a-first-failure-is-rerun
+  (let (green (recalled-as (watch-after (ref (vec (green-read))))
+                           known-recovery/absent)
+        rerun (after-read (ref green)
+                          (ref (main-read/rerun-started (str "failed"))))
+        blocked (recalled-as (after-read (ref green)
+                                         (ref (main-read/rerun-failed (str "HTTP 404"))))
+                             known-recovery/absent)
+        still-blocked (after-read (ref blocked)
+                                  (ref (main-read/rerun-failed (str
+                                                                 "HTTP 404")))))
+    (assert (history-missing? (ref rerun)))
+    (assert (not (history-missing? (ref still-blocked))))))
+
+(deftest forgets-a-recovery-that-is-over-until-main-is-red-again
+  (let (over (with-recovery-over (ref (watch-after (ref (vec (main-read/recovered
+                                                               (a-recovery)))))))
+        later (after-read (ref over)
+                          (ref (green-read))))
+    (assert (= (:recovery later) known-recovery/absent))
+    (assert (not (history-missing? (ref later))))
+    (assert (history-missing? (ref (after-read (ref (after-read (ref later)
+                                                                (ref (red-read))))
+                                               (ref (green-read))))))))

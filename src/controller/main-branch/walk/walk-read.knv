@@ -1,0 +1,103 @@
+(module
+  "Reads the recent commits of main from the newest to the oldest until a step function is done, and reads none when no check is required.")
+
+(use code-host/ci-run ci-run)
+(use code-host/code-host code-host read-required-checks)
+(use code-host/commit-check commit-check)
+
+(use code-host/commits/commit-reads read-commit-checks
+                                    read-commit-runs
+                                    read-recent-commits)
+
+(use controller/main-branch/base-branch base-branch)
+(use controller/main-branch/commit/check-results any-failure?)
+
+(use controller/main-branch/commit/commit-standing commit-report
+                                                   commit-report-of)
+
+(use controller/main-branch/walk/main-walk new-walk)
+(use controller/main-branch/walk/walk-step walk-step)
+(use controller/outage/host-failure host-failure)
+
+(export read-walk)
+
+(defstruct recent-main
+  :commits (vec string)
+  :required (vec string))
+
+(defn read-walk (host repo step at-end)
+  (let-try (main (read-recent-main host repo))
+    (if (nothing-required? (ref main))
+      (ok (at-end (new-walk)))
+      (walk-from host repo (ref main) step at-end))))
+
+(type nothing-required?
+  (fn ((ref recent-main)) bool))
+
+(defn nothing-required? (main)
+  (empty? (:required main)))
+
+(type read-recent-main
+  (fn ((ref code-host) (ref str))
+    (result recent-main host-failure)))
+
+(defn read-recent-main (host repo)
+  (let-try (commits (read-recent-commits host repo (ref (str base-branch)))
+            required (if (empty? commits)
+                       (ok (vec))
+                       (read-required-names host repo)))
+    (ok (->recent-main :commits commits :required required))))
+
+(type read-required-names
+  (fn ((ref code-host) (ref str))
+    (result (vec string) host-failure)))
+
+(defn read-required-names (host repo)
+  (map-ok (read-required-checks host repo (ref (str base-branch)))
+    (fn (required)
+      (clone (:names required)))))
+
+(defn walk-from (host repo main step at-end)
+  (loop (index 0
+         walk (new-walk))
+    (match (commit-at main index)
+      (none (ok (at-end walk)))
+      ((some commit)
+       (let-try (report (read-commit host repo main (ref commit)))
+         (match (step walk (ref report) (ref commit))
+           ((done found) (ok found))
+           ((read-older older) (recur (inc index) older))))))))
+
+(type commit-at
+  (fn ((ref recent-main) int)
+    (option string)))
+
+(defn commit-at (main index)
+  (map-some (get (:commits main) index)
+    (fn (commit) (clone commit))))
+
+(type read-commit
+  (fn ((ref code-host)
+       (ref str)
+       (ref recent-main)
+       (ref string))
+    (result commit-report host-failure)))
+
+(defn read-commit (host repo main commit)
+  (let (required (:required main))
+    (let-try (checks (read-commit-checks host repo commit)
+              runs (read-failure-runs host repo required (ref checks) commit))
+      (ok (commit-report-of required (ref checks) (ref runs) commit)))))
+
+(type read-failure-runs
+  (fn ((ref code-host)
+       (ref str)
+       (ref (vec string))
+       (ref (vec commit-check))
+       (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn read-failure-runs (host repo required checks commit)
+  (if (any-failure? required checks)
+    (read-commit-runs host repo commit)
+    (ok (vec))))

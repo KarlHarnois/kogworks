@@ -1,0 +1,515 @@
+(use code-host/check-start check-start)
+(use code-host/ci-run ci-run ci-run-progress)
+(use code-host/commit-check commit-check commit-outcome)
+(use code-host/required-checks required-checks)
+(use controller/main-branch/history/history-recall recall-history)
+(use controller/main-branch/main-finding main-finding)
+
+(use controller/main-branch/main-guard main-guard
+                                       main-guard-of)
+
+(use controller/main-branch/main-read read-main-finding)
+(use controller/main-branch/main-state main-verdict)
+
+(use controller/main-branch/main-watch after-read main-read
+                                       main-watch
+                                       unread-main)
+
+(use controller/outage/host-failure host-failure)
+(use support/factories/check-runs a-check-run)
+(use support/factories/ci-runs a-ci-run)
+(use support/factories/code-hosts a-code-host)
+(use support/factories/commit-checks a-commit-check)
+(use support/factories/required-checks a-required-checks)
+
+(def states
+  (vec "passed" "failed-once" "failed-for-good" "recovered"
+       "pending" "rerunning" "cancelled" "unreported"
+       "skipped"))
+
+(def pair-rows
+  (vec (vec "passed" "passed" "green")
+       (vec "passed" "failed-once" "rerun")
+       (vec "passed" "failed-for-good" "red")
+       (vec "passed" "recovered" "recovered")
+       (vec "passed" "pending" "open")
+       (vec "passed" "rerunning" "undecided")
+       (vec "passed" "cancelled" "open")
+       (vec "failed-once" "failed-once" "rerun")
+       (vec "failed-once" "failed-for-good" "red")
+       (vec "failed-once" "recovered" "red-rerun")
+       (vec "failed-once" "pending" "rerun")
+       (vec "failed-once" "rerunning" "rerun")
+       (vec "failed-once" "cancelled" "rerun")
+       (vec "failed-for-good" "failed-for-good" "red")
+       (vec "failed-for-good" "recovered" "red")
+       (vec "failed-for-good" "pending" "red")
+       (vec "failed-for-good" "rerunning" "red")
+       (vec "failed-for-good" "cancelled" "red")
+       (vec "recovered" "recovered" "recovered")
+       (vec "recovered" "pending" "red")
+       (vec "recovered" "rerunning" "red")
+       (vec "recovered" "cancelled" "red")
+       (vec "pending" "pending" "open")
+       (vec "pending" "rerunning" "undecided")
+       (vec "pending" "cancelled" "open")
+       (vec "rerunning" "rerunning" "undecided")
+       (vec "rerunning" "cancelled" "undecided")
+       (vec "cancelled" "cancelled" "open")
+       (vec "passed" "unreported" "green-in-part")
+       (vec "failed-once" "unreported" "rerun")
+       (vec "failed-for-good" "unreported" "red")
+       (vec "recovered" "unreported" "red")
+       (vec "pending" "unreported" "open")
+       (vec "rerunning" "unreported" "undecided")
+       (vec "cancelled" "unreported" "open")
+       (vec "unreported" "unreported" "open")
+       (vec "passed" "skipped" "green")
+       (vec "failed-once" "skipped" "rerun")
+       (vec "failed-for-good" "skipped" "red")
+       (vec "recovered" "skipped" "recovered")
+       (vec "pending" "skipped" "open")
+       (vec "rerunning" "skipped" "undecided")
+       (vec "cancelled" "skipped" "open")
+       (vec "unreported" "skipped" "open")
+       (vec "skipped" "skipped" "open")))
+
+(def outcome-rows
+  (vec (vec "green" "second-red" "green" "green recovered")
+       (vec "green" "first-red" "green" "green recovered")
+       (vec "green" "green" "green" "green clear")
+       (vec "green" "absent" "green" "green clear")
+       (vec "recovered" "second-red" "green" "green recovered")
+       (vec "recovered" "first-red" "green" "green recovered")
+       (vec "recovered" "green" "green" "green recovered")
+       (vec "recovered" "absent" "green" "green recovered")
+       (vec "red" "second-red" "red" "red red")
+       (vec "red" "first-red" "red" "red red")
+       (vec "red" "green" "red" "red red")
+       (vec "red" "absent" "red" "red red")
+       (vec "red-rerun" "second-red" "rerun" "red red")
+       (vec "red-rerun" "first-red" "rerun" "red red")
+       (vec "red-rerun" "green" "rerun" "red red")
+       (vec "red-rerun" "absent" "rerun" "red red")
+       (vec "rerun" "second-red" "rerun" "red red")
+       (vec "rerun" "first-red" "rerun" "red red")
+       (vec "rerun" "green" "rerun" "green clear")
+       (vec "rerun" "absent" "rerun" "unknown clear")
+       (vec "undecided" "second-red" "undecided" "red red")
+       (vec "undecided" "first-red" "undecided" "red red")
+       (vec "undecided" "green" "undecided" "green clear")
+       (vec "undecided" "absent" "undecided" "unknown clear")
+       (vec "open" "second-red" "red" "red red")
+       (vec "open" "first-red" "red" "red red")
+       (vec "open" "green" "green" "green clear")
+       (vec "open" "absent" "unsettled" "unknown clear")
+       (vec "green-in-part" "second-red" "red" "red red")
+       (vec "green-in-part" "first-red" "green" "green recovered")
+       (vec "green-in-part" "green" "green" "green clear")
+       (vec "green-in-part" "absent" "green" "green clear")))
+
+(def chain-rows
+  (vec (vec "passed+unreported passed+unreported passed+failed-for-good"
+            "red" "red red")
+       (vec "passed+unreported passed+pending passed+failed-for-good"
+            "red" "red red")
+       (vec
+         "passed+unreported failed-for-good+unreported passed+failed-for-good"
+         "red" "red red")
+       (vec "passed+unreported passed+passed passed+failed-for-good"
+            "green" "green recovered")
+       (vec "passed+unreported passed+recovered passed+failed-for-good"
+            "green" "green recovered")
+       (vec "passed+unreported passed+skipped passed+failed-for-good"
+            "green" "green recovered")
+       (vec "passed+unreported failed-for-good+passed passed+failed-for-good"
+            "green" "green recovered")
+       (vec "passed+unreported failed-for-good+unreported passed+passed"
+            "green" "green recovered")
+       (vec "pending+pending passed+unreported passed+failed-for-good"
+            "red" "red red")
+       (vec "passed+passed passed+unreported passed+failed-for-good"
+            "green" "green recovered")
+       (vec "unreported+passed passed+unreported passed+failed-for-good"
+            "green" "green recovered")))
+
+(def same-as-rows
+  (vec (vec "passed-again-running" "passed")
+       (vec "flaked" "passed")
+       (vec "flaked-again-running" "passed")
+       (vec "failed-for-good-again-running" "failed-for-good")
+       (vec "failed-for-good-then-cancelled" "failed-for-good")
+       (vec "recovered-again-running" "recovered")
+       (vec "recovered-then-cancelled" "recovered")))
+
+(defenum side
+  first-check
+  second-check)
+
+(defstruct commit-case
+  :older string
+  :commits string
+  :finding string
+  :watch string)
+
+(type for-each-case
+  (fn ((fn ((ref commit-case)) unit))
+    unit))
+
+(defn for-each-case (test)
+  (for-each (iter pair-rows)
+    (fn (row)
+      (for-each (iter outcome-rows)
+        (fn (outcome)
+          (if (= (at outcome 0) (at row 2))
+            (do
+              (test (ref (case-of row outcome side/first-check)))
+              (test (ref (case-of row outcome side/second-check))))
+            (do)))))))
+
+(type case-of
+  (fn ((ref (vec (ref str)))
+       (ref (vec (ref str)))
+       side)
+    commit-case))
+
+(defn case-of (row outcome first)
+  (let (older (older-commit (deref (at outcome 1))
+                            (clone first)))
+    (->commit-case :older (clone older)
+                   :commits (str (commit-of (deref (at row 0))
+                                            (deref (at row 1))
+                                            first)
+                                 " " older)
+                   :finding (str (at outcome 2))
+                   :watch (str (at outcome 3)))))
+
+(type older-commit
+  (fn ((ref str) side) string))
+
+(defn older-commit (older first)
+  (match older
+    ("second-red" (commit-of "passed" "failed-for-good" first))
+    ("first-red" (commit-of "failed-for-good" "passed" first))
+    ("green" (commit-of "passed" "passed" first))
+    (_ (str ""))))
+
+(type commit-of
+  (fn ((ref str) (ref str) side) string))
+
+(defn commit-of (first-state second-state first)
+  (match first
+    (first-check (str first-state "+" second-state))
+    (second-check (str second-state "+" first-state))))
+
+(type commits-with
+  (fn ((ref str) (ref str) (ref str))
+    string))
+
+(defn commits-with (check factory older)
+  (str check "+" factory " "
+       (older-commit older side/first-check)))
+
+(type restarted
+  (fn ((ref string)) main-watch))
+
+(defn restarted (commits)
+  (watch-after (unread-main) commits))
+
+(type watch-after
+  (fn (main-watch (ref string)) main-watch))
+
+(defn watch-after (watch commits)
+  (let (recalled (recall-history (ref (table-host))
+                                 (as-str commits)
+                                 (after-read (ref watch)
+                                             (ref (finding->read (newest-finding
+                                                                   commits))))))
+    (clone (:watch recalled))))
+
+(type newest-finding
+  (fn ((ref string)) main-finding))
+
+(defn newest-finding (commits)
+  (unwrap-ok (read-main-finding (ref (table-host))
+                                (as-str commits))))
+
+(defn table-host ()
+  (assoc (a-code-host)
+         :required-checks require-two-checks
+         :recent-commits split-commits
+         :commit-checks check-in-state
+         :commit-runs run-in-state))
+
+(type require-two-checks
+  (fn ((ref str) (ref string))
+    (result required-checks host-failure)))
+
+(defn require-two-checks (_repo _branch)
+  (ok (assoc (a-required-checks)
+             :names (vec (str "check") (str "factory")))))
+
+(type split-commits
+  (fn ((ref str) (ref string))
+    (result (vec string) host-failure)))
+
+(defn split-commits (repo _branch)
+  (ok (-> (split repo " ")
+          (filter (fn (commit) (not (empty? commit))))
+          (map (fn (commit) (str commit)))
+          collect)))
+
+(type check-in-state
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn check-in-state (_repo commit)
+  (let (parts (collect (split (as-str commit) "+"))
+        all (checks-of "check" (deref (at parts 0))))
+    (for-each (iter (checks-of "factory" (deref (at parts 1))))
+      (fn (check) (push! all (clone check))))
+    (ok all)))
+
+(type checks-of
+  (fn ((ref str) (ref str))
+    (vec commit-check)))
+
+(defn checks-of (name state)
+  (let (outcomes (outcomes-in state))
+    (collect (map (range 0 (len outcomes))
+               (fn (hour)
+                 (assoc (a-commit-check)
+                        :run (assoc
+                               (a-check-run)
+                               :name (str name)
+                               :start (check-start/started
+                                        (str "2026-12-20T1" hour ":00:00Z")))
+                        :outcome (clone (at outcomes hour))
+                        :suite (str name)))))))
+
+(type run-in-state
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn run-in-state (_repo commit)
+  (let (parts (collect (split (as-str commit) "+")))
+    (ok (vec (run-of "check" (deref (at parts 0)))
+             (run-of "factory" (deref (at parts 1)))))))
+
+(type run-of
+  (fn ((ref str) (ref str)) ci-run))
+
+(defn run-of (name state)
+  (assoc (a-ci-run)
+         :id (str name)
+         :suite (str name)
+         :progress (progress-in (ref (outcomes-in state)))))
+
+(type progress-in
+  (fn ((ref (vec commit-outcome)))
+    ci-run-progress))
+
+(defn progress-in (outcomes)
+  (if (contains? outcomes commit-outcome/running)
+    (ci-run-progress/unfinished-attempt (len outcomes))
+    (ci-run-progress/finished-attempt (len outcomes))))
+
+(type outcomes-in
+  (fn ((ref str)) (vec commit-outcome)))
+
+(defn outcomes-in (state)
+  (match state
+    ("passed" (vec commit-outcome/passed))
+    ("passed-again-running"
+     (vec commit-outcome/passed commit-outcome/running))
+    ("failed-once" (vec commit-outcome/failed))
+    ("flaked" (vec commit-outcome/failed commit-outcome/passed))
+    ("flaked-again-running"
+     (vec commit-outcome/failed commit-outcome/passed
+          commit-outcome/running))
+    ("failed-for-good"
+     (vec commit-outcome/failed commit-outcome/failed))
+    ("failed-for-good-again-running"
+     (vec commit-outcome/failed commit-outcome/failed
+          commit-outcome/running))
+    ("failed-for-good-then-cancelled"
+     (vec commit-outcome/failed commit-outcome/failed
+          commit-outcome/undecided))
+    ("recovered"
+     (vec commit-outcome/failed commit-outcome/failed
+          commit-outcome/passed))
+    ("recovered-again-running"
+     (vec commit-outcome/failed commit-outcome/failed
+          commit-outcome/passed commit-outcome/running))
+    ("recovered-then-cancelled"
+     (vec commit-outcome/failed commit-outcome/failed
+          commit-outcome/passed commit-outcome/undecided))
+    ("pending" (vec commit-outcome/running))
+    ("unreported" (vec))
+    ("skipped" (vec commit-outcome/skipped))
+    ("rerunning"
+     (vec commit-outcome/failed commit-outcome/running))
+    (_ (vec commit-outcome/undecided))))
+
+(type finding->text
+  (fn (main-finding) (ref str)))
+
+(defn finding->text (finding)
+  (match finding
+    ((settled state)
+     (verdict->text (some (clone (:verdict state)))))
+    ((flaked _) "green")
+    ((recovered _) "green")
+    ((rerun-due _) "rerun")
+    (undecided-failure "undecided")
+    (unsettled "unsettled")))
+
+(type verdict->text
+  (fn ((option main-verdict)) (ref str)))
+
+(defn verdict->text (verdict)
+  (match verdict
+    ((some (red _)) "red")
+    ((some green) "green")
+    (none "unknown")))
+
+(type finding->read (fn (main-finding) main-read))
+
+(defn finding->read (finding)
+  (match finding
+    ((settled state) (main-read/settled state))
+    ((flaked head) (main-read/flaked head))
+    ((recovered recovery) (main-read/recovered recovery))
+    ((rerun-due rerun)
+     (main-read/rerun-started (clone (:commit rerun))))
+    (undecided-failure main-read/unsettled)
+    (unsettled main-read/unsettled)))
+
+(type watch->text
+  (fn ((ref main-watch)) string))
+
+(defn watch->text (watch)
+  (str (verdict->text (clone (:verdict watch)))
+       " "
+       (guard->text (main-guard-of watch))))
+
+(type guard->text
+  (fn (main-guard) (ref str)))
+
+(defn guard->text (guard)
+  (match guard
+    (clear "clear")
+    (unread "unread")
+    ((red _) "red")
+    ((recovered _) "recovered")))
+
+(type red-names
+  (fn ((ref main-watch)) (vec string)))
+
+(defn red-names (watch)
+  (match (main-guard-of watch)
+    ((red names) names)
+    (_ (vec))))
+
+(type fails-now?
+  (fn ((ref commit-case) int) bool))
+
+(defn fails-now? (row index)
+  (let (newer (states-of (ref (str (at (collect (split (as-str (:commits row))
+                                                       " "))
+                                       0))))
+        older (states-of (:older row))
+        state (as-str (at newer index)))
+    (or (= state "failed-for-good")
+        (and (= (get older index)
+                (some (ref (str "failed-for-good"))))
+             (not (contains? (vec "passed" "recovered" "skipped") state))))))
+
+(type states-of
+  (fn ((ref string)) (vec string)))
+
+(defn states-of (commit)
+  (collect (map (split (as-str commit) "+")
+             (fn (state) (str state)))))
+
+(deftest covers-every-pair-of-states
+  (for-each (iter states)
+    (fn (check)
+      (for-each (iter states)
+        (fn (factory)
+          (assert (= (count (filter (iter pair-rows)
+                              (fn (row)
+                                (or (and (= (at row 0) check)
+                                         (= (at row 1) factory))
+                                    (and (= (at row 1) check)
+                                         (= (at row 0) factory))))))
+                     1)))))))
+
+(deftest finds-the-state-of-main-in-the-newest-read
+  (for-each-case (fn (row)
+                   (assert (= (str (:commits row)
+                                   ": "
+                                   (finding->text (newest-finding (:commits
+                                                                    row))))
+                              (str (:commits row) ": " (:finding row)))))))
+
+(deftest knows-the-state-and-the-guard-after-a-restart
+  (for-each-case (fn (row)
+                   (assert (= (str (:commits row)
+                                   ": "
+                                   (watch->text (ref (restarted (:commits
+                                                                  row)))))
+                              (str (:commits row) ": " (:watch row)))))))
+
+(deftest knows-the-same-state-and-guard-without-a-restart
+  (for-each-case
+    (fn (row)
+      (let (before (restarted (:older row)))
+        (assert (= (str (:commits row)
+                        ": "
+                        (watch->text (ref (watch-after before (:commits row)))))
+                   (str (:commits row) ": " (:watch row))))))))
+
+(deftest names-each-check-that-main-fails-while-it-is-red
+  (for-each-case (fn (row)
+                   (let (watch (restarted (:commits row))
+                         names (red-names (ref watch)))
+                     (if (= (main-guard-of (ref watch))
+                            (main-guard/red (clone names)))
+                       (do
+                         (assert (or (not (fails-now? row 0))
+                                     (contains? names (str "check")))
+                                 (:commits row))
+                         (assert (or (not (fails-now? row 1))
+                                     (contains? names (str "factory")))
+                                 (:commits row)))
+                       (do))))))
+
+(deftest reads-each-check-from-the-newest-commit-that-answers-for-it
+  (for-each (iter chain-rows)
+    (fn (row)
+      (let (commits (str (at row 0)))
+        (assert (= (str commits ": "
+                        (finding->text (newest-finding (ref commits))))
+                   (str commits ": " (at row 1))))
+        (assert (= (str commits ": "
+                        (watch->text (ref (restarted (ref commits)))))
+                   (str commits ": " (at row 2))))))))
+
+(deftest treats-a-later-attempt-that-settles-nothing-like-the-state-before-it
+  (for-each (iter same-as-rows)
+    (fn (row)
+      (for-each (iter states)
+        (fn (factory)
+          (for-each (iter (vec "second-red" "first-red" "green" "absent"))
+            (fn (older)
+              (let (commits (commits-with (deref (at row 0))
+                                          (deref factory)
+                                          (deref older))
+                    base (commits-with (deref (at row 1))
+                                       (deref factory)
+                                       (deref older)))
+                (assert (= (str commits ": "
+                                (watch->text (ref (restarted (ref commits)))))
+                           (str commits ": "
+                                (watch->text (ref (restarted (ref base)))))))))))))))

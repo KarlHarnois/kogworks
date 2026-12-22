@@ -5,6 +5,7 @@
 (use code-host/commit-check commit-check commit-outcome)
 (use controller/main-branch/main-finding main-finding)
 (use support/factories/due-reruns a-due-rerun)
+(use controller/main-branch/main-state main-verdict)
 (use controller/main-branch/main-read read-main-finding)
 (use controller/outage/host-failure host-failure)
 (use support/factories/code-hosts a-code-host)
@@ -56,7 +57,8 @@
     (result (vec ci-run) host-failure)))
 
 (defn list-unfinished (_repo _commit)
-  (ok (vec (assoc (a-ci-run) :progress ci-run-progress/unfinished))))
+  (ok (vec (assoc (a-ci-run)
+                  :progress (ci-run-progress/unfinished-attempt 1)))))
 
 (type check-recovered
   (fn ((ref str) (ref string))
@@ -101,6 +103,43 @@
     ("running" commit-outcome/running)
     ("failed" commit-outcome/failed)
     (_ commit-outcome/passed)))
+
+(type cancel-the-third-attempt
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn cancel-the-third-attempt (repo commit)
+  (if (= commit "running")
+    (ok (vec (check-at "10" commit-outcome/failed)
+             (check-at "11" commit-outcome/failed)
+             (check-at "12" commit-outcome/undecided)))
+    (check-by-name repo commit)))
+
+(type check-at
+  (fn ((ref str) commit-outcome) commit-check))
+
+(defn check-at (hour outcome)
+  (assoc (a-commit-check)
+         :run (assoc (a-check-run)
+                     :name (str "check")
+                     :start (check-start/started
+                              (str "2026-12-20T" hour ":00:00Z")))
+         :outcome outcome))
+
+(type list-third-attempt
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn list-third-attempt (_repo _commit)
+  (ok (vec (assoc (a-ci-run)
+                  :progress (ci-run-progress/finished-attempt 3)))))
+
+(type list-red-above-green
+  (fn ((ref str) (ref string))
+    (result (vec string) host-failure)))
+
+(defn list-red-above-green (_repo _branch)
+  (ok (vec (str "running") (str "passed"))))
 
 (type found-by (fn (code-host) main-finding))
 
@@ -156,3 +195,15 @@
 (deftest returns-the-failure-of-a-read
   (let (host (assoc (a-code-host) :commit-checks refuse-checks))
     (assert (err? (read-main-finding (ref host) "/repo")))))
+
+(deftest stays-red-above-a-green-commit-when-the-third-attempt-is-cancelled
+  (let (host (assoc (a-code-host)
+                    :recent-commits list-red-above-green
+                    :commit-checks cancel-the-third-attempt
+                    :commit-runs list-third-attempt))
+    (match (found-by host)
+      ((settled state)
+       (do
+         (assert (= (:head state) "running"))
+         (assert (not= (:verdict state) main-verdict/green))))
+      (_ (assert false)))))

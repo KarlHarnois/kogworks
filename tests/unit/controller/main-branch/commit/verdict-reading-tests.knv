@@ -1,0 +1,98 @@
+(use code-host/ci-run ci-run ci-run-progress)
+(use code-host/commit-verdict commit-verdict)
+(use controller/main-branch/commit/commit-pass commit-pass)
+
+(use controller/main-branch/commit/verdict-reading open-commit
+                                                   verdict-reading
+                                                   verdict-reading-of)
+
+(use support/factories/due-reruns a-due-rerun)
+(use support/factories/ci-runs a-ci-run)
+
+(def commit
+  (str "a14c44660fd202a804dfdae581c448eaaa5885da"))
+
+(def suites (vec (str "first-suite")))
+
+(def two-suites
+  (vec (str "first-suite") (str "second-suite")))
+
+(defn finished-run (id suite attempt)
+  (run-at id suite (ci-run-progress/finished-attempt attempt)))
+
+(defn unfinished-run (id suite)
+  (run-at id suite (ci-run-progress/unfinished-attempt 1)))
+
+(type run-at
+  (fn ((ref str) (ref str) ci-run-progress)
+    ci-run))
+
+(defn run-at (id suite progress)
+  (assoc (a-ci-run)
+         :id (str id)
+         :suite (str suite)
+         :progress progress))
+
+(defn rerun-of (runs)
+  (verdict-reading/open (open-commit/rerun-due (assoc (a-due-rerun)
+                                                      :commit (clone commit)
+                                                      :runs runs))))
+
+(type reading-of
+  (fn (commit-verdict (vec ci-run)) verdict-reading))
+
+(defn reading-of (verdict runs)
+  (verdict-reading-of verdict (ref runs) commit))
+
+(deftest a-green-commit-settles-main-as-green
+  (assert (= (reading-of commit-verdict/green (vec))
+             (verdict-reading/passed commit-pass/clean))))
+
+(deftest a-pending-commit-settles-nothing
+  (assert (= (reading-of commit-verdict/pending (vec))
+             (verdict-reading/open open-commit/unsettled))))
+
+(deftest a-commit-without-a-verdict-settles-nothing
+  (assert (= (reading-of commit-verdict/no-verdict (vec))
+             (verdict-reading/open open-commit/unsettled))))
+
+(deftest a-rerunning-commit-is-undecided
+  (assert (= (reading-of commit-verdict/rerunning (vec))
+             (verdict-reading/open open-commit/undecided-failure))))
+
+(deftest a-first-failed-attempt-is-due-for-a-rerun
+  (assert (= (reading-of (commit-verdict/red (clone suites))
+                         (vec (finished-run "1" "first-suite" 1)
+                              (finished-run "2" "other-suite" 1)))
+             (rerun-of (vec (str "1"))))))
+
+(deftest a-failed-run-that-still-runs-is-undecided
+  (assert (= (reading-of (commit-verdict/red (clone suites))
+                         (vec (unfinished-run "1" "first-suite")))
+             (verdict-reading/open open-commit/undecided-failure))))
+
+(deftest only-the-finished-first-attempts-are-due-for-a-rerun
+  (assert (= (reading-of (commit-verdict/red (clone two-suites))
+                         (vec (finished-run "1" "first-suite" 1)
+                              (unfinished-run "2" "second-suite")))
+             (rerun-of (vec (str "1"))))))
+
+(deftest a-commit-that-passed-on-a-finished-rerun-is-a-flake
+  (assert (= (reading-of (commit-verdict/recovered (clone suites))
+                         (vec (finished-run "1" "first-suite" 2)))
+             (verdict-reading/passed commit-pass/flaked))))
+
+(deftest a-commit-whose-rerun-still-runs-is-undecided
+  (assert (= (reading-of (commit-verdict/recovered (clone suites))
+                         (vec (unfinished-run "1" "first-suite")))
+             (verdict-reading/open open-commit/undecided-failure))))
+
+(deftest an-inconclusive-rerun-that-still-runs-is-undecided
+  (assert (= (reading-of (commit-verdict/inconclusive-rerun (clone suites))
+                         (vec (unfinished-run "1" "first-suite")))
+             (verdict-reading/open open-commit/undecided-failure))))
+
+(deftest an-inconclusive-rerun-that-finished-settles-nothing
+  (assert (= (reading-of (commit-verdict/inconclusive-rerun (clone suites))
+                         (vec (finished-run "1" "first-suite" 2)))
+             (verdict-reading/open open-commit/unsettled))))

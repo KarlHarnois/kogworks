@@ -1,0 +1,69 @@
+(module
+  "Decides what the latest runs of a commit say when none of its checks failed for good: a first failure is due for a rerun, and it is a flake when that rerun passes.")
+
+(use code-host/ci-run ci-run)
+(use code-host/commit-verdict commit-verdict)
+(use controller/main-branch/commit/commit-pass commit-pass)
+
+(use controller/main-branch/commit/suite-runs any-unfinished?
+                                              first-attempt-ids)
+
+(use controller/main-branch/main-finding ->due-rerun
+                                         due-rerun)
+
+(export open-commit verdict-reading verdict-reading-of)
+
+(defenum verdict-reading
+  (passed commit-pass)
+  (open open-commit))
+
+(defenum open-commit
+  unsettled
+  undecided-failure
+  (rerun-due due-rerun))
+
+(type verdict-reading-of
+  (fn (commit-verdict (ref (vec ci-run))
+                      (ref string))
+    verdict-reading))
+
+(defn verdict-reading-of (verdict runs commit)
+  (match verdict
+    (green (verdict-reading/passed commit-pass/clean))
+    ((red suites)
+     (verdict-reading/open (failed-commit (ref suites) runs commit)))
+    ((recovered suites)
+     (finished-reading (ref suites)
+                       runs
+                       (verdict-reading/passed commit-pass/flaked)))
+    ((inconclusive-rerun suites)
+     (finished-reading (ref suites)
+                       runs
+                       (verdict-reading/open open-commit/unsettled)))
+    (rerunning (verdict-reading/open open-commit/undecided-failure))
+    (pending (verdict-reading/open open-commit/unsettled))
+    (no-verdict (verdict-reading/open open-commit/unsettled))))
+
+(type finished-reading
+  (fn ((ref (vec string))
+       (ref (vec ci-run))
+       verdict-reading)
+    verdict-reading))
+
+(defn finished-reading (suites runs reading)
+  (if (any-unfinished? suites runs)
+    (verdict-reading/open open-commit/undecided-failure)
+    reading))
+
+(type failed-commit
+  (fn ((ref (vec string))
+       (ref (vec ci-run))
+       (ref string))
+    open-commit))
+
+(defn failed-commit (suites runs commit)
+  (let (first-attempts (first-attempt-ids suites runs))
+    (if (empty? first-attempts)
+      open-commit/undecided-failure
+      (open-commit/rerun-due (->due-rerun :commit (clone commit)
+                                          :runs first-attempts)))))

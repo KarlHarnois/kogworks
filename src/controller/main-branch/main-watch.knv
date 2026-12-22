@@ -1,17 +1,18 @@
 (module
-  "Remembers what the last reads of main showed, and words the log line for a read that shows a change.")
+  "Remembers what the last reads of main showed.")
 
-(use commit-head short-head)
+(use controller/main-branch/main-recovery known-recovery
+                                          recovery)
 
-(use controller/main-branch/main-state ->main-state
-                                       main-state
+(use controller/main-branch/main-state green-at main-state
                                        main-verdict)
 
-(export after-read main-read main-watch read-line-text
+(export after-read main-read main-reading main-watch
         unread-main)
 
 (defstruct main-watch
   :verdict (option main-verdict)
+  :recovery known-recovery
   :flaked-head (option string)
   :reading main-reading)
 
@@ -23,6 +24,7 @@
 (defenum main-read
   (settled main-state)
   (flaked string)
+  (recovered recovery)
   (rerun-started string)
   (rerun-failed string)
   unsettled
@@ -31,6 +33,7 @@
 
 (defn unread-main ()
   (->main-watch :verdict none
+                :recovery known-recovery/unread
                 :flaked-head none
                 :reading main-reading/readable))
 
@@ -43,90 +46,45 @@
     ((settled state)
      (assoc (clone watch)
             :verdict (some (clone (:verdict state)))
+            :recovery (recovery-after watch state)
             :reading main-reading/readable))
     ((flaked head)
-     (assoc (clone watch)
-            :verdict (some main-verdict/green)
-            :flaked-head (some (clone head))
-            :reading main-reading/readable))
+     (assoc (after-read watch
+                        (ref (main-read/settled (green-at head))))
+            :flaked-head (some (clone head))))
+    ((recovered recovery)
+     (assoc (after-read watch
+                        (ref (main-read/settled (green-at (:commit recovery)))))
+            :recovery (known-recovery/found (clone recovery))))
     ((rerun-started _)
-     (with-reading watch main-reading/readable))
+     (with-new-failure watch main-reading/readable))
     ((rerun-failed _)
-     (with-reading watch main-reading/rerun-blocked))
+     (with-new-failure watch main-reading/rerun-blocked))
     (unsettled (with-reading watch main-reading/readable))
     (interrupted (clone watch))
     ((failed _) (with-reading watch main-reading/unreadable))))
 
-(type read-line-text
-  (fn ((ref main-watch) (ref main-read))
-    (option string)))
+(type recovery-after
+  (fn ((ref main-watch) (ref main-state))
+    known-recovery))
 
-(defn read-line-text (watch read)
-  (match read
-    ((settled state) (state-line-text (:verdict watch) state))
-    ((flaked head) (flake-line-text watch head))
-    ((rerun-started commit)
-     (some (str "main failed at "
-                (short-head commit)
-                ", so its failed checks run again")))
-    ((rerun-failed reason)
-     (rerun-failure-text (:reading watch) reason))
-    (unsettled none)
-    (interrupted none)
-    ((failed reason)
-     (failure-line-text (:reading watch) reason))))
+(defn recovery-after (watch state)
+  (match (pair (clone (:verdict watch))
+               (clone (:verdict state)))
+    ((pair (some (red _)) green) known-recovery/unread)
+    (_ (clone (:recovery watch)))))
+
+(type with-new-failure
+  (fn ((ref main-watch) main-reading) main-watch))
+
+(defn with-new-failure (watch reading)
+  (if (= (:reading watch) main-reading/rerun-blocked)
+    (with-reading watch reading)
+    (assoc (with-reading watch reading)
+           :recovery known-recovery/unread)))
 
 (type with-reading
   (fn ((ref main-watch) main-reading) main-watch))
 
 (defn with-reading (watch reading)
   (assoc (clone watch) :reading reading))
-
-(type flake-line-text
-  (fn ((ref main-watch) (ref string))
-    (option string)))
-
-(defn flake-line-text (watch head)
-  (if (= (:flaked-head watch)
-         (ref (some (clone head))))
-    (state-line-text (:verdict watch)
-                     (ref (->main-state :verdict main-verdict/green
-                                        :head (clone head))))
-    (some (str "main is green at "
-               (short-head head)
-               " after a rerun, so its first failure was a flake"))))
-
-(type state-line-text
-  (fn ((ref (option main-verdict))
-       (ref main-state))
-    (option string)))
-
-(defn state-line-text (known state)
-  (if (= known
-         (ref (some (clone (:verdict state)))))
-    none
-    (some (str "main is "
-               (verdict->text (:verdict state))
-               " at "
-               (short-head (:head state))))))
-
-(defn verdict->text (verdict)
-  (match verdict (green "green") (red "red")))
-
-(type rerun-failure-text
-  (fn ((ref main-reading) (ref string))
-    (option string)))
-
-(defn rerun-failure-text (reading reason)
-  (if (= reading main-reading/rerun-blocked)
-    none
-    (some (str "cannot rerun the failed checks of main: " reason))))
-
-(type failure-line-text
-  (fn ((ref main-reading) (ref string))
-    (option string)))
-
-(defn failure-line-text (reading reason)
-  (if (= reading main-reading/unreadable)
-    none
-    (some (str "cannot read the checks of main: " reason))))
