@@ -1,0 +1,96 @@
+(use code-host/code-host code-host)
+(use code-host/commits/containment containment)
+
+(use code-host/pull-request-view pull-request-state
+                                 pull-request-view)
+
+(use controller/failure/failure controller-error)
+(use controller/merge/hold/build-standing build-standing)
+(use controller/merge/hold/standing-read read-build-standing)
+(use controller/outage/host-failure host-failure)
+(use controller/outage/outage-failure host-error)
+(use controller/rmap/program/rmap-command rmap-command)
+(use controller/rmap/program/rmap-failure rmap-failure)
+(use support/factories/code-hosts a-code-host)
+(use support/factories/failed-commands a-failed-command)
+(use support/factories/pull-request-views a-pull-request-view)
+(use support/factories/recoveries a-recovery)
+(use support/factories/rmap-accesses an-rmap-access)
+(use support/fixtures/controller-fixture read-text)
+
+(type standing-on (fn (code-host) build-standing))
+
+(defn standing-on (host)
+  (read-build-standing (ref (assoc (an-rmap-access) :run-rmap show-other-build))
+                       "/repo"
+                       (ref host)
+                       (ref (a-recovery))
+                       (ref (str "rm-b156"))))
+
+(type show-other-build
+  (fn ((ref str) (ref rmap-command))
+    (result string rmap-failure)))
+
+(defn show-other-build (_repo _command)
+  (ok (unwrap-ok (read-text
+                   "tests/fixtures/rmap/refresh/refresh-item-rm-b156.json"))))
+
+(defn held-host ()
+  (assoc (a-code-host)
+         :view-pull-request view-other-build
+         :containment miss-every-commit))
+
+(type view-other-build
+  (fn ((ref str) (ref string) (ref string))
+    (result pull-request-view host-error)))
+
+(defn view-other-build (_repo _item pull-request)
+  (if (= pull-request "101")
+    (ok (a-pull-request-view))
+    (err (host-error/lasting controller-error/clock-unreadable))))
+
+(type miss-every-commit
+  (fn ((ref str) (ref string) (ref string))
+    (result containment host-failure)))
+
+(defn miss-every-commit (_repo _base _head)
+  (ok containment/missing))
+
+(type contain-every-commit
+  (fn ((ref str) (ref string) (ref string))
+    (result containment host-failure)))
+
+(defn contain-every-commit (_repo _base _head)
+  (ok containment/contained))
+
+(type refuse-comparison
+  (fn ((ref str) (ref string) (ref string))
+    (result containment host-failure)))
+
+(defn refuse-comparison (_repo _base _head)
+  (err (host-failure/lasting (a-failed-command))))
+
+(type view-merged-build
+  (fn ((ref str) (ref string) (ref string))
+    (result pull-request-view host-error)))
+
+(defn view-merged-build (_repo _item _pull-request)
+  (ok (assoc (a-pull-request-view)
+             :state pull-request-state/merged)))
+
+(deftest an-open-build-without-the-recovery-is-held
+  (assert (= (standing-on (held-host)) build-standing/held)))
+
+(deftest an-open-build-with-the-recovery-resumed
+  (assert (= (standing-on (assoc (held-host) :containment contain-every-commit))
+             build-standing/resumed)))
+
+(deftest a-merged-build-is-not-open-and-is-not-compared
+  (assert (= (standing-on (assoc (held-host)
+                                 :view-pull-request view-merged-build
+                                 :containment refuse-comparison))
+             build-standing/not-open)))
+
+(deftest a-build-that-cannot-be-compared-is-unreadable
+  (assert (= (standing-on (assoc (held-host) :containment refuse-comparison))
+             build-standing/unreadable)))
