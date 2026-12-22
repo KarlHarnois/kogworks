@@ -11,9 +11,16 @@
                                          main-finding)
 
 (use controller/main-branch/main-read read-main-finding)
-(use controller/main-branch/main-line read-line-text)
-(use controller/main-branch/main-watch after-read main-read)
+
+(use controller/main-branch/main-line read-line-text
+                                      runs-line-text)
+
+(use controller/main-branch/main-watch after-read main-read
+                                       main-watch runs-read
+                                       with-newest-known)
+
 (use controller/main-branch/walk/known-commit known-commit)
+(use controller/outage/host-failure host-failure)
 
 (use controller/pass/context/pass-context pass-context
                                           pass-remote)
@@ -27,7 +34,8 @@
 
 (defstruct main-look
   :sight main-sight
-  :known (option known-commit))
+  :known (option known-commit)
+  :runs-read runs-read)
 
 (defenum main-sight
   (seen main-read)
@@ -39,35 +47,54 @@
 (defn watch-main (context state)
   (let (host (:code-host (:settings context))
         repo (as-str (:repo context))
-        look (read-main host repo (:known (:main state)))
+        look (read-main host repo (:main state))
         read (rerun-first-failure host repo (clone (:sight look)))
         mark (print-read context
                          (read-line-text (:main state) (ref read)))
+        runs-mark (print-read context
+                              (runs-line-text (:main state) (:runs-read look)))
         recalled (recall-history host repo
-                                 (assoc (after-read (:main state) (ref read))
-                                        :known (clone (:known look))))
+                                 (with-newest-known (after-read (:main state)
+                                                                (ref read))
+                                                    (clone (:known look))
+                                                    (clone (:runs-read look))))
         recall-mark (print-read context (clone (:line recalled)))
-        quiet (quiet-after-mark (clone (:quiet state))
-                                (later-line mark recall-mark)
-                                (:started (:settings context))))
+        quiet (quiet-after-mark
+                (clone (:quiet state))
+                (-> mark (later-line runs-mark) (later-line recall-mark))
+                (:started (:settings context))))
     (assoc state :main (clone (:watch recalled)) :quiet quiet)))
 
 (type read-main
   (fn ((ref code-host)
        (ref str)
-       (ref (option known-commit)))
+       (ref main-watch))
     main-look))
 
-(defn read-main (host repo known)
-  (match (read-main-finding host repo known)
-    ((ok walked)
-     (->main-look :sight (finding->sight (clone (:found walked)))
-                  :known (clone (:known walked))))
+(defn read-main (host repo watch)
+  (match (read-main-finding host repo (:known watch))
+    ((ok newest)
+     (->main-look :sight (finding->sight (clone (:found newest)))
+                  :known (clone (:known newest))
+                  :runs-read (runs-read-of watch (:runs-failure newest))))
     ((err failure)
      (->main-look :sight (main-sight/seen
                            (unless-interrupted (main-read/failed (host-failure->text
                                                                    (ref failure)))))
-                  :known (clone known)))))
+                  :known (clone (:known watch))
+                  :runs-read (clone (:runs-read watch))))))
+
+(type runs-read-of
+  (fn ((ref main-watch)
+       (ref (option host-failure)))
+    runs-read))
+
+(defn runs-read-of (watch runs-failure)
+  (match (pair runs-failure (read-stop-signal))
+    ((pair none _) runs-read/readable)
+    ((pair (some failure) none)
+     (runs-read/unreadable (host-failure->text failure)))
+    ((pair (some _) (some _)) (clone (:runs-read watch)))))
 
 (type finding->sight (fn (main-finding) main-sight))
 
