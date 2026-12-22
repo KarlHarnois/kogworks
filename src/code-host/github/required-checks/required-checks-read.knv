@@ -1,0 +1,111 @@
+(module
+  "Reads the names of the status checks that GitHub requires on a branch, from its rulesets and its classic branch protection.")
+
+(use controller/failure/failure controller-error)
+(use controller/failure/merge-error merge-error)
+(use controller/failure/merge-failure invalid-output)
+
+(use code-host/github/required-checks/branch-requirements ->protection-checks
+                                                          branch-protection
+                                                          branch-requirements)
+
+(use code-host/github/required-checks/protection-contexts protection-contexts)
+
+(use code-host/github/required-checks/required-checks-commands protection-command
+                                                               repo-view-command
+                                                               ruleset-command)
+
+(use code-host/github/required-checks/ruleset-checks ruleset-check-names)
+(use code-host/required-checks required-checks)
+
+(use controller/outage/outage-failure host-error
+                                      lasting-failure)
+
+(use code-host/github/github-command github-failure)
+(use controller/process execute)
+(use controller/process/command command)
+(use controller/process/outcome successful?)
+
+(export read-required-checks)
+
+(def unprotected-branch-error "Branch not protected")
+
+(type read-required-checks
+  (fn ((ref str) (ref string) (ref string))
+    (result required-checks host-error)))
+
+(defn read-required-checks (repo item branch)
+  (let-try (slug (repo-slug repo item)
+            ruleset-names (read-ruleset-names repo item slug branch)
+            protection (read-protection repo item slug branch))
+    (ok (branch-requirements branch
+                             (ref ruleset-names)
+                             (ref protection)))))
+
+(defn repo-slug (repo item)
+  (let (command (repo-view-command))
+    (let (outcome (execute repo command))
+      (if (successful? outcome)
+        (map-err (slug-from-text item (trim (:stdout outcome)))
+                 lasting-failure)
+        (err (github-failure item command outcome))))))
+
+(defn slug-from-text (item text)
+  (if (empty? text)
+    (err (controller-error/merge-failed (merge-error/settings-refused (clone
+                                                                        item)
+                                                                      (str "the repository slug is empty"))))
+    (ok (str text))))
+
+(defn read-ruleset-names (repo item slug branch)
+  (let (command (ruleset-command slug branch)
+        outcome (execute repo command))
+    (if (successful? outcome)
+      (map-err (ruleset-check-names (:stdout outcome))
+        (fn (reason)
+          (invalid-json item command
+                        "invalid branch rules JSON"
+                        reason)))
+      (err (github-failure item command outcome)))))
+
+(defn read-protection (repo item slug branch)
+  (let (command (protection-command slug branch)
+        outcome (execute repo command))
+    (cond
+      ((successful? outcome)
+       (parse-protection item command (as-str (:stdout outcome))))
+      ((unprotected-branch? outcome)
+       (ok branch-protection/unprotected))
+      (else (err (github-failure item command outcome))))))
+
+(type parse-protection
+  (fn ((ref string) (ref command) (ref str))
+    (result branch-protection host-error)))
+
+(defn parse-protection (item command text)
+  (match (protection-contexts text)
+    ((ok names)
+     (ok (branch-protection/protected (->protection-checks :names names
+                                                           :command (clone (:label
+                                                                             command))))))
+    ((err reason)
+     (err (invalid-json item command
+                        "invalid required status checks JSON"
+                        reason)))))
+
+(defn unprotected-branch? (outcome)
+  (contains? (clone (:stderr outcome))
+             unprotected-branch-error))
+
+(type invalid-json
+  (fn ((ref string)
+       (ref command)
+       (ref str)
+       string)
+    host-error))
+
+(defn invalid-json (item command description reason)
+  (lasting-failure (invalid-output item
+                                   (ref (:label command))
+                                   (str description)
+                                   reason)))
