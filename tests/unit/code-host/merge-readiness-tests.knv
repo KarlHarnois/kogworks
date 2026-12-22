@@ -2,9 +2,12 @@
                                merge-readiness-of)
 
 (use code-host/check-start check-start)
-(use code-host/pr-check check-result)
+(use code-host/pr-check check-outcome check-progress)
 (use code-host/pull-request-view base-sync host-gate)
-(use support/factories/pr-checks a-pr-check)
+
+(use support/factories/pr-checks a-check-finish a-pr-check
+                                 finished-with)
+
 (use support/factories/check-runs a-check-run)
 (use support/factories/pull-request-views a-pull-request-view)
 
@@ -14,25 +17,35 @@
          :host-gate gate
          :checks (vec)))
 
-(defn check-of (name result)
+(defn check-of (name progress)
   (assoc (a-pr-check)
          :run (assoc (a-check-run)
                      :name (str name)
                      :start (check-start/started (str "2026-11-30T17:36:34Z")))
-         :result result))
+         :progress progress))
+
+(defn passed-at (finished-at)
+  (check-progress/finished (assoc (a-check-finish)
+                                  :outcome check-outcome/passed
+                                  :finished-at finished-at)))
 
 (defn readiness (view)
   (merge-readiness-of (ref view)))
 
 (deftest a-conflicting-branch-comes-before-failed-checks
   (let (view (assoc (view-of base-sync/conflicting host-gate/held)
-                    :checks (vec (check-of "check" check-result/failed))))
+                    :checks (vec (check-of "check"
+                                           (finished-with
+                                             check-outcome/failed)))))
     (assert (= (readiness view) merge-readiness/conflicting))))
 
 (deftest failed-checks-come-before-a-branch-behind-its-base
   (let (view (assoc (view-of base-sync/behind host-gate/held)
-                    :checks (vec (check-of "check" check-result/failed)
-                                 (check-of "lint" check-result/passed))))
+                    :checks (vec (check-of "check"
+                                           (finished-with check-outcome/failed))
+                                 (check-of "lint"
+                                           (finished-with
+                                             check-outcome/passed)))))
     (assert (= (readiness view)
                (merge-readiness/checks-failed (vec (str "check")))))))
 
@@ -41,8 +54,15 @@
              merge-readiness/behind)))
 
 (deftest an-unknown-base-sync-comes-before-an-open-gate
-  (assert (= (readiness (view-of base-sync/unknown host-gate/open))
-             merge-readiness/unknown)))
+  (let (view (assoc (view-of base-sync/unknown host-gate/open)
+                    :checks (vec (check-of "check"
+                                           (finished-with
+                                             check-outcome/passed)))))
+    (assert (= (readiness view) merge-readiness/unknown))))
+
+(deftest an-unknown-base-sync-without-checks-has-no-checks
+  (assert (= (readiness (view-of base-sync/unknown host-gate/held))
+             merge-readiness/no-checks)))
 
 (deftest a-current-branch-with-an-open-gate-is-ready
   (assert (= (readiness (view-of base-sync/current host-gate/open))
@@ -50,10 +70,15 @@
 
 (deftest a-held-gate-with-a-running-check-waits-on-checks
   (let (view (assoc (view-of base-sync/current host-gate/held)
-                    :checks (vec (check-of "check" check-result/running))))
+                    :checks (vec (check-of "check" check-progress/running))))
     (assert (= (readiness view) merge-readiness/checks-pending))))
 
-(deftest a-held-gate-with-no-running-check-is-not-mergeable
+(deftest a-held-gate-with-every-check-finished-carries-the-last-finish
   (let (view (assoc (view-of base-sync/current host-gate/held)
-                    :checks (vec (check-of "check" check-result/passed))))
-    (assert (= (readiness view) merge-readiness/not-mergeable))))
+                    :checks (vec (check-of "check" (passed-at 30))
+                                 (check-of "lint" (passed-at 20)))))
+    (assert (= (readiness view) (merge-readiness/checks-finished 30)))))
+
+(deftest a-held-gate-without-checks-has-no-checks
+  (assert (= (readiness (view-of base-sync/current host-gate/held))
+             merge-readiness/no-checks)))
