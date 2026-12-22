@@ -1,0 +1,135 @@
+(module
+  "Runs the controller in a child process and waits for it to end.")
+
+(use controller/watch/controller-end controller-end)
+
+(export split-controller split-side)
+
+(def fork-and-wait
+  (rust "{{
+    use std::sync::atomic::{{AtomicI32, Ordering}};
+    static CONTROLLER: AtomicI32 = AtomicI32::new(0);
+    const RELAYED: [libc::c_int; 4] =
+      [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+    extern \"C\" fn relay(signal: libc::c_int,
+                        info: *mut libc::siginfo_t,
+                        _context: *mut libc::c_void) {{
+      let controller = CONTROLLER.load(Ordering::SeqCst);
+      let sent_by_a_process = unsafe {{ (*info).si_code }} <= 0;
+      let missed_by_the_controller = signal == libc::SIGHUP || sent_by_a_process;
+      if controller > 0 && missed_by_the_controller {{
+        unsafe {{ libc::kill(controller, signal) }};
+      }}
+    }}
+
+    fn blocked_signals() -> libc::sigset_t {{
+      unsafe {{
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        let mut previous: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in RELAYED {{
+          libc::sigaddset(&mut set, signal);
+        }}
+        libc::sigprocmask(libc::SIG_BLOCK, &set, &mut previous);
+        previous
+      }}
+    }}
+
+    fn restore_signals(previous: &libc::sigset_t) {{
+      unsafe {{ libc::sigprocmask(libc::SIG_SETMASK, previous, std::ptr::null_mut()) }};
+    }}
+
+    fn relay_signals() {{
+      unsafe {{
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = relay as *const () as usize;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in RELAYED {{
+          libc::sigaction(signal, &action, std::ptr::null_mut());
+        }}
+      }}
+    }}
+
+    #[cfg(target_os = \"linux\")]
+    fn stop_when_the_watcher_ends(watcher: libc::pid_t) {{
+      unsafe {{
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+        if libc::getppid() != watcher {{
+          libc::raise(libc::SIGTERM);
+        }}
+      }}
+    }}
+    #[cfg(not(target_os = \"linux\"))]
+    fn stop_when_the_watcher_ends(_watcher: libc::pid_t) {{}}
+
+    fn wait_for(controller: libc::pid_t) -> Result<std::process::ExitStatus, String> {{
+      use std::os::unix::process::ExitStatusExt;
+      let mut status = 0;
+      while unsafe {{ libc::waitpid(controller, &mut status, 0) }} != controller {{
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {{
+          return Err(error.to_string());
+        }}
+      }}
+      CONTROLLER.store(0, Ordering::SeqCst);
+      Ok(std::process::ExitStatus::from_raw(status))
+    }}
+
+    fn split() -> Result<Option<std::process::ExitStatus>, String> {{
+      let watcher = unsafe {{ libc::getpid() }};
+      let previous = blocked_signals();
+      match unsafe {{ libc::fork() }} {{
+        -1 => {{
+          let error = std::io::Error::last_os_error();
+          restore_signals(&previous);
+          Err(error.to_string())
+        }}
+        0 => {{
+          stop_when_the_watcher_ends(watcher);
+          restore_signals(&previous);
+          Ok(None)
+        }}
+        controller => {{
+          CONTROLLER.store(controller, Ordering::SeqCst);
+          relay_signals();
+          restore_signals(&previous);
+          wait_for(controller).map(Some)
+        }}
+      }}
+    }}
+    split()
+  }}"
+    (fn ()
+      (result (option exit-status) string))))
+
+(def exit-code
+  (rust "{0}.code()"
+    (fn ((ref exit-status)) (option i32))))
+
+(def kill-signal
+  (rust "std::os::unix::process::ExitStatusExt::signal({0}).unwrap_or(0)"
+    (fn ((ref exit-status)) i32)))
+
+(defenum split-side
+  controller
+  (watcher controller-end))
+
+(deftype exit-status (rust "std::process::ExitStatus"))
+
+(type split-controller
+  (fn () (result split-side string)))
+
+(defn split-controller ()
+  (map-ok (fork-and-wait)
+    (fn (ended)
+      (match ended
+        ((some status)
+         (split-side/watcher (status->end (ref status))))
+        (none split-side/controller)))))
+
+(defn status->end (status)
+  (match (exit-code status)
+    ((some code) (controller-end/exited code))
+    (none (controller-end/killed (kill-signal status)))))
