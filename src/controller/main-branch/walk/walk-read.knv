@@ -1,5 +1,5 @@
 (module
-  "Walks down the recent commits of main until the rules of the walk are done, takes the report of the known commit instead of a read, and reads no commit when no check is required.")
+  "Walks down the recent commits of main until the rules of the walk are done, takes the known commit without a read, and reads no commit when no check is required.")
 
 (use code-host/code-host code-host)
 (use controller/main-branch/commit/commit-read read-commit)
@@ -13,29 +13,27 @@
                                               known-commit
                                               known-in)
 
-(use controller/main-branch/walk/seen-commit end-at
-                                             known-already
-                                             read-now
+(use controller/main-branch/walk/seen-commit ->walked-commit
                                              seen-commit
-                                             step-past-seen
-                                             with-seen)
+                                             step-past-seen)
 
-(use controller/main-branch/walk/settled-commit newest-settled
-                                                settled-commit
-                                                walk-end)
+(use controller/main-branch/walk/newest-settled walk-end)
 
 (use controller/main-branch/walk/walk-step first-walk
                                            found-at-end
                                            walk-rules
                                            walk-step)
 
+(use controller/main-branch/walk/walk-trail ->sighting
+                                            main-walked
+                                            new-trail
+                                            sighting
+                                            walked-to
+                                            with-sighting)
+
 (use controller/outage/host-failure host-failure)
 
-(export main-walked read-walk)
-
-(defstruct (main-walked a)
-  :found a
-  :settled (option settled-commit))
+(export read-walk)
 
 (type read-walk
   (where (a w)
@@ -48,8 +46,9 @@
 (defn read-walk (host repo known rules)
   (let-try (main (read-recent-main host repo))
     (if (nothing-required? (ref main))
-      (ok (->main-walked :found (found-at-end rules (first-walk rules))
-                         :settled none))
+      (ok (walked-to (new-trail)
+                     (found-at-end rules (first-walk rules))
+                     walk-end/no-commit-left))
       (walk-from host repo
                  (ref main)
                  (known-in known (:commits main) (:required main))
@@ -67,21 +66,17 @@
 (defn walk-from (host repo main known rules)
   (loop (index 0
          walk (first-walk rules)
-         walked (vec))
+         trail (new-trail))
     (match (commit-at main index)
-      (none (ok (->main-walked :found (found-at-end rules walk)
-                               :settled (newest-settled
-                                          (ref walked)
-                                          walk-end/no-commit-left))))
+      (none (ok (walked-to trail
+                           (found-at-end rules walk)
+                           walk-end/no-commit-left)))
       ((some commit)
-       (let-try (seen (see-commit host repo main (ref known) commit))
-         (let (longer (with-seen walked (ref seen)))
-           (match (step-past-seen rules walk (ref seen))
+       (let-try (sighting (see-commit host repo main (ref known) commit))
+         (let (longer (with-sighting trail (ref sighting)))
+           (match (step-past-seen rules walk (:seen sighting))
              ((done found)
-              (ok (->main-walked :found found
-                                 :settled (newest-settled (ref longer)
-                                                          (end-at (ref
-                                                                    seen))))))
+              (ok (walked-to longer found walk-end/older-commits-unread)))
              ((read-older older) (recur (inc index) older longer)))))))))
 
 (type see-commit
@@ -90,11 +85,16 @@
        (ref recent-main)
        (ref (option known-commit))
        string)
-    (result seen-commit host-failure)))
+    (result sighting host-failure)))
 
 (defn see-commit (host repo main known commit)
   (match (known-at known (ref commit))
-    ((some kept) (ok (known-already (clone (:settled kept)))))
-    (none
-      (let-try (report (read-commit host repo (:required main) (ref commit)))
-        (ok (read-now commit report))))))
+    ((some kept)
+     (ok (->sighting :seen (seen-commit/known (clone (:settled kept)))
+                     :runs-failure none)))
+    (none (let-try (read (read-commit host repo (:required main) (ref commit)))
+            (ok (->sighting :seen (seen-commit/read (->walked-commit
+                                                      :commit commit
+                                                      :report (clone (:report
+                                                                       read))))
+                            :runs-failure (clone (:runs-failure read))))))))

@@ -1,17 +1,22 @@
 (module
-  "Reads the CI runs of a settled commit of main: they must all have finished before the commit becomes known, and a run or an attempt that is new makes the commit unknown again. A check that an app reports without a CI run changes no run, so its failure on a known commit is seen only once a newer commit reports it.")
+  "Reads the CI runs that decide which settled commit of main is known. A check that an app reports without a CI run changes no run, so its failure on a known commit is seen only once a newer commit reports it.")
 
-(use code-host/ci-run finished?)
+(use code-host/ci-run ci-run)
 (use code-host/code-host code-host)
 (use code-host/commits/commit-reads read-commit-runs)
 
-(use controller/main-branch/walk/known-commit ->known-commit
-                                              known-commit)
+(use controller/main-branch/walk/known-commit known-commit
+                                              newly-settled
+                                              still-known)
+
+(use controller/main-branch/walk/known-update known-update
+                                              unchanged
+                                              updated)
 
 (use controller/main-branch/walk/settled-commit settled-commit)
 (use controller/outage/host-failure host-failure)
 
-(export known-after read-unchanged)
+(export read-known-update read-unchanged)
 
 (type read-unchanged
   (fn ((ref code-host)
@@ -21,64 +26,30 @@
 
 (defn read-unchanged (host repo known)
   (match known
-    ((some kept) (kept-if-unchanged host repo kept))
+    ((some kept)
+     (let-try (runs (read-settled-runs host repo (:settled kept)))
+       (ok (still-known kept (ref runs)))))
     (none (ok none))))
 
-(type known-after
+(type read-known-update
   (fn ((ref code-host)
        (ref str)
        (option settled-commit)
-       (ref (option known-commit)))
-    (option known-commit)))
+       (option known-commit))
+    known-update))
 
-(defn known-after (host repo settled known)
-  (match (then-some settled
-           (fn (newest) (known-again host repo newest known)))
-    ((some newest) (some newest))
-    (none (clone known))))
+(defn read-known-update (host repo settled known)
+  (match (newly-settled settled (ref known))
+    ((some newest)
+     (let (read (read-settled-runs host repo (ref newest)))
+       (updated known newest read)))
+    (none (unchanged known))))
 
-(type known-again
+(type read-settled-runs
   (fn ((ref code-host)
        (ref str)
-       settled-commit
-       (ref (option known-commit)))
-    (option known-commit)))
-
-(defn known-again (host repo newest known)
-  (match (kept-for known (ref newest))
-    ((some kept) (some kept))
-    (none (with-finished-runs host repo newest))))
-
-(type kept-for
-  (fn ((ref (option known-commit))
        (ref settled-commit))
-    (option known-commit)))
+    (result (vec ci-run) host-failure)))
 
-(defn kept-for (known newest)
-  (then-some (clone known)
-    (fn (kept)
-      (if (= (:settled kept) newest)
-        (some kept)
-        none))))
-
-(type with-finished-runs
-  (fn ((ref code-host) (ref str) settled-commit)
-    (option known-commit)))
-
-(defn with-finished-runs (host repo settled)
-  (match (read-commit-runs host repo (:commit settled))
-    ((ok runs)
-     (if (every? runs finished?)
-       (some (->known-commit :settled settled :runs runs))
-       none))
-    ((err _) none)))
-
-(type kept-if-unchanged
-  (fn ((ref code-host) (ref str) known-commit)
-    (result (option known-commit) host-failure)))
-
-(defn kept-if-unchanged (host repo kept)
-  (let-try (runs (read-commit-runs host repo (:commit (:settled kept))))
-    (ok (if (= (ref runs) (:runs kept))
-          (some kept)
-          none))))
+(defn read-settled-runs (host repo settled)
+  (read-commit-runs host repo (:commit settled)))

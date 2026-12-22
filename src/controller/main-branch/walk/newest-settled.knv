@@ -1,0 +1,100 @@
+(module
+  "Finds the newest settled commit among the commits that a walk came to: one that passed, with no check of it or of an older commit that failed or whose result can still change.")
+
+(use controller/main-branch/commit/commit-standing awaiting-answers
+                                                   commit-report
+                                                   commit-standing)
+
+(use controller/main-branch/walk/check-answers answered-by
+                                               check-answers
+                                               report->answers
+                                               settled->answers)
+
+(use controller/main-branch/walk/seen-commit seen-commit
+                                             walked-commit)
+
+(use controller/main-branch/walk/settled-commit ->settled-commit
+                                                settled-commit)
+
+(export newest-settled walk-end)
+
+(defenum walk-end
+  no-commit-left
+  older-commits-unread)
+
+(defstruct seen-span
+  :answers (option check-answers)
+  :settled (option settled-commit))
+
+(type newest-settled
+  (fn ((ref (vec seen-commit)) walk-end)
+    (option settled-commit)))
+
+(defn newest-settled (commits end)
+  (let (oldest (->seen-span :answers none :settled none)
+        span (reduce (reverse commits) oldest
+               (fn (older newer)
+                 (span-from newer (ref older) (ref end)))))
+    (clone (:settled span))))
+
+(type span-from
+  (fn ((ref seen-commit)
+       (ref seen-span)
+       (ref walk-end))
+    seen-span))
+
+(defn span-from (seen older end)
+  (match seen
+    ((read walked) (span-from-read walked older end))
+    ((known settled)
+     (->seen-span :answers (some (settled->answers settled))
+                  :settled (some (clone settled))))))
+
+(type span-from-read
+  (fn ((ref walked-commit)
+       (ref seen-span)
+       (ref walk-end))
+    seen-span))
+
+(defn span-from-read (walked older end)
+  (let (answers (match (:answers older)
+                  ((some below)
+                   (answered-by (ref (report->answers (:report walked)))
+                                below))
+                  (none (oldest-answers (:report walked) end))))
+    (->seen-span :settled (match (settled-with walked (ref answers))
+                            ((some newer) (some newer))
+                            (none (clone (:settled older))))
+                 :answers (some answers))))
+
+(type oldest-answers
+  (fn ((ref commit-report) (ref walk-end))
+    check-answers))
+
+(defn oldest-answers (report end)
+  (match end
+    (no-commit-left (report->answers report))
+    (older-commits-unread (report->answers (ref (awaiting-answers report))))))
+
+(type settled-with
+  (fn ((ref walked-commit) (ref check-answers))
+    (option settled-commit)))
+
+(defn settled-with (walked answers)
+  (match (:standing (:report walked))
+    ((passed pass)
+     (if (final? answers)
+       (some (->settled-commit :commit (clone (:commit walked))
+                               :pass (clone pass)
+                               :passed (clone (:passed answers))
+                               :unanswered (clone (:unanswered answers))
+                               :older-broken (clone (:broken answers))))
+       none))
+    (_ none)))
+
+(type final?
+  (fn ((ref check-answers)) bool))
+
+(defn final? (answers)
+  (and (empty? (:failing answers))
+       (empty? (:pending answers))))

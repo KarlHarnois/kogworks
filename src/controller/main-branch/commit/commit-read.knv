@@ -1,7 +1,7 @@
 (module
   "Reads one commit of main through the code host: its checks, and its CI runs when a check failed or has no result although no check runs.")
 
-(use code-host/ci-run ci-run finished?)
+(use code-host/ci-run ci-run)
 (use code-host/code-host code-host)
 (use code-host/commit-check commit-check)
 
@@ -9,10 +9,12 @@
                                     read-commit-runs)
 
 (use controller/main-branch/commit/check-results any-failure?)
+(use controller/main-branch/commit/commit-standing commit-report-of)
 
-(use controller/main-branch/commit/commit-standing awaiting-answers
-                                                   commit-report
-                                                   commit-report-of)
+(use controller/main-branch/commit/runs-check ->checked-report
+                                              checked-report
+                                              needs-runs?
+                                              with-runs)
 
 (use controller/outage/host-failure host-failure)
 
@@ -23,15 +25,21 @@
        (ref str)
        (ref (vec string))
        (ref string))
-    (result commit-report host-failure)))
+    (result checked-report host-failure)))
 
 (defn read-commit (host repo required commit)
   (let-try (checks (read-commit-checks host repo commit)
-            runs (read-failure-runs host repo required (ref checks) commit))
-    (let (report (commit-report-of required (ref checks) (ref runs) commit))
-      (ok (if (may-start-checks? host repo (ref report) (ref runs) commit)
-            (awaiting-answers (ref report))
-            report)))))
+            failure-runs (read-failure-runs host repo
+                                            required
+                                            (ref checks)
+                                            commit))
+    (let (report (commit-report-of required
+                                   (ref checks)
+                                   (ref (unwrap-or (clone failure-runs) (vec)))
+                                   commit))
+      (ok (if (needs-runs? (ref report))
+            (with-runs report (runs-once host repo failure-runs commit))
+            (->checked-report :report report :runs-failure none))))))
 
 (type read-failure-runs
   (fn ((ref code-host)
@@ -39,33 +47,22 @@
        (ref (vec string))
        (ref (vec commit-check))
        (ref string))
-    (result (vec ci-run) host-failure)))
+    (result (option (vec ci-run)) host-failure)))
 
 (defn read-failure-runs (host repo required checks commit)
   (if (any-failure? required checks)
-    (read-commit-runs host repo commit)
-    (ok (vec))))
+    (map-ok (read-commit-runs host repo commit)
+      (fn (runs) (some runs)))
+    (ok none)))
 
-(type may-start-checks?
+(type runs-once
   (fn ((ref code-host)
        (ref str)
-       (ref commit-report)
-       (ref (vec ci-run))
+       (option (vec ci-run))
        (ref string))
-    bool))
+    (result (vec ci-run) host-failure)))
 
-(defn may-start-checks? (host repo report runs commit)
-  (and (not (empty? (:unanswered report)))
-       (empty? (:pending report))
-       (or (not (every? runs finished?))
-           (and (empty? runs)
-                (not (runs-finished? host repo commit))))))
-
-(type runs-finished?
-  (fn ((ref code-host) (ref str) (ref string))
-    bool))
-
-(defn runs-finished? (host repo commit)
-  (match (read-commit-runs host repo commit)
-    ((ok runs) (every? runs finished?))
-    ((err _) false)))
+(defn runs-once (host repo already-read commit)
+  (match already-read
+    ((some runs) (ok runs))
+    (none (read-commit-runs host repo commit))))
