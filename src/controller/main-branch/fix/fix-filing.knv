@@ -1,0 +1,138 @@
+(module
+  "Files one item that fixes a red main and tells the manager about it, unless rmap already holds such an item.")
+
+(use controller/item/listed-item listed-item)
+
+(use controller/main-branch/fix/break-reads read-failed-run-urls
+                                            read-merges
+                                            read-red-range)
+
+(use controller/main-branch/fix/main-break ->main-break
+                                           main-break)
+
+(use controller/main-branch/fix/main-merge builds-of)
+
+(use controller/main-branch/fix/fix-command break->fix-item
+                                            fix-item)
+
+(use controller/main-branch/fix/fix-add add-fix-item)
+
+(use controller/main-branch/fix/suspect require-possible-suspect
+                                        suspect-of
+                                        suspect-sources)
+
+(use controller/main-branch/fix/fix-notice fix-outcome
+                                           tell-known-fix
+                                           tell-main-fix
+                                           untold)
+
+(use controller/main-branch/fix/known/fix-search find-fix)
+
+(use controller/main-branch/fix/known/known-fix sort-items
+                                                sorted-items)
+
+(use controller/main-branch/fix/red-range red-range)
+(use controller/main-branch/main-state red-main)
+(use controller/pass/context/pass-context pass-context)
+(use controller/run/signal stop-pending?)
+
+(export ensure-main-fix)
+
+(type ensure-main-fix
+  (fn ((ref pass-context)
+       (ref (vec listed-item))
+       (ref red-main))
+    (result fix-outcome string)))
+
+(defn ensure-main-fix (context items red)
+  (let-try (_ (require-possible-suspect items)
+            range (read-red-range (:code-host (:settings context))
+                                  (as-str (:repo context))))
+    (match range
+      ((some found) (fix-range context items red (ref found)))
+      (none (ok (untold))))))
+
+(type fix-range
+  (fn ((ref pass-context)
+       (ref (vec listed-item))
+       (ref red-main)
+       (ref red-range))
+    (result fix-outcome string)))
+
+(defn fix-range (context items red range)
+  (let-try (pending (read-merges (:code-host (:settings context))
+                                 (as-str (:repo context))
+                                 (:pending range)))
+    (fix-sorted context
+                (ref (sort-items items
+                                 (ref (builds-of items (ref pending)))))
+                red range)))
+
+(type fix-sorted
+  (fn ((ref pass-context)
+       (ref sorted-items)
+       (ref red-main)
+       (ref red-range))
+    (result fix-outcome string)))
+
+(defn fix-sorted (context sorted red range)
+  (let (items (:without-pending-merges sorted))
+    (let-try (found (find-break context items red range)
+              known (find-fix context
+                              (:candidates sorted)
+                              (:commits range)
+                              (ref (suspect-sources items
+                                                    (:merges (ref found))
+                                                    (:suspect (ref found))))))
+      (match known
+        ((some fix) (tell-known-fix context red (ref fix)))
+        (none (file-unless-stopped context
+                                   (ref (break->fix-item (:roadmap (:config
+                                                                     context))
+                                                         (ref found)
+                                                         items))
+                                   red))))))
+
+(type find-break
+  (fn ((ref pass-context)
+       (ref (vec listed-item))
+       (ref red-main)
+       (ref red-range))
+    (result main-break string)))
+
+(defn find-break (context items red range)
+  (let (host (:code-host (:settings context))
+        repo (as-str (:repo context)))
+    (let-try (merges (read-merges host repo (:commits range))
+              suspect (suspect-of items (ref merges) (:oldest-red range))
+              urls (read-failed-run-urls host repo
+                                         (:failed-checks red)
+                                         (:commits range)))
+      (ok (->main-break :red (clone red)
+                        :run-urls urls
+                        :merges merges
+                        :last-green (clone (:last-green range))
+                        :suspect suspect)))))
+
+(type file-unless-stopped
+  (fn ((ref pass-context)
+       (ref fix-item)
+       (ref red-main))
+    (result fix-outcome string)))
+
+(defn file-unless-stopped (context fix red)
+  (if (stop-pending?)
+    (ok (untold))
+    (file-break context fix red)))
+
+(type file-break
+  (fn ((ref pass-context)
+       (ref fix-item)
+       (ref red-main))
+    (result fix-outcome string)))
+
+(defn file-break (context fix red)
+  (let-try (filed (add-fix-item (:rmap (:settings context))
+                                (as-str (:repo context))
+                                fix))
+    (ok (tell-main-fix context red (ref filed)))))
