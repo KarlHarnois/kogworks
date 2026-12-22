@@ -1,84 +1,90 @@
-(use json parse-json)
-(use controller/merge/check/merge-readiness merge-readiness)
+(use code-host/pr-check check-result)
 
-(use controller/merge/check/merge-state-record mergeable
-                                               pr-state)
+(use code-host/pull-request-view base-sync host-gate
+                                 pull-request-state)
 
 (use controller/merge/merge-step merge-budget merge-step
                                  merge-step-of)
 
-(use controller/merge/check/pr-checks pr-checks)
-(use support/fixtures/controller-fixture read-text)
-(use support/factories/merge-states a-merge-state)
+(use support/factories/pr-checks a-pr-check)
+(use support/factories/pull-request-views a-pull-request-view)
 (use support/factories/merge-targets a-merge-target)
 
 (def approved-head
   "1111111111111111111111111111111111111111")
 
-(defn step-of (state budget)
+(defn step-of (view budget)
   (merge-step-of (ref (approved-target))
-                 (ref state)
+                 (ref view)
                  budget))
 
 (defn approved-target ()
   (assoc (a-merge-target) :head (str approved-head)))
 
-(defn open-at (readiness)
-  (state-at (pr-state/open readiness)))
+(defn ready-view ()
+  (open-view base-sync/current host-gate/open))
 
-(defn state-at (pull-request)
-  (assoc (a-merge-state)
+(defn open-view (sync gate)
+  (assoc (view-at pull-request-state/open)
+         :base-sync sync
+         :host-gate gate))
+
+(defn view-at (state)
+  (assoc (a-pull-request-view)
          :head (str approved-head)
-         :state pull-request
-         :mergeable mergeable/clean
+         :state state
+         :base-sync base-sync/current
+         :host-gate host-gate/open
          :checks (vec)))
 
-(defn fixture-checks (name)
-  (let (text (unwrap-ok (read-text (as-str
-                                     (str "tests/fixtures/gh/" name ".json")))))
-    (unwrap-ok (pr-checks (ref (unwrap-ok (parse-json (as-str text))))))))
-
 (deftest records-a-head-that-moved-from-the-approved-head
-  (let (state (assoc (state-at pr-state/merged)
-                     :head (str "2222222222222222222222222222222222222222")))
-    (assert (= (step-of state merge-budget/available)
+  (let (view (assoc (view-at pull-request-state/merged)
+                    :head (str "2222222222222222222222222222222222222222")))
+    (assert (= (step-of view merge-budget/available)
                merge-step/record-head))))
 
 (deftest closes-a-merged-pull-request
-  (assert (= (step-of (state-at pr-state/merged) merge-budget/available)
+  (assert (= (step-of (view-at pull-request-state/merged)
+                      merge-budget/available)
              merge-step/close)))
 
 (deftest fails-a-pull-request-closed-without-merging
-  (assert (= (step-of (state-at pr-state/closed) merge-budget/available)
+  (assert (= (step-of (view-at pull-request-state/closed)
+                      merge-budget/available)
              merge-step/fail-closed)))
 
 (deftest resolves-a-conflict
-  (let (state (assoc (open-at merge-readiness/ready)
-                     :mergeable mergeable/conflicting))
-    (assert (= (step-of state merge-budget/available)
-               merge-step/resolve-conflict))))
+  (assert (= (step-of (open-view base-sync/conflicting host-gate/held)
+                      merge-budget/available)
+             merge-step/resolve-conflict)))
 
 (deftest sends-failed-checks-back
-  (let (state (assoc (open-at merge-readiness/ready)
-                     :checks (fixture-checks "pr-view-93-failed-checks")))
-    (assert (= (step-of state merge-budget/available)
-               merge-step/send-checks-back))))
+  (let (view (assoc (ready-view)
+                    :checks (vec (assoc (a-pr-check)
+                                        :name (str "check")
+                                        :result check-result/failed))))
+    (assert (= (step-of view merge-budget/available)
+               (merge-step/send-checks-back (vec (str "check")))))))
 
 (deftest merges-a-ready-pull-request-within-the-budget
-  (assert (= (step-of (open-at merge-readiness/ready)
-                      merge-budget/available)
+  (assert (= (step-of (ready-view) merge-budget/available)
              merge-step/merge)))
 
 (deftest waits-with-a-ready-pull-request-once-the-budget-is-spent
-  (assert (= (step-of (open-at merge-readiness/ready) merge-budget/spent)
+  (assert (= (step-of (ready-view) merge-budget/spent)
              merge-step/wait)))
 
 (deftest updates-a-branch-behind-its-base
-  (assert (= (step-of (open-at merge-readiness/behind)
+  (assert (= (step-of (open-view base-sync/behind host-gate/held)
                       merge-budget/spent)
              merge-step/update-branch)))
 
-(deftest waits-for-a-pull-request-that-is-not-ready
-  (assert (= (step-of (open-at merge-readiness/not-ready)
+(deftest waits-for-a-pull-request-with-an-unknown-base-sync
+  (assert (= (step-of (open-view base-sync/unknown host-gate/held)
+                      merge-budget/available)
+             merge-step/wait)))
+
+(deftest waits-for-a-pull-request-that-the-host-holds
+  (assert (= (step-of (open-view base-sync/current host-gate/held)
                       merge-budget/available)
              merge-step/wait)))

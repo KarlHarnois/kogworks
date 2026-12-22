@@ -1,0 +1,119 @@
+(use code-host/github/pull-request-json text->pull-request-view)
+
+(use code-host/pull-request-view base-sync host-gate
+                                 pull-request-state)
+
+(use support/factories/pull-request-views a-pull-request-view)
+(use support/fixtures/controller-fixture read-text)
+
+(defn read-view (name)
+  (unwrap-ok (text->pull-request-view (view name))))
+
+(defn view (name)
+  (unwrap-ok (read-text (as-str (str "tests/fixtures/gh/" name ".json")))))
+
+(defn view-with (mergeable status)
+  (let (text (join (collect (split (as-str (view "pr-view-113-mergeable"))
+                                   "\"BLOCKED\""))
+                   (as-str (str "\"" status "\""))))
+    (join (collect (split (as-str text) "\"MERGEABLE\""))
+          (as-str (str "\"" mergeable "\"")))))
+
+(deftest reads-a-conflicting-open-pull-request
+  (assert (= (read-view "pr-view-53-conflicting")
+             (assoc (a-pull-request-view)
+                    :state pull-request-state/open
+                    :head (str "93d09f2512cc7cc3f94ef22b04e9b6fa035b8acf")
+                    :base (str "main")
+                    :base-sync base-sync/conflicting
+                    :host-gate host-gate/held
+                    :checks (vec)))))
+
+(deftest reads-a-pull-request-behind-its-base
+  (let (found (read-view "pr-view-133-behind"))
+    (assert (= (:base-sync found) base-sync/behind))
+    (assert (= (:host-gate found) host-gate/held))))
+
+(deftest reads-a-blocked-mergeable-pull-request-as-current-and-held
+  (let (found (read-view "pr-view-113-mergeable"))
+    (assert (= (:base-sync found) base-sync/current))
+    (assert (= (:host-gate found) host-gate/held))))
+
+(deftest reads-a-clean-pull-request-as-current-and-open
+  (let (found (read-view "pr-view-93-passed-checks"))
+    (assert (= (:base-sync found) base-sync/current))
+    (assert (= (:host-gate found) host-gate/open))))
+
+(deftest reads-an-unknown-mergeable-state-as-unknown
+  (let (found (read-view "pr-view-97-unknown"))
+    (assert (= (:state found) pull-request-state/open))
+    (assert (= (:base-sync found) base-sync/unknown))))
+
+(deftest reads-a-merged-pull-request-with-an-unknown-mergeable-state
+  (let (found (read-view "pr-view-94-merged"))
+    (assert (= (:state found) pull-request-state/merged))
+    (assert (= (:base-sync found) base-sync/unknown))))
+
+(deftest reads-a-closed-pull-request
+  (assert (= (:state (read-view "pr-view-68-closed"))
+             pull-request-state/closed)))
+
+(deftest reads-the-checks-of-the-pull-request
+  (assert (not (empty? (:checks (read-view "pr-view-93-failed-checks"))))))
+
+(deftest reads-a-dirty-status-as-conflicting
+  (let (text (join (collect (split (as-str (view "pr-view-113-mergeable"))
+                                   "\"BLOCKED\""))
+                   "\"DIRTY\""))
+    (assert (= (:base-sync (unwrap-ok (text->pull-request-view text)))
+               base-sync/conflicting))))
+
+(deftest reads-a-has-hooks-status-as-an-open-gate
+  (let (text (join (collect (split (as-str (view "pr-view-113-mergeable"))
+                                   "\"BLOCKED\""))
+                   "\"HAS_HOOKS\""))
+    (assert (= (:host-gate (unwrap-ok (text->pull-request-view text)))
+               host-gate/open))))
+
+(deftest reads-an-unstable-status-as-an-open-gate
+  (let (text (join (collect (split (as-str (view "pr-view-113-mergeable"))
+                                   "\"BLOCKED\""))
+                   "\"UNSTABLE\""))
+    (assert (= (:host-gate (unwrap-ok (text->pull-request-view text)))
+               host-gate/open))))
+
+(deftest refuses-text-that-is-not-json
+  (assert (err? (text->pull-request-view (str "not json")))))
+
+(deftest refuses-a-view-without-a-head
+  (assert (= (text->pull-request-view (str "{\"state\":\"OPEN\"}"))
+             (err (str "`headRefOid` is missing")))))
+
+(deftest refuses-an-unknown-pull-request-state
+  (let (text (join (collect (split (as-str (view "pr-view-53-conflicting"))
+                                   "\"OPEN\""))
+                   "\"DRAFT\""))
+    (assert (= (text->pull-request-view text)
+               (err (str "unknown pull request state `DRAFT`"))))))
+
+(deftest refuses-an-unknown-mergeable-state
+  (let (text (join (collect (split (as-str (view "pr-view-53-conflicting"))
+                                   "\"CONFLICTING\""))
+                   "\"MAYBE\""))
+    (assert (= (text->pull-request-view text)
+               (err (str "unknown mergeable state `MAYBE`"))))))
+
+(deftest reads-an-unknown-mergeable-state-with-a-clean-status-as-unknown
+  (assert (= (:base-sync (unwrap-ok (text->pull-request-view
+                                      (view-with "UNKNOWN" "CLEAN"))))
+             base-sync/unknown)))
+
+(deftest reads-an-unknown-mergeable-state-with-a-behind-status-as-unknown
+  (assert (= (:base-sync (unwrap-ok (text->pull-request-view
+                                      (view-with "UNKNOWN" "BEHIND"))))
+             base-sync/unknown)))
+
+(deftest reads-an-unknown-status-of-a-mergeable-pull-request-as-unknown
+  (assert (= (:base-sync (unwrap-ok (text->pull-request-view
+                                      (view-with "MERGEABLE" "UNKNOWN"))))
+             base-sync/unknown)))

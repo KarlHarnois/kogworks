@@ -13,8 +13,8 @@
                                       github-reply)
 
 (use controller/outage/outage-failure after-change)
-(use controller/merge/check/merge-state read-merge-state)
-(use controller/merge/check/merge-state-record merge-state)
+(use code-host/code-host code-host view-pull-request)
+(use code-host/pull-request-view pull-request-view)
 (use controller/process/outcome command-detail outcome-code)
 (use controller/worker/hand-back-route hand-back-route)
 
@@ -24,7 +24,6 @@
 (use controller/merge/refresh/update-refusal refused-update-text)
 (use controller/merge/merge-outcome conflict-resolution)
 (use controller/worker/hand-back-record hand-back-reason)
-(use controller/merge/merge-settings merge-settings)
 (use controller/merge/check/merge-target-record merge-target)
 (use controller/merge/merge-command-run run-rmap-merge-step)
 (use controller/rmap/program/rmap-access rmap-access)
@@ -47,46 +46,43 @@
   (fn ((ref rmap-access)
        (ref str)
        (ref hand-back-route)
-       (ref merge-settings)
+       (ref code-host)
        (ref string)
        (ref merge-target)
-       (ref merge-state))
+       (ref pull-request-view))
     (revived (result conflict-resolution controller-error))))
 
-(defn resolve-conflict (rmap repo route settings item target state)
+(defn resolve-conflict (rmap repo route host item target view)
   (let (command (update-branch-command (:pull-request target))
         outcome (execute-github repo command))
     (match (github-reply item command outcome)
-      (succeeded (record-updated-head rmap repo route
-                                      settings item target
-                                      state))
-      (refused (send-refused-back rmap repo route item
-                                  target state outcome))
+      (succeeded (record-updated-head rmap repo route host item target view))
+      (refused (send-refused-back rmap repo route item target view outcome))
       ((failed failure)
        (unrevived (after-change "merge" (err failure)))))))
 
-(defn send-refused-back (rmap repo route item target state outcome)
+(defn send-refused-back (rmap repo route item target view outcome)
   (send-conflict-back rmap repo route item target
-                      (->branch-conflict :base (clone (:base state))
+                      (->branch-conflict :base (clone (:base view))
                                          :failure (update-failure/refused
                                                     (outcome-code outcome)
                                                     (command-detail outcome)))))
 
-(defn read-moved-head (repo settings item target read)
-  (let-try (state (read-merge-state repo item target))
-    (if (= (:head state) (:head target))
-      (wait-for-head repo settings item target read)
-      (ok (some state)))))
+(defn read-moved-head (repo host item target read)
+  (let-try (view (view-pull-request host repo item (:pull-request target)))
+    (if (= (:head view) (:head target))
+      (wait-for-head repo host item target read)
+      (ok (some view)))))
 
-(defn record-updated-head (rmap repo route settings item target state)
+(defn record-updated-head (rmap repo route host item target view)
   (match (after-change "merge"
-                       (read-moved-head repo settings item target 1))
+                       (read-moved-head repo host item target 1))
     ((ok moved)
      (record-moved-or-send-back rmap repo route item target
-                                state moved))
+                                view moved))
     ((err failure) (unrevived (err failure)))))
 
-(defn record-moved-or-send-back (rmap repo route item target state moved)
+(defn record-moved-or-send-back (rmap repo route item target view moved)
   (match moved
     ((some moved)
      (unrevived (map-ok (run-rmap-merge-step
@@ -95,15 +91,15 @@
                         (fn (_) conflict-resolution/updated))))
     (none (send-conflict-back rmap repo route item target
                               (->branch-conflict
-                                :base (clone (:base state))
+                                :base (clone (:base view))
                                 :failure update-failure/stalled)))))
 
-(defn wait-for-head (repo settings item target read)
+(defn wait-for-head (repo host item target read)
   (if (>= read head-reads)
     (ok none)
     (do
       (sleep (seconds head-read-delay-seconds))
-      (read-moved-head repo settings item target (inc read)))))
+      (read-moved-head repo host item target (inc read)))))
 
 (type send-conflict-back
   (fn ((ref rmap-access)
