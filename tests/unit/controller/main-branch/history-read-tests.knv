@@ -2,7 +2,14 @@
 (use code-host/code-host code-host)
 (use code-host/commit-check commit-check commit-outcome)
 (use controller/main-branch/main-recovery known-recovery)
-(use controller/main-branch/recovery-read read-recovery)
+(use controller/main-branch/history-read read-history)
+
+(use controller/main-branch/main-history ->main-history
+                                         main-history)
+
+(use controller/main-branch/main-state ->main-state green-at
+                                       main-verdict)
+
 (use controller/outage/host-failure host-failure)
 (use support/factories/check-runs a-check-run)
 (use support/factories/ci-runs a-ci-run)
@@ -17,6 +24,22 @@
 
 (defn list-green (_repo _branch)
   (ok (vec (str "green-1") (str "green-0"))))
+
+(type list-red
+  (fn ((ref str) (ref string))
+    (result (vec string) host-failure)))
+
+(defn list-red (_repo _branch)
+  (ok (vec (str "running-1")
+           (str "red-1")
+           (str "green-0"))))
+
+(type list-none
+  (fn ((ref str) (ref string))
+    (result (vec string) host-failure)))
+
+(defn list-none (_repo _branch)
+  (ok (vec)))
 
 (type refuse-checks
   (fn ((ref str) (ref string))
@@ -67,22 +90,36 @@
   (ok (vec (assoc (a-ci-run)
                   :progress (ci-run-progress/finished-attempt 2)))))
 
-(type recovery-on (fn (code-host) known-recovery))
+(type history-on (fn (code-host) main-history))
 
-(defn recovery-on (host)
-  (unwrap-ok (read-recovery (ref host) "/repo")))
+(defn history-on (host)
+  (unwrap-ok (read-history (ref host) "/repo")))
 
 (deftest finds-the-oldest-green-commit-after-the-last-red-one
-  (assert (= (recovery-on (checked-host))
-             (known-recovery/found (assoc (a-recovery)
-                                          :commit (str "green-2")
-                                          :failed-checks (vec (str
-                                                                "check")))))))
+  (assert (= (history-on (checked-host))
+             (->main-history :newest (some (green-at (ref (str "green-3"))))
+                             :recovery (known-recovery/found
+                                         (assoc (a-recovery)
+                                                :commit (str "green-2")
+                                                :failed-checks (vec (str "check"))))))))
+
+(deftest finds-the-red-commit-below-a-commit-that-still-runs
+  (assert (= (history-on (assoc (checked-host) :recent-commits list-red))
+             (->main-history :newest (some (->main-state :verdict (main-verdict/red
+                                                                    (vec (str "check")))
+                                                         :head (str "red-1")))
+                             :recovery known-recovery/absent))))
 
 (deftest finds-no-recovery-when-no-recent-commit-was-red
-  (assert (= (recovery-on (assoc (checked-host) :recent-commits list-green))
-             known-recovery/absent)))
+  (assert (= (history-on (assoc (checked-host) :recent-commits list-green))
+             (->main-history :newest (some (green-at (ref (str "green-1"))))
+                             :recovery known-recovery/absent))))
+
+(deftest finds-nothing-on-a-main-without-commits
+  (assert (= (history-on (assoc (checked-host) :recent-commits list-none))
+             (->main-history :newest none
+                             :recovery known-recovery/absent))))
 
 (deftest returns-the-failure-of-a-read
   (let (host (assoc (checked-host) :commit-checks refuse-checks))
-    (assert (err? (read-recovery (ref host) "/repo")))))
+    (assert (err? (read-history (ref host) "/repo")))))
