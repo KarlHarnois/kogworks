@@ -6,9 +6,10 @@
 (use controller/main-branch/main-finding main-finding)
 (use controller/main-branch/main-read read-main-finding)
 (use controller/main-branch/main-recovery known-recovery)
-(use controller/main-branch/walk/settled-commit settled-commit)
+(use controller/main-branch/walk/known-commit known-commit)
 (use controller/main-branch/walk/walk-read main-walked)
 (use controller/outage/host-failure host-failure)
+(use support/factories/ci-runs a-ci-run)
 (use support/factories/failed-commands a-failed-command)
 (use support/factories/required-checks a-required-checks)
 
@@ -18,7 +19,8 @@
 (def states
   (vec "passed" "failed-once" "failed-for-good" "recovered"
        "pending" "rerunning" "cancelled" "unreported"
-       "skipped" "flaked"))
+       "skipped" "flaked" "passed-again-running"
+       "flaked-again-running" "recovered-again-running"))
 
 (def oldest-commits
   (vec "passed+passed#old" "passed+failed-for-good#old"
@@ -69,18 +71,32 @@
 
 (defn settled-name (commits)
   (match (settled-in commits)
-    ((some settled) (clone (:commit settled)))
+    ((some known) (clone (:commit (:settled known))))
     (none (str "none"))))
 
 (type settled-in
-  (fn ((ref str)) (option settled-commit)))
+  (fn ((ref str)) (option known-commit)))
 
 (defn settled-in (commits)
-  (clone (:settled (walked (table-host) commits (ref none)))))
+  (clone (:known (walked (table-host) commits (ref none)))))
+
+(type list-a-new-run
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn list-a-new-run (_repo _commit)
+  (ok (vec (assoc (a-ci-run) :id (str "nightly")))))
+
+(type list-no-run
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn list-no-run (_repo _commit)
+  (ok (vec)))
 
 (type walked
   (fn (code-host (ref str)
-                 (ref (option settled-commit)))
+                 (ref (option known-commit)))
     (main-walked main-finding)))
 
 (defn walked (host commits known)
@@ -119,9 +135,9 @@
         next (walked (guarded-host)
                      "passed+unreported#new passed+unreported#old"
                      (ref known)))
-    (match (clone (:settled next))
+    (match (clone (:known next))
       ((some settled)
-       (assert (= (:commit settled) "passed+unreported#new")))
+       (assert (= (:commit (:settled settled)) "passed+unreported#new")))
       (none (assert false)))))
 
 (deftest knows-a-green-commit-below-a-red-one
@@ -133,18 +149,22 @@
         next (walked (guarded-host)
                      "failed-once+pending passed+passed#old"
                      (ref known)))
-    (assert (= (:settled next) known))))
+    (assert (= (:known next) known))))
 
 (deftest knows-no-commit-while-an-older-one-can-still-fail-its-missing-check
-  (for-each (iter (vec "pending" "rerunning" "failed-once" "cancelled"))
-    (fn (state)
-      (assert (= (settled-name (as-str (str "passed+unreported passed+" state)))
-                 "none")
-              state))))
+  (for-each (iter (vec "pending" "rerunning" "failed-once"
+                       "cancelled" "passed-again-running"
+                       "flaked-again-running"
+                       "recovered-again-running"))
+            (fn (state)
+              (assert (= (settled-name (as-str (str "passed+unreported passed+"
+                                                    state)))
+                         "none")
+                      state))))
 
 (deftest knows-no-commit-whose-missing-check-may-still-start
   (let (host (assoc (table-host) :commit-runs refuse-runs))
-    (assert (none? (clone (:settled
+    (assert (none? (clone (:known
                             (walked host "passed+unreported" (ref none))))))))
 
 (deftest reads-a-known-commit-again-when-the-required-checks-change
@@ -173,3 +193,20 @@
                              "passed+passed#new passed+failed-for-good"
                              (ref known))))
     (assert (not= (:recovery history) known-recovery/absent))))
+
+(deftest knows-no-commit-while-a-check-that-passed-runs-again
+  (for-each (iter (vec "passed-again-running"
+                       "flaked-again-running"
+                       "recovered-again-running"))
+            (fn (state)
+              (assert (= (settled-name (as-str (str state "+passed")))
+                         "none")
+                      state))))
+
+(deftest reads-the-known-commit-again-when-its-runs-change
+  (let (commits "passed+passed#old"
+        known (settled-in commits)
+        rerun-host (assoc (guarded-host) :commit-runs list-a-new-run)
+        emptied-host (assoc (guarded-host) :commit-runs list-no-run))
+    (assert (err? (read-main-finding (ref rerun-host) commits (ref known))))
+    (assert (err? (read-main-finding (ref emptied-host) commits (ref known))))))

@@ -1,5 +1,5 @@
 (module
-  "Walks down the recent commits of main until the rules of the walk are done, takes the report of the commit that it already knows instead of a read, and reads no commit when no check is required.")
+  "Walks down the recent commits of main until the rules of the walk are done, takes the report of the known commit instead of a read while the CI runs of that commit stay the same, and reads no commit when no check is required.")
 
 (use code-host/code-host code-host)
 (use controller/main-branch/commit/commit-read read-commit)
@@ -9,8 +9,15 @@
                                              read-recent-main
                                              recent-main)
 
+(use controller/main-branch/walk/known-commit known-at
+                                              known-commit
+                                              known-in)
+
+(use controller/main-branch/walk/known-read read-unchanged
+                                            with-finished-runs)
+
 (use controller/main-branch/walk/seen-commit end-at
-                                             known-commit
+                                             known-already
                                              read-now
                                              seen-commit
                                              step-past-seen
@@ -18,9 +25,7 @@
 
 (use controller/main-branch/walk/settled-commit newest-settled
                                                 settled-commit
-                                                settled-for?
-                                                walk-end
-                                                walked-commit)
+                                                walk-end)
 
 (use controller/main-branch/walk/walk-step first-walk
                                            found-at-end
@@ -33,13 +38,13 @@
 
 (defstruct (main-walked a)
   :found a
-  :settled (option settled-commit))
+  :known (option known-commit))
 
 (type read-walk
   (where (a w)
     (fn ((ref code-host)
          (ref str)
-         (ref (option settled-commit))
+         (ref (option known-commit))
          (ref (walk-rules a w)))
       (result (main-walked a) host-failure))))
 
@@ -47,30 +52,18 @@
   (let-try (main (read-recent-main host repo))
     (if (nothing-required? (ref main))
       (ok (->main-walked :found (found-at-end rules (first-walk rules))
-                         :settled none))
-      (walk-from host repo
-                 (ref main)
-                 (still-known known (ref main))
-                 rules))))
-
-(type still-known
-  (fn ((ref (option settled-commit))
-       (ref recent-main))
-    (option settled-commit)))
-
-(defn still-known (known main)
-  (then-some (clone known)
-    (fn (settled)
-      (if (settled-for? (ref settled) (:required main))
-        (some settled)
-        none))))
+                         :known none))
+      (let-try (kept (read-unchanged
+                       host repo
+                       (known-in known (:commits main) (:required main))))
+        (walk-from host repo (ref main) kept rules)))))
 
 (type walk-from
   (where (a w)
     (fn ((ref code-host)
          (ref str)
          (ref recent-main)
-         (option settled-commit)
+         (option known-commit)
          (ref (walk-rules a w)))
       (result (main-walked a) host-failure))))
 
@@ -79,45 +72,61 @@
          walk (first-walk rules)
          walked (vec))
     (match (commit-at main index)
-      (none (ok (walked-to (found-at-end rules walk)
-                           (ref walked)
-                           walk-end/no-commit-left
-                           (ref known))))
+      (none (ok (->main-walked :found (found-at-end rules walk)
+                               :known (known-after host repo
+                                                   (newest-settled
+                                                     (ref walked)
+                                                     walk-end/no-commit-left)
+                                                   (ref known)))))
       ((some commit)
        (let-try (seen (see-commit host repo main (ref known) commit))
          (let (longer (with-seen walked (ref seen)))
            (match (step-past-seen rules walk (ref seen))
              ((done found)
-              (ok (walked-to found
-                             (ref longer)
-                             (end-at (ref seen))
-                             (ref known))))
+              (ok (->main-walked :found found
+                                 :known (known-after
+                                          host repo
+                                          (newest-settled (ref longer)
+                                                          (end-at (ref seen)))
+                                          (ref known)))))
              ((read-older older) (recur (inc index) older longer)))))))))
 
 (type see-commit
   (fn ((ref code-host)
        (ref str)
        (ref recent-main)
-       (ref (option settled-commit))
+       (ref (option known-commit))
        string)
     (result seen-commit host-failure)))
 
 (defn see-commit (host repo main known commit)
-  (match (known-commit known (ref commit))
-    ((some seen) (ok seen))
+  (match (known-at known (ref commit))
+    ((some kept) (ok (known-already (clone (:settled kept)))))
     (none
       (let-try (report (read-commit host repo (:required main) (ref commit)))
         (ok (read-now commit report))))))
 
-(type walked-to
-  (where (a)
-    (fn (a (ref (vec walked-commit))
-           walk-end
-           (ref (option settled-commit)))
-      (main-walked a))))
+(type known-after
+  (fn ((ref code-host)
+       (ref str)
+       (option settled-commit)
+       (ref (option known-commit)))
+    (option known-commit)))
 
-(defn walked-to (found walked end known)
-  (->main-walked :found found
-                 :settled (match (newest-settled walked end)
-                            ((some settled) (some settled))
-                            (none (clone known)))))
+(defn known-after (host repo settled known)
+  (match (then-some settled
+           (fn (newest) (known-again host repo newest known)))
+    ((some newest) (some newest))
+    (none (clone known))))
+
+(type known-again
+  (fn ((ref code-host)
+       (ref str)
+       settled-commit
+       (ref (option known-commit)))
+    (option known-commit)))
+
+(defn known-again (host repo newest known)
+  (match (known-at known (:commit newest))
+    ((some kept) (some kept))
+    (none (with-finished-runs host repo newest))))
