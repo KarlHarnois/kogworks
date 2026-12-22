@@ -1,0 +1,123 @@
+(module
+  "Warns the manager once per head that a merging build's pull request still shows no check --stall seconds after rmap recorded the head, records the notice with rmap item notify, and prints its outcome.")
+
+(use controller/clock/controller-clock read-clock)
+(use controller/failure/failure controller-error)
+
+(use controller/failure/merge-failure invalid-output
+                                      rmap-merge-failure)
+
+(use controller/item/notice-kind notice-kind
+                                 notice-kind->text)
+
+(use controller/log/item/item-printer print-delivery)
+(use controller/log/line/sub-line sub-line)
+
+(use controller/manager/notice/notice-outcome notice-outcome
+                                              notice-outcome-sub-lines)
+
+(use controller/manager/notice/notice-send ->item-notice
+                                           item-notice
+                                           send-item-notice)
+
+(use controller/merge/check/merge-target-record merge-target)
+
+(use controller/merge/no-checks/no-checks-notice ->stall-clock
+                                                 no-checks-line
+                                                 no-checks-message
+                                                 no-checks-notice-due?)
+
+(use controller/merge/no-checks/recorded-head head-log-error->message
+                                              latest-recorded-head
+                                              recorded-head)
+
+(use controller/rmap/program/rmap-access run-rmap)
+(use controller/rmap/program/rmap-command rmap-command->label)
+(use controller/rmap/rmap-commands log-command)
+
+(use controller/session/session-route manager-of runner-of
+                                      session-route)
+
+(use json json-error->message parse-json)
+
+(export warn-no-checks)
+
+(type warn-no-checks
+  (fn ((ref session-route) (ref merge-target) int)
+    (result unit controller-error)))
+
+(defn warn-no-checks (route target stall)
+  (let-try (recorded (read-recorded-head route target)
+            now (read-clock))
+    (let (clock (->stall-clock :now now :stall stall))
+      (match recorded
+        ((some found)
+         (ok (if (no-checks-notice-due? target (ref found) (ref clock))
+               (send-warning route target stall)
+               (do))))
+        (none (ok (do)))))))
+
+(type read-recorded-head
+  (fn ((ref session-route) (ref merge-target))
+    (result (option recorded-head) controller-error)))
+
+(defn read-recorded-head (route target)
+  (let (item (:id target)
+        command (log-command item))
+    (match (run-rmap (:rmap route)
+                     (as-str (:repo route))
+                     (ref command))
+      ((ok text)
+       (map-err (text->recorded-head text)
+         (fn (reason)
+           (invalid-output item
+                           (ref (rmap-command->label command))
+                           (str "invalid event log JSON")
+                           reason))))
+      ((err failure)
+       (err (rmap-merge-failure item (ref failure)))))))
+
+(defn text->recorded-head (text)
+  (match (parse-json (as-str text))
+    ((ok log)
+     (map-err (latest-recorded-head (ref log))
+              head-log-error->message))
+    ((err failure) (err (json-error->message failure)))))
+
+(type send-warning
+  (fn ((ref session-route) (ref merge-target) int)
+    unit))
+
+(defn send-warning (route target stall)
+  (let (outcome (send-item-notice (ref (warning-notice route target stall)))
+        _mark (print-delivery (:remote route)
+                              (clone (:id target))
+                              (clone (:title target))
+                              (warning-sub-lines route target (ref outcome))))
+    (do)))
+
+(type warning-notice
+  (fn ((ref session-route) (ref merge-target) int)
+    item-notice))
+
+(defn warning-notice (route target stall)
+  (->item-notice :repo (clone (:repo route))
+                 :rmap (clone (:rmap route))
+                 :runner (runner-of route)
+                 :manager (clone (manager-of route))
+                 :item (clone (:id target))
+                 :kind (notice-kind->text notice-kind/no-checks)
+                 :message (no-checks-message target stall)))
+
+(type warning-sub-lines
+  (fn ((ref session-route)
+       (ref merge-target)
+       (ref notice-outcome))
+    (vec sub-line)))
+
+(defn warning-sub-lines (route target outcome)
+  (let (lines (vec (no-checks-line target)))
+    (for-each (notice-outcome-sub-lines (as-str (manager-of route))
+                                        outcome)
+              (fn (line) (push! lines (clone line))))
+    lines))

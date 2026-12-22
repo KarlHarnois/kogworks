@@ -1,0 +1,123 @@
+(use support/recorded-commands count-command
+                               records-command?)
+
+(use support/brief-reminder with-reminder)
+(use support/factories/value-files a-value-file)
+
+(use support/factories/rmap-events a-fix-round-start-notice
+                                   a-payload-entry
+                                   an-event-document
+                                   event-list->json
+                                   rmap-value text-change)
+
+(use support/fixtures/controller-fixture exit-code
+                                         stderr-text
+                                         write-text)
+
+(use support/fixtures/hand-back-fixture fixing-line
+                                        gh-fixture item-file
+                                        merge-settings
+                                        replace-text run
+                                        sequence-text setup
+                                        view-file)
+
+(def merging-item (str "rm-7cab"))
+
+(def merging-head
+  "26bc33f1d9e790b7c452baa86dbc5c62c8731afa")
+
+(def older-head "f77ab95198afb5e297f6e9cc78df8304e9d8801a")
+
+(def sample-head
+  (str "170ccbfe762dc9398f59211bdf427e0b9dab7518"))
+
+(def long-ago "2026-11-30T19:00:00.000Z")
+
+(def later-than-now "2999-01-01T00:00:00.000Z")
+
+(defn setup-log (name events)
+  (setup name
+         (merge-settings "conflict/conflict-merging-next"
+                         "conflict/conflict-merging-items")
+         (vec (item-file merging-item "conflict/conflict-merging-item")
+              (view-file (str "92") (unchecked-view))
+              (assoc (a-value-file)
+                     :name (log-file)
+                     :text (event-list->json events)))))
+
+(defn unchecked-view ()
+  (replace-text (gh-fixture "pr-view-15251-no-checks")
+                sample-head
+                (str merging-head)))
+
+(defn log-file () (str "log-" merging-item ".json"))
+
+(defn head-recorded (head at)
+  (assoc (an-event-document)
+         :type (str "head-recorded")
+         :item-id (some (clone merging-item))
+         :at (some (str at))
+         :changes (vec (text-change "head_sha" older-head head))))
+
+(defn no-checks-notice ()
+  (assoc (a-fix-round-start-notice)
+         :item-id (some (clone merging-item))
+         :payload (vec (assoc (a-payload-entry)
+                              :key (str "kind")
+                              :value (rmap-value/text (str "no-checks"))))))
+
+(defn notice-lines ()
+  (str "ringleader send fake-manager "
+       (with-reminder (str "fake-manager") (notice-message))
+       "\n" "rmap item notify " merging-item
+       " --session fake-manager --notice no-checks --json\n"))
+
+(defn notice-message ()
+  (str "merge: " merging-item
+       ": PR 92 still shows no check on head " merging-head
+       ", not even a queued one, 900 seconds after rmap recorded that head."
+       " The controller keeps the build merging."
+       " Check why CI did not start. Read `rmap item show "
+       merging-item "`."))
+
+(deftest tells-the-manager-once-per-head-about-a-pull-request-without-checks
+  (let (root (unwrap-ok (setup-log "no-checks-stalled"
+                                   (vec (head-recorded merging-head long-ago))))
+        first (unwrap-ok (run root))
+        _ (unwrap-ok (write-text (as-str (str root "/" (log-file)))
+                                 (as-str (event-list->json (vec (head-recorded
+                                                                  merging-head
+                                                                  long-ago)
+                                                                (no-checks-notice))))))
+        second (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code first) 0))
+    (assert (= (exit-code second) 0))
+    (assert (contains? (as-str (stderr-text first))
+                       "PR 92 shows no check on its head"))
+    (assert (= (count-command sequence (as-str (notice-lines)))
+               1))
+    (assert (= (count-command sequence "ringleader send") 1))
+    (assert (not (records-command? sequence
+                                   (as-str (fixing-line merging-item)))))
+    (assert (not (records-command? sequence "gh pr merge")))))
+
+(deftest sends-a-new-notice-for-a-head-recorded-after-the-last-notice
+  (let (root (unwrap-ok (setup-log "no-checks-new-head"
+                                   (vec (head-recorded older-head long-ago)
+                                        (no-checks-notice)
+                                        (head-recorded merging-head long-ago))))
+        output (unwrap-ok (run root)))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? (sequence-text root)
+                              (as-str (notice-lines))))))
+
+(deftest waits-silently-before-the-stall-time-has-passed
+  (let (root (unwrap-ok (setup-log "no-checks-fresh"
+                                   (vec (head-recorded merging-head
+                                                       later-than-now))))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (not (records-command? sequence "ringleader send")))
+    (assert (not (records-command? sequence "rmap item notify")))))
