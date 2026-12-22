@@ -1,9 +1,8 @@
 (module
-  "Decides what a commit of main says about main, so that a failure counts only when the second attempt of its CI run fails too, even after a later attempt passes.")
+  "Decides what a commit of main says about main, so that a failure counts only when the second attempt of its CI run fails too, and then counts until the failed check passes.")
 
 (use code-host/ci-run ci-run)
 (use code-host/commit-verdict commit-verdict)
-(use code-host/commits/past-failure past-failure)
 
 (use controller/main-branch/main-recovery ->recovery
                                           recovery)
@@ -12,17 +11,12 @@
                                        main-state
                                        main-verdict)
 
-(use controller/main-branch/suite-runs any-failed-for-good?
-                                       any-unfinished?
-                                       failed-for-good-before?
+(use controller/main-branch/red-past red-past)
+
+(use controller/main-branch/suite-runs any-unfinished?
                                        first-attempt-ids)
 
-(export ->due-rerun due-rerun first-finding main-finding
-        runs-finding verdict-finding)
-
-(defenum first-finding
-  (known main-finding)
-  (needs-runs earlier-failure))
+(export ->due-rerun commit-finding due-rerun main-finding)
 
 (defenum main-finding
   unsettled
@@ -36,56 +30,49 @@
   :commit string
   :runs (vec string))
 
-(defstruct earlier-failure
-  :kind failure-kind
-  :suites (vec string))
-
-(defenum failure-kind
-  (failed (vec string))
-  (recovered past-failure)
-  inconclusive)
-
-(type verdict-finding
-  (fn (commit-verdict (ref string)) first-finding))
-
-(defn verdict-finding (verdict commit)
-  (match verdict
-    (green (first-finding/known (settled-finding main-verdict/green commit)))
-    ((red checks)
-     (runs-needed (failure-kind/failed (clone (:names checks)))
-                  (clone (:suites checks))))
-    ((recovered past)
-     (runs-needed (failure-kind/recovered (clone past))
-                  (clone (:rerun-suites past))))
-    ((inconclusive-rerun suites)
-     (runs-needed failure-kind/inconclusive suites))
-    (rerunning (first-finding/known main-finding/undecided-failure))
-    (pending (first-finding/known main-finding/unsettled))
-    (no-verdict (first-finding/known main-finding/unsettled))))
-
-(type runs-finding
-  (fn ((ref earlier-failure)
-       (ref (vec ci-run))
-       (ref string))
+(type commit-finding
+  (fn (commit-verdict (ref red-past)
+                      (ref (vec ci-run))
+                      (ref string))
     main-finding))
 
-(defn runs-finding (failure runs commit)
-  (match (:kind failure)
-    ((failed names)
-     (failed-finding names (:suites failure) runs commit))
-    ((recovered past)
-     (finished-finding (:suites failure)
+(defn commit-finding (verdict past runs commit)
+  (match past
+    (clean (verdict-finding verdict runs commit))
+    ((standing failed-checks)
+     (settled-finding (main-verdict/red (clone failed-checks))
+                      commit))
+    ((recovered failed-checks)
+     (unless-rerun-due (verdict-finding verdict runs commit)
+                       (->recovery :commit (clone commit)
+                                   :failed-checks (clone failed-checks))))))
+
+(type verdict-finding
+  (fn (commit-verdict (ref (vec ci-run))
+                      (ref string))
+    main-finding))
+
+(defn verdict-finding (verdict runs commit)
+  (match verdict
+    (green (settled-finding main-verdict/green commit))
+    ((red suites) (failed-finding (ref suites) runs commit))
+    ((recovered suites)
+     (finished-finding (ref suites)
                        runs
-                       (passed-finding past runs commit)))
-    (inconclusive (finished-finding (:suites failure)
-                                    runs
-                                    main-finding/unsettled))))
+                       (main-finding/flaked (clone commit))))
+    ((inconclusive-rerun suites)
+     (finished-finding (ref suites) runs main-finding/unsettled))
+    (rerunning main-finding/undecided-failure)
+    (pending main-finding/unsettled)
+    (no-verdict main-finding/unsettled)))
 
-(type runs-needed
-  (fn (failure-kind (vec string)) first-finding))
+(type unless-rerun-due
+  (fn (main-finding recovery) main-finding))
 
-(defn runs-needed (kind suites)
-  (first-finding/needs-runs (->earlier-failure :kind kind :suites suites)))
+(defn unless-rerun-due (finding recovery)
+  (match finding
+    ((rerun-due rerun) (main-finding/rerun-due rerun))
+    (_ (main-finding/recovered recovery))))
 
 (type finished-finding
   (fn ((ref (vec string))
@@ -97,36 +84,18 @@
   (if (any-unfinished? suites runs)
     main-finding/undecided-failure finding))
 
-(type passed-finding
-  (fn ((ref past-failure)
-       (ref (vec ci-run))
-       (ref string))
-    main-finding))
-
-(defn passed-finding (past runs commit)
-  (cond
-    ((failed-for-good-before? past runs)
-     (main-finding/recovered (->recovery :commit (clone commit)
-                                         :failed-checks (clone (:names past)))))
-    ((empty? (:rerun-suites past))
-     (settled-finding main-verdict/green commit))
-    (else (main-finding/flaked (clone commit)))))
-
 (type failed-finding
   (fn ((ref (vec string))
-       (ref (vec string))
        (ref (vec ci-run))
        (ref string))
     main-finding))
 
-(defn failed-finding (names suites runs commit)
+(defn failed-finding (suites runs commit)
   (let (first-attempts (first-attempt-ids suites runs))
-    (cond
-      ((any-failed-for-good? suites runs)
-       (settled-finding (main-verdict/red (clone names)) commit))
-      ((empty? first-attempts) main-finding/undecided-failure)
-      (else (main-finding/rerun-due (->due-rerun :commit (clone commit)
-                                                 :runs first-attempts))))))
+    (if (empty? first-attempts)
+      main-finding/undecided-failure
+      (main-finding/rerun-due (->due-rerun :commit (clone commit)
+                                           :runs first-attempts)))))
 
 (type settled-finding
   (fn (main-verdict (ref string)) main-finding))

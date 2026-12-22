@@ -13,9 +13,10 @@
                                               with-older-green)
 
 (use controller/main-branch/history/main-history main-history)
-(use controller/main-branch/main-read read-commit-finding)
-(use controller/main-branch/main-recovery recovery)
+(use controller/main-branch/main-read read-commit)
+(use controller/main-branch/main-recovery ->recovery)
 (use controller/main-branch/main-state main-verdict)
+(use controller/main-branch/red-past red-past)
 (use controller/outage/host-failure host-failure)
 
 (export read-history)
@@ -23,12 +24,6 @@
 (defstruct recent-main
   :commits (vec string)
   :required (vec string))
-
-(defenum past-state
-  green
-  (red (vec string))
-  (recovered recovery)
-  unsettled)
 
 (type read-history
   (fn ((ref code-host) (ref str))
@@ -63,30 +58,35 @@
   (match (get (:commits main) index)
     (none (ok (history-without-red greens)))
     ((some commit)
-     (let-try (finding (read-commit-finding host repo (:required main) commit))
-       (match (past-state-of finding)
-         ((red failed-checks)
-          (ok (history-at-red greens commit failed-checks)))
-         ((recovered recovery)
-          (ok (history-at-recovery greens recovery)))
-         (green (history-from host repo main
+     (let-try (reading (read-commit host repo (:required main) commit))
+       (match (:past reading)
+         ((standing failed-checks)
+          (ok (history-at-red greens commit (clone failed-checks))))
+         ((recovered failed-checks)
+          (ok (history-at-recovery greens
+                                   (->recovery :commit (clone commit)
+                                               :failed-checks (clone failed-checks)))))
+         (clean (history-from host repo main
                               (inc index)
-                              (some (with-older-green greens commit))))
-         (unsettled (history-from host repo main (inc index) greens)))))))
+                              (greens-with greens commit
+                                           (:finding reading)))))))))
 
-(type past-state-of (fn (main-finding) past-state))
+(type greens-with
+  (fn ((option green-run)
+       (ref string)
+       (ref main-finding))
+    (option green-run)))
 
-(defn past-state-of (finding)
+(defn greens-with (greens commit finding)
+  (if (green? finding)
+    (some (with-older-green greens commit))
+    greens))
+
+(type green?
+  (fn ((ref main-finding)) bool))
+
+(defn green? (finding)
   (match finding
-    ((settled state) (settled-state (:verdict state)))
-    ((flaked _) past-state/green)
-    ((recovered recovery) (past-state/recovered recovery))
-    (_ past-state/unsettled)))
-
-(type settled-state
-  (fn ((ref main-verdict)) past-state))
-
-(defn settled-state (verdict)
-  (match verdict
-    (green past-state/green)
-    ((red failed-checks) (past-state/red (clone failed-checks)))))
+    ((settled state) (= (:verdict state) main-verdict/green))
+    ((flaked _) true)
+    (_ false)))

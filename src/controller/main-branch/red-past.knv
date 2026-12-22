@@ -1,0 +1,91 @@
+(module
+  "Tells whether a required check of a commit failed for good, and whether that failure still stands: it stands while a later attempt runs, fails or is cancelled, until the check passes in an attempt that ended.")
+
+(use code-host/ci-run ci-run)
+(use code-host/commit-check commit-check commit-outcome)
+(use code-host/commits/broken-checks broken-check-names)
+(use code-host/check-start later-start?)
+
+(use controller/main-branch/check-attempts attempt-ended?
+                                           failed-for-good?)
+
+(export any-failure? red-past red-past-of)
+
+(defenum red-past
+  clean
+  (standing (vec string))
+  (recovered (vec string)))
+
+(type any-failure?
+  (fn ((ref (vec string))
+       (ref (vec commit-check)))
+    bool))
+
+(defn any-failure? (required checks)
+  (any? (required-checks required checks)
+    (fn (check)
+      (= (:outcome check) commit-outcome/failed))))
+
+(type red-past-of
+  (fn ((ref (vec string))
+       (ref (vec commit-check))
+       (ref (vec ci-run)))
+    red-past))
+
+(defn red-past-of (required checks runs)
+  (let (reported (required-checks required checks)
+        failures (final-failures (ref reported) runs))
+    (cond
+      ((empty? failures) red-past/clean)
+      ((any? failures
+         (fn (failure)
+           (stands? failure (ref reported) runs)))
+       (red-past/standing (broken-check-names checks)))
+      (else (red-past/recovered (broken-check-names checks))))))
+
+(type required-checks
+  (fn ((ref (vec string))
+       (ref (vec commit-check)))
+    (vec commit-check)))
+
+(defn required-checks (required checks)
+  (-> checks
+      (filter (fn (check)
+                (contains? required
+                           (clone (:name (:run check))))))
+      (map (fn (check) (clone check)))
+      collect))
+
+(type final-failures
+  (fn ((ref (vec commit-check))
+       (ref (vec ci-run)))
+    (vec commit-check)))
+
+(defn final-failures (checks runs)
+  (-> checks
+      (filter (fn (check) (failed-for-good? check checks runs)))
+      (map (fn (check) (clone check)))
+      collect))
+
+(type stands?
+  (fn ((ref commit-check)
+       (ref (vec commit-check))
+       (ref (vec ci-run)))
+    bool))
+
+(defn stands? (failure checks runs)
+  (not (any? checks
+         (fn (other)
+           (and (passed-after? other failure)
+                (attempt-ended? other checks runs))))))
+
+(type passed-after?
+  (fn ((ref commit-check) (ref commit-check))
+    bool))
+
+(defn passed-after? (other failure)
+  (and (= (:outcome other) commit-outcome/passed)
+       (= (:name (:run other))
+          (:name (:run failure)))
+       (later-start? (:start (:run other))
+                     (:start (:run failure)))))

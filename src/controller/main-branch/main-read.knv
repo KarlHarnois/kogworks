@@ -10,14 +10,21 @@
 (use code-host/commit-verdict commit-verdict-of)
 (use controller/main-branch/base-branch base-branch)
 
-(use controller/main-branch/main-finding first-finding
-                                         main-finding
-                                         runs-finding
-                                         verdict-finding)
+(use controller/main-branch/main-finding commit-finding
+                                         main-finding)
 
+(use controller/main-branch/red-past any-failure? red-past
+                                     red-past-of)
+
+(use code-host/ci-run ci-run)
+(use code-host/commit-check commit-check)
 (use controller/outage/host-failure host-failure)
 
-(export read-commit-finding read-main-finding)
+(export commit-reading read-commit read-main-finding)
+
+(defstruct commit-reading
+  :past red-past
+  :finding main-finding)
 
 (type read-main-finding
   (fn ((ref code-host) (ref str))
@@ -29,22 +36,36 @@
       (ok main-finding/unsettled)
       (read-commits-finding host repo (ref commits)))))
 
-(type read-commit-finding
+(type read-commit
   (fn ((ref code-host)
        (ref str)
        (ref (vec string))
        (ref string))
-    (result main-finding host-failure)))
+    (result commit-reading host-failure)))
 
-(defn read-commit-finding (host repo required commit)
-  (let-try (checks (read-commit-checks host repo commit))
-    (match (verdict-finding (commit-verdict-of required (ref checks))
-                            commit)
-      ((known finding) (ok finding))
-      ((needs-runs failure)
-       (map-ok (read-commit-runs host repo commit)
-         (fn (runs)
-           (runs-finding (ref failure) (ref runs) commit)))))))
+(defn read-commit (host repo required commit)
+  (let-try (checks (read-commit-checks host repo commit)
+            runs (read-failure-runs host repo required (ref checks) commit))
+    (let (past (red-past-of required (ref checks) (ref runs)))
+      (ok (->commit-reading :finding (commit-finding (commit-verdict-of required
+                                                                        (ref checks))
+                                                     (ref past)
+                                                     (ref runs)
+                                                     commit)
+                            :past past)))))
+
+(type read-failure-runs
+  (fn ((ref code-host)
+       (ref str)
+       (ref (vec string))
+       (ref (vec commit-check))
+       (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn read-failure-runs (host repo required checks commit)
+  (if (any-failure? required checks)
+    (read-commit-runs host repo commit)
+    (ok (vec))))
 
 (type read-commits-finding
   (fn ((ref code-host)
@@ -70,7 +91,7 @@
   (match (get commits index)
     (none (ok main-finding/unsettled))
     ((some commit)
-     (let-try (finding (read-commit-finding host repo required commit))
-       (if (= finding main-finding/unsettled)
+     (let-try (reading (read-commit host repo required commit))
+       (if (= (:finding reading) main-finding/unsettled)
          (newest-finding host repo required commits (inc index))
-         (ok finding))))))
+         (ok (clone (:finding reading))))))))

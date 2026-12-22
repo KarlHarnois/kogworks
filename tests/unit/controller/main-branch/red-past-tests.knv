@@ -1,0 +1,234 @@
+(use code-host/check-start check-start)
+(use code-host/ci-run ci-run ci-run-progress)
+(use code-host/commit-check commit-check commit-outcome)
+
+(use controller/main-branch/red-past any-failure? red-past
+                                     red-past-of)
+
+(use support/factories/check-runs a-check-run)
+(use support/factories/ci-runs a-ci-run)
+(use support/factories/commit-checks a-commit-check)
+
+(type past-after
+  (fn ((vec commit-outcome) ci-run-progress) red-past))
+
+(defn past-after (outcomes progress)
+  (past-of (push-checks outcomes)
+           (vec (run-of "push" progress))))
+
+(type past-of
+  (fn ((vec commit-check) (vec ci-run))
+    red-past))
+
+(defn past-of (checks runs)
+  (red-past-of (ref (vec (str "check") (str "factory")))
+               (ref checks)
+               (ref runs)))
+
+(type push-checks
+  (fn ((vec commit-outcome))
+    (vec commit-check)))
+
+(defn push-checks (outcomes)
+  (collect (map (range 0 (len outcomes))
+             (fn (hour)
+               (check-at "check" "push" hour (clone (at outcomes hour)))))))
+
+(type check-at
+  (fn ((ref str) (ref str) int commit-outcome)
+    commit-check))
+
+(defn check-at (name suite hour outcome)
+  (assoc (a-commit-check)
+         :run (assoc (a-check-run)
+                     :name (str name)
+                     :start (check-start/started
+                              (str "2026-12-20T1" hour ":00:00Z")))
+         :outcome outcome
+         :suite (str suite)))
+
+(type run-of
+  (fn ((ref str) ci-run-progress) ci-run))
+
+(defn run-of (suite progress)
+  (assoc (a-ci-run) :suite (str suite) :progress progress))
+
+(defn finished (attempt)
+  (ci-run-progress/finished-attempt attempt))
+
+(defn running (attempt)
+  (ci-run-progress/unfinished-attempt attempt))
+
+(type stands? (fn (red-past) bool))
+
+(defn stands? (past)
+  (match past
+    ((standing names) (contains? names (str "check")))
+    (_ false)))
+
+(type recovered? (fn (red-past) bool))
+
+(defn recovered? (past)
+  (match past
+    ((recovered names) (contains? names (str "check")))
+    (_ false)))
+
+(deftest is-clean-until-a-second-attempt-failed
+  (assert (= (past-after (vec commit-outcome/passed) (finished 1))
+             red-past/clean))
+  (assert (= (past-after (vec commit-outcome/failed) (finished 1))
+             red-past/clean))
+  (assert (= (past-after (vec commit-outcome/failed) (running 2))
+             red-past/clean))
+  (assert (= (past-after (vec commit-outcome/failed commit-outcome/running)
+                         (running 2))
+             red-past/clean))
+  (assert (= (past-after (vec commit-outcome/failed commit-outcome/failed)
+                         (running 2))
+             red-past/clean))
+  (assert (= (past-after (vec commit-outcome/failed commit-outcome/undecided)
+                         (finished 2))
+             red-past/clean)))
+
+(deftest stays-clean-on-every-attempt-after-a-flake
+  (assert (= (past-after (vec commit-outcome/failed commit-outcome/passed)
+                         (finished 2))
+             red-past/clean))
+  (assert (= (past-after (vec commit-outcome/failed commit-outcome/passed)
+                         (running 3))
+             red-past/clean))
+  (assert (= (past-after (vec commit-outcome/failed
+                              commit-outcome/passed
+                              commit-outcome/running)
+                         (running 3))
+             red-past/clean))
+  (assert (= (past-after (vec commit-outcome/failed
+                              commit-outcome/passed
+                              commit-outcome/passed)
+                         (finished 3))
+             red-past/clean))
+  (assert (= (past-after (vec commit-outcome/failed
+                              commit-outcome/undecided
+                              commit-outcome/undecided)
+                         (finished 3))
+             red-past/clean)))
+
+(deftest stays-clean-when-the-rerun-ends-between-the-two-reads
+  (assert (= (past-after (vec commit-outcome/failed commit-outcome/running)
+                         (finished 2))
+             red-past/clean)))
+
+(deftest stands-once-the-second-attempt-failed
+  (assert (stands? (past-after (vec commit-outcome/failed commit-outcome/failed)
+                               (finished 2))))
+  (assert (stands? (past-after (vec commit-outcome/failed) (finished 2)))))
+
+(deftest stands-while-a-later-attempt-runs
+  (assert (stands? (past-after (vec commit-outcome/failed commit-outcome/failed)
+                               (running 3))))
+  (assert (stands? (past-after (vec commit-outcome/failed
+                                    commit-outcome/failed
+                                    commit-outcome/running)
+                               (running 3))))
+  (assert (stands? (past-after (vec commit-outcome/failed
+                                    commit-outcome/failed
+                                    commit-outcome/passed)
+                               (running 3)))))
+
+(deftest stands-when-a-later-attempt-fails-or-is-cancelled
+  (assert (stands? (past-after (vec commit-outcome/failed
+                                    commit-outcome/failed
+                                    commit-outcome/failed)
+                               (finished 3))))
+  (assert (stands? (past-after (vec commit-outcome/failed
+                                    commit-outcome/failed
+                                    commit-outcome/undecided)
+                               (finished 3))))
+  (assert (stands? (past-after (vec commit-outcome/failed
+                                    commit-outcome/failed
+                                    commit-outcome/undecided
+                                    commit-outcome/running)
+                               (running 4)))))
+
+(deftest recovers-when-a-later-attempt-passes
+  (assert (recovered? (past-after (vec commit-outcome/failed
+                                       commit-outcome/failed
+                                       commit-outcome/passed)
+                                  (finished 3)))))
+
+(deftest stays-recovered-until-another-attempt-fails
+  (let (recovered (vec commit-outcome/failed
+                       commit-outcome/failed
+                       commit-outcome/passed))
+    (assert (recovered? (past-after (clone recovered) (running 4)))))
+  (assert (recovered? (past-after (vec commit-outcome/failed
+                                       commit-outcome/failed
+                                       commit-outcome/passed
+                                       commit-outcome/running)
+                                  (running 4))))
+  (assert (recovered? (past-after (vec commit-outcome/failed
+                                       commit-outcome/failed
+                                       commit-outcome/passed
+                                       commit-outcome/undecided)
+                                  (finished 4))))
+  (assert (stands? (past-after (vec commit-outcome/failed
+                                    commit-outcome/failed
+                                    commit-outcome/passed
+                                    commit-outcome/failed)
+                               (finished 4)))))
+
+(deftest stands-while-one-of-two-failed-checks-has-not-passed
+  (let (checks (vec (check-at "check" "push" 0 commit-outcome/failed)
+                    (check-at "factory" "push" 0 commit-outcome/failed)
+                    (check-at "check" "push" 1 commit-outcome/failed)
+                    (check-at "factory" "push" 1 commit-outcome/failed)
+                    (check-at "check" "push" 2 commit-outcome/passed)
+                    (check-at "factory" "push" 2 commit-outcome/undecided)))
+    (assert (= (past-of checks
+                        (vec (run-of "push" (finished 3))))
+               (red-past/standing (vec (str "check")
+                                       (str "factory")
+                                       (str "check")
+                                       (str "factory")
+                                       (str "factory")))))))
+
+(deftest stands-when-a-skipped-check-first-fails-on-the-second-attempt
+  (assert (stands? (past-of
+                     (vec (check-at "factory" "push" 0 commit-outcome/failed)
+                          (check-at "check" "push" 0 commit-outcome/skipped)
+                          (check-at "factory" "push" 1 commit-outcome/passed)
+                          (check-at "check" "push" 2 commit-outcome/failed)
+                          (check-at "check" "push" 3 commit-outcome/running))
+                     (vec (run-of "push" (running 3)))))))
+
+(deftest stands-until-another-suite-passes-the-failed-check
+  (let (failures (fn (outcome)
+                   (vec (check-at "check" "push" 0 commit-outcome/failed)
+                        (check-at "check" "push" 1 commit-outcome/failed)
+                        (check-at "check" "schedule" 2 outcome)))
+        runs (fn (progress)
+               (vec (run-of "push" (finished 2))
+                    (run-of "schedule" progress))))
+    (assert (stands? (past-of (failures commit-outcome/running)
+                              (runs (running 1)))))
+    (assert (stands? (past-of (failures commit-outcome/undecided)
+                              (runs (finished 1)))))
+    (assert (recovered? (past-of (failures commit-outcome/passed)
+                                 (runs (finished 1)))))))
+
+(deftest a-failure-without-a-run-stands-until-the-check-passes
+  (assert (stands? (past-of (push-checks (vec commit-outcome/failed))
+                            (vec))))
+  (assert (recovered? (past-of (push-checks (vec commit-outcome/failed
+                                                 commit-outcome/passed))
+                               (vec)))))
+
+(deftest ignores-a-check-that-is-not-required
+  (let (checks (vec (check-at "coverage" "push" 0 commit-outcome/failed)))
+    (assert (not (any-failure? (ref (vec (str "check")))
+                               (ref checks))))
+    (assert (any-failure? (ref (vec (str "coverage")))
+                          (ref checks)))
+    (assert (= (past-of checks
+                        (vec (run-of "push" (finished 2))))
+               red-past/clean))))

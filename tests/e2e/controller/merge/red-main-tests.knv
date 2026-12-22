@@ -40,6 +40,37 @@
   red
   recovered)
 
+(defenum third-attempt
+  passed
+  running
+  cancelled)
+
+(type held-root
+  (fn ((ref str) third-attempt) string))
+
+(defn held-root (name attempt)
+  (let (root (merging-root name main-history/red))
+    (rerun-red-commit (ref root) attempt)
+    (write-view (ref root)
+                "101"
+                (failed-view first-head "cargo (ubuntu-latest)"))
+    (write (ref root)
+           "view-101-after-update.json"
+           (passed-view moved-head))
+    (write-view (ref root) "103" (passed-view second-head))
+    (for-each (iter (vec "main" red-commit))
+      (fn (base)
+        (write-comparison (ref root)
+                          (deref base)
+                          first-head "missing")
+        (write-comparison (ref root)
+                          (deref base)
+                          second-head "missing")
+        (write-comparison (ref root)
+                          (deref base)
+                          moved-head "contained")))
+    root))
+
 (type merging-root
   (fn ((ref str) main-history) string))
 
@@ -61,6 +92,47 @@
                     (deref number)
                     (passed-view "unlisted"))))
     root))
+
+(type rerun-red-commit
+  (fn ((ref string) third-attempt) unit))
+
+(defn rerun-red-commit (root attempt)
+  (let (failed (fixture "gh/main/check-runs-failed.json"))
+    (write root
+           (as-str (str "check-runs-" red-commit ".json"))
+           (str (clone failed)
+                (replaced (clone failed) "2026-12-14T" "2026-12-15T")
+                (third-check-runs failed attempt)))
+    (write root
+           (as-str (str "ci-runs-" red-commit ".json"))
+           (-> (fixture "gh/main/ci-runs-failed.json")
+               (replaced "\"attempt\":1" "\"attempt\":3")
+               (replaced "\"status\":\"completed\"" (third-status attempt))))
+    (write root "commits-count" (str "0"))))
+
+(defn third-check-runs (failed attempt)
+  (-> failed
+      (replaced "2026-12-14T" "2026-12-16T")
+      (replaced "\"conclusion\":\"failure\""
+                (third-conclusion attempt))
+      (replaced "\"status\":\"completed\"" (third-status attempt))))
+
+(type third-conclusion
+  (fn ((ref third-attempt)) (ref str)))
+
+(defn third-conclusion (attempt)
+  (match attempt
+    (passed "\"conclusion\":\"success\"")
+    (running "\"conclusion\":null")
+    (cancelled "\"conclusion\":\"cancelled\"")))
+
+(type third-status
+  (fn ((ref third-attempt)) (ref str)))
+
+(defn third-status (attempt)
+  (match attempt
+    (running "\"status\":\"in_progress\"")
+    (_ "\"status\":\"completed\"")))
 
 (type setup
   (fn ((ref str) main-history fake-settings) string))
@@ -93,25 +165,13 @@
            (replaced (fixture "gh/main/ci-runs-failed.json")
                      "\"attempt\":1" "\"attempt\":2"))))
 
-(type rerun-red-commit
-  (fn ((ref string)) unit))
+(type holds-every-build?
+  (fn ((ref string)) bool))
 
-(defn rerun-red-commit (root)
-  (let (failed (fixture "gh/main/check-runs-failed.json"))
-    (write root
-           (as-str (str "check-runs-" red-commit ".json"))
-           (str (clone failed) (passed-a-day-later failed)))
-    (write root
-           (as-str (str "ci-runs-" red-commit ".json"))
-           (replaced (fixture "gh/main/ci-runs-failed.json")
-                     "\"attempt\":1" "\"attempt\":3"))
-    (write root "commits-count" (str "0"))))
-
-(defn passed-a-day-later (check-runs)
-  (-> check-runs
-      (replaced "\"conclusion\":\"failure\""
-                "\"conclusion\":\"success\"")
-      (replaced "2026-12-14T" "2026-12-15T")))
+(defn holds-every-build? (sequence)
+  (not (or (records-command? sequence "gh pr merge")
+           (records-command? sequence "gh pr update-branch")
+           (records-command? sequence "rmap item advance"))))
 
 (defn commits-of (history)
   (match history
@@ -122,6 +182,14 @@
                     ","
                     (commit-entry red-commit "")
                     "]"))))
+
+(defn red-above-green ()
+  (str "["
+       (commit-entry red-commit
+                     (as-str (str "\"" green-commit "\"")))
+       ","
+       (commit-entry green-commit "")
+       "]"))
 
 (defn commit-entry (sha parents)
   (str "{\"sha\":\"" sha "\",\"parents\":[" parents "]}"))
@@ -262,34 +330,31 @@
       (assert (= (count-command (ref sequence) "gh pr update-branch") 1)))))
 
 (deftest resumes-one-held-build-at-a-time-when-the-red-commit-passes-on-a-rerun
-  (let (root (merging-root "rerun" main-history/red))
-    (write-view (ref root)
-                "101"
-                (failed-view first-head "cargo (ubuntu-latest)"))
-    (write (ref root)
-           "view-101-after-update.json"
-           (passed-view moved-head))
-    (write-view (ref root) "103" (passed-view second-head))
-    (for-each (iter (vec "main" red-commit))
-      (fn (base)
-        (write-comparison (ref root)
-                          (deref base)
-                          first-head "missing")
-        (write-comparison (ref root)
-                          (deref base)
-                          second-head "missing")
-        (write-comparison (ref root)
-                          (deref base)
-                          moved-head "contained")))
-    (assert (not (records-command? (ref (run-once (ref root)))
-                                   "gh pr update-branch")))
-    (rerun-red-commit (ref root))
+  (let (root (held-root "rerun" third-attempt/running))
+    (assert (holds-every-build? (ref (run-once (ref root)))))
+    (rerun-red-commit (ref root) third-attempt/passed)
     (let (sequence (run-once (ref root)))
       (assert (= (count-command (ref sequence) "gh pr update-branch 101")
                  1))
       (assert (= (count-command (ref sequence) "gh pr update-branch") 1))
       (assert (not (records-command? (ref sequence) "gh pr merge")))
       (assert (not (records-command? (ref sequence) "rmap item advance"))))))
+
+(deftest holds-every-build-when-the-third-attempt-of-the-red-main-is-cancelled
+  (let (root (held-root "cancelled" third-attempt/cancelled))
+    (write (ref root) "commits-1.json" (red-above-green))
+    (write (ref root) "commits-2.json" (red-above-green))
+    (assert (holds-every-build? (ref (run-once (ref root)))))))
+
+(deftest dispatches-no-other-build-while-the-third-attempt-of-the-red-main-runs
+  (let (root (setup "dispatch-rerun" main-history/red
+                    (default-settings (next-list->json (vec))
+                                      (ready-list->json
+                                        (vec (ready-item "rm-7d28" "build"))))))
+    (rerun-red-commit (ref root) third-attempt/running)
+    (write-bug-items (ref root))
+    (assert (not (records-command? (ref (run-once (ref root)))
+                                   "rmap item claim")))))
 
 (deftest updates-one-held-build-while-its-new-head-is-not-visible-yet
   (let (root (merging-root "slow-head" main-history/recovered))
