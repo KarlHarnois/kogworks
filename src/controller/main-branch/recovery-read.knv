@@ -1,0 +1,74 @@
+(module
+  "Finds the last recovery of main among its recent commits, so a controller that starts after main turned green still knows it.")
+
+(use code-host/code-host code-host read-required-checks)
+(use code-host/commits/commit-reads read-recent-commits)
+(use controller/main-branch/base-branch base-branch)
+(use controller/main-branch/main-finding main-finding)
+(use controller/main-branch/main-read read-commit-finding)
+
+(use controller/main-branch/main-recovery ->recovery
+                                          known-recovery)
+
+(use controller/main-branch/main-state main-verdict)
+(use controller/outage/host-failure host-failure)
+
+(export read-recovery)
+
+(defstruct recent-main
+  :commits (vec string)
+  :required (vec string))
+
+(type read-recovery
+  (fn ((ref code-host) (ref str))
+    (result known-recovery host-failure)))
+
+(defn read-recovery (host repo)
+  (let-try (commits (read-recent-commits host repo (ref (str base-branch)))
+            required (read-required-checks host repo (ref (str base-branch))))
+    (recovery-from host repo
+                   (ref (->recent-main :commits commits
+                                       :required (clone (:names required))))
+                   0 none)))
+
+(type recovery-from
+  (fn ((ref code-host)
+       (ref str)
+       (ref recent-main)
+       int
+       (option string))
+    (result known-recovery host-failure)))
+
+(defn recovery-from (host repo main index oldest-green)
+  (match (get (:commits main) index)
+    (none (ok known-recovery/absent))
+    ((some commit)
+     (let-try (finding (read-commit-finding host repo (:required main) commit))
+       (match (verdict-of finding)
+         ((some (red failed-checks))
+          (ok (recovery-at oldest-green failed-checks)))
+         ((some green)
+          (recovery-from host repo main
+                         (inc index)
+                         (some (clone commit))))
+         (none (recovery-from host repo main (inc index) oldest-green)))))))
+
+(type verdict-of
+  (fn (main-finding) (option main-verdict)))
+
+(defn verdict-of (finding)
+  (match finding
+    ((settled state) (some (clone (:verdict state))))
+    ((flaked _) (some main-verdict/green))
+    (_ none)))
+
+(type recovery-at
+  (fn ((option string) (vec string))
+    known-recovery))
+
+(defn recovery-at (commit failed-checks)
+  (match commit
+    ((some green)
+     (known-recovery/found (->recovery :commit green
+                                       :failed-checks failed-checks)))
+    (none known-recovery/absent)))

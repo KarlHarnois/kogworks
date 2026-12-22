@@ -1,0 +1,88 @@
+(use code-host/ci-run ci-run ci-run-progress)
+(use code-host/code-host code-host)
+(use code-host/commit-check commit-check commit-outcome)
+(use controller/main-branch/main-recovery known-recovery)
+(use controller/main-branch/recovery-read read-recovery)
+(use controller/outage/host-failure host-failure)
+(use support/factories/check-runs a-check-run)
+(use support/factories/ci-runs a-ci-run)
+(use support/factories/code-hosts a-code-host)
+(use support/factories/commit-checks a-commit-check)
+(use support/factories/failed-commands a-failed-command)
+(use support/factories/recoveries a-recovery)
+
+(type list-green
+  (fn ((ref str) (ref string))
+    (result (vec string) host-failure)))
+
+(defn list-green (_repo _branch)
+  (ok (vec (str "green-1") (str "green-0"))))
+
+(type refuse-checks
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn refuse-checks (_repo _commit)
+  (err (host-failure/lasting (a-failed-command))))
+
+(defn checked-host ()
+  (assoc (a-code-host)
+         :recent-commits list-recovered
+         :commit-checks check-by-name
+         :commit-runs list-second-attempt))
+
+(type list-recovered
+  (fn ((ref str) (ref string))
+    (result (vec string) host-failure)))
+
+(defn list-recovered (_repo _branch)
+  (ok (vec (str "green-3")
+           (str "running-2")
+           (str "green-2")
+           (str "running-1")
+           (str "red-1")
+           (str "green-0"))))
+
+(type check-by-name
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn check-by-name (_repo commit)
+  (ok (vec (assoc (a-commit-check)
+                  :run (assoc (a-check-run) :name (str "check"))
+                  :outcome (outcome-named (as-str commit))))))
+
+(defn outcome-named (commit)
+  (match commit
+    ("red-1" commit-outcome/failed)
+    ("running-1" commit-outcome/running)
+    ("running-2" commit-outcome/running)
+    (_ commit-outcome/passed)))
+
+(type list-second-attempt
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn list-second-attempt (_repo _commit)
+  (ok (vec (assoc (a-ci-run)
+                  :progress (ci-run-progress/finished-attempt 2)))))
+
+(type recovery-on (fn (code-host) known-recovery))
+
+(defn recovery-on (host)
+  (unwrap-ok (read-recovery (ref host) "/repo")))
+
+(deftest finds-the-oldest-green-commit-after-the-last-red-one
+  (assert (= (recovery-on (checked-host))
+             (known-recovery/found (assoc (a-recovery)
+                                          :commit (str "green-2")
+                                          :failed-checks (vec (str
+                                                                "check")))))))
+
+(deftest finds-no-recovery-when-no-recent-commit-was-red
+  (assert (= (recovery-on (assoc (checked-host) :recent-commits list-green))
+             known-recovery/absent)))
+
+(deftest returns-the-failure-of-a-read
+  (let (host (assoc (checked-host) :commit-checks refuse-checks))
+    (assert (err? (read-recovery (ref host) "/repo")))))

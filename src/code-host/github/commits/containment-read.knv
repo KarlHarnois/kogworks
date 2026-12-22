@@ -1,0 +1,59 @@
+(module
+  "Asks GitHub with gh api how many commits of a base the history of a head lacks.")
+
+(use code-host/commits/containment containment)
+(use code-host/github/github-command github-host-failure)
+(use controller/outage/host-failure host-failure)
+(use controller/process execute)
+(use controller/process/command ->command command)
+(use controller/process/failed-command unreadable-output)
+(use controller/process/outcome successful?)
+
+(use json/fields field-error->message required-number
+                 whole-number)
+
+(use json json-error->message parse-json)
+
+(export read-containment text->containment)
+
+(type read-containment
+  (fn ((ref str) (ref string) (ref string))
+    (result containment host-failure)))
+
+(defn read-containment (repo base head)
+  (let (command (compare-command base head)
+        outcome (execute repo (ref command)))
+    (if (successful? outcome)
+      (map-err (text->containment (as-str (:stdout outcome)))
+        (fn (reason)
+          (host-failure/lasting (unreadable-output (ref (:label command))
+                                                   "invalid comparison JSON"
+                                                   (as-str reason)))))
+      (err (github-host-failure (ref command) outcome)))))
+
+(type text->containment
+  (fn ((ref str))
+    (result containment string)))
+
+(defn text->containment (text)
+  (let-try (document (map-err (parse-json text) json-error->message)
+            count-text (map-err (required-number (ref document)
+                                                 "behind_by"
+                                                 "behind_by")
+                                field-error->message)
+            count (map-err (whole-number (ref count-text)
+                                         (ref (str "behind_by")))
+                           field-error->message))
+    (ok (if (= count 0) containment/contained containment/missing))))
+
+(type compare-command
+  (fn ((ref string) (ref string)) command))
+
+(defn compare-command (base head)
+  (let (path (str "repos/{owner}/{repo}/compare/" base "..." head))
+    (->command :program (str "gh")
+               :args (vec (str "api")
+                          (clone path)
+                          (str "--jq")
+                          (str "{behind_by}"))
+               :label (str "gh api " path))))
