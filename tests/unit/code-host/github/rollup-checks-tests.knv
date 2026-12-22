@@ -1,17 +1,22 @@
 (use json parse-json)
 (use code-host/github/rollup-checks rollup-checks)
 (use code-host/check-start check-start)
-(use code-host/pr-check check-result)
-(use support/factories/pr-checks a-pr-check)
+(use code-host/pr-check check-outcome check-progress)
+(use support/factories/pr-checks a-check-finish a-pr-check)
 (use support/factories/check-runs a-check-run)
 (use support/fixtures/controller-fixture read-text)
 
 (def failed-run-start "2026-11-30T17:36:46Z")
 
+(def failed-run-finish "2026-11-30T17:36:55Z")
+
 (def unset-time "0001-01-01T00:00:00Z")
 
 (defn failed-checks-view ()
   (unwrap-ok (read-text "tests/fixtures/gh/pr-view-93-failed-checks.json")))
+
+(defn commit-statuses-view ()
+  (unwrap-ok (read-text "tests/fixtures/gh/pr-view-1-commit-statuses.json")))
 
 (defn first-check (view)
   (clone (at (checks-of view) 0)))
@@ -19,13 +24,24 @@
 (defn checks-of (view)
   (unwrap-ok (rollup-checks (ref (unwrap-ok (parse-json (as-str view)))))))
 
-(defn a-status (name start result finished-at)
+(defn a-status (name start progress)
   (assoc (a-pr-check)
          :run (assoc (a-check-run)
                      :name (str name)
                      :start (check-start/started (str start)))
-         :result result
-         :finished-at finished-at))
+         :progress progress))
+
+(defn finished (outcome finished-at)
+  (check-progress/finished (assoc (a-check-finish)
+                                  :outcome outcome
+                                  :finished-at finished-at)))
+
+(defn failure-of (view)
+  (unwrap-err (rollup-checks (ref (unwrap-ok (parse-json (as-str view)))))))
+
+(defn with-text (view found replacement)
+  (join (collect (split (as-str view) found))
+        replacement))
 
 (deftest reads-the-start-of-a-check-run
   (assert (= (first-check (failed-checks-view))
@@ -33,13 +49,10 @@
                     :run (assoc (a-check-run)
                                 :name (str "check")
                                 :start (check-start/started (str failed-run-start)))
-                    :result check-result/failed
-                    :finished-at (some 1796060215)))))
+                    :progress (finished check-outcome/failed 1796060215)))))
 
 (deftest reads-an-unset-start-as-not-started
-  (let (view (join (collect (split (as-str (failed-checks-view))
-                                   failed-run-start))
-                   unset-time))
+  (let (view (with-text (failed-checks-view) failed-run-start unset-time))
     (assert (= (:start (:run (first-check view)))
                check-start/not-started))))
 
@@ -50,22 +63,35 @@
 (deftest reads-a-check-run-in-progress-as-running
   (let (view (unwrap-ok (read-text
                           "tests/fixtures/gh/pr-view-97-running-checks.json")))
-    (assert (= (:result (first-check view)) check-result/running))
-    (assert (= (:finished-at (first-check view)) none))))
+    (assert (= (:progress (first-check view)) check-progress/running))))
 
 (deftest reads-commit-statuses-as-failed-running-and-passed
-  (let (view (unwrap-ok (read-text
-                          "tests/fixtures/gh/pr-view-1-commit-statuses.json")))
+  (let (view (commit-statuses-view))
     (assert
       (= (checks-of view)
          (vec (a-status "ci/error" "2026-12-22T01:57:00Z"
-                        check-result/failed
-                        (some 1797904620))
+                        (finished check-outcome/failed 1797904620))
               (a-status "ci/failure" "2026-12-22T01:56:59Z"
-                        check-result/failed
-                        (some 1797904619))
+                        (finished check-outcome/failed 1797904619))
               (a-status "ci/pending" "2026-12-22T01:57:02Z"
-                        check-result/running none)
+                        check-progress/running)
               (a-status "ci/success" "2026-12-22T01:57:02Z"
-                        check-result/passed
-                        (some 1797904622)))))))
+                        (finished check-outcome/passed 1797904622)))))))
+
+(deftest refuses-a-finished-check-run-with-an-unreadable-finish-time
+  (assert (= (failure-of (with-text (failed-checks-view)
+                                    failed-run-finish
+                                    "yesterday"))
+             (str "`statusCheckRollup[].completedAt` is not an RFC 3339 timestamp"))))
+
+(deftest refuses-a-finished-check-run-without-a-finish-time
+  (assert (= (failure-of (with-text (failed-checks-view)
+                                    failed-run-finish
+                                    unset-time))
+             (str "`statusCheckRollup[].completedAt` is missing"))))
+
+(deftest refuses-a-finished-commit-status-with-an-unreadable-time
+  (assert (= (failure-of (with-text (commit-statuses-view)
+                                    "2026-12-22T01:57:00Z"
+                                    "yesterday"))
+             (str "`statusCheckRollup[].startedAt` is not an RFC 3339 timestamp"))))

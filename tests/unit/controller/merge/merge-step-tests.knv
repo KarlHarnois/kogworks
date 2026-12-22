@@ -1,6 +1,6 @@
 (use code-host/commits/containment containment)
 (use code-host/check-start check-start)
-(use code-host/pr-check check-result)
+(use code-host/pr-check check-outcome check-progress)
 (use controller/merge/hold/merge-hold merge-hold)
 (use support/factories/recoveries a-recovery)
 
@@ -11,7 +11,10 @@
                                  merge-step-of)
 
 (use controller/merge/stalled/merge-stall merge-stall)
-(use support/factories/pr-checks a-pr-check)
+
+(use support/factories/pr-checks a-check-finish a-pr-check
+                                 finished-with)
+
 (use support/factories/check-runs a-check-run)
 (use support/factories/pull-request-views a-pull-request-view)
 (use support/factories/merge-targets a-merge-target)
@@ -46,7 +49,7 @@
 (defn failed-check (name)
   (assoc (a-pr-check)
          :run (assoc (a-check-run) :name (str name))
-         :result check-result/failed))
+         :progress (finished-with check-outcome/failed)))
 
 (defn approved-target ()
   (assoc (a-merge-target) :head (str approved-head)))
@@ -59,9 +62,9 @@
          :base-sync sync
          :host-gate gate))
 
-(defn checked-view (sync result)
+(defn checked-view (sync progress)
   (assoc (open-view sync host-gate/held)
-         :checks (vec (assoc (a-pr-check) :result result))))
+         :checks (vec (assoc (a-pr-check) :progress progress))))
 
 (defn finished-view ()
   (assoc (open-view base-sync/current host-gate/held)
@@ -72,19 +75,22 @@
 (defn finished-check (name finished-at)
   (assoc (a-pr-check)
          :run (assoc (a-check-run) :name (str name))
-         :result check-result/passed
-         :finished-at (some finished-at)))
+         :progress (passed-at finished-at)))
 
-(defn check-run-at (start result finished-at)
+(defn passed-at (finished-at)
+  (check-progress/finished (assoc (a-check-finish)
+                                  :outcome check-outcome/passed
+                                  :finished-at finished-at)))
+
+(defn check-run-at (start progress)
   (assoc (a-pr-check)
          :run (assoc (a-check-run)
                      :name (str "check")
                      :start (check-start/started (str start)))
-         :result result
-         :finished-at finished-at))
+         :progress progress))
 
 (defn warn-blocked ()
-  (merge-step/warn-stalled (merge-stall/checks-done (some last-finish))))
+  (merge-step/warn-stalled (merge-stall/checks-done last-finish)))
 
 (defn view-at (state)
   (assoc (a-pull-request-view)
@@ -120,7 +126,8 @@
                     :checks (vec (assoc (a-pr-check)
                                         :run (assoc (a-check-run)
                                                     :name (str "check"))
-                                        :result check-result/failed))))
+                                        :progress (finished-with
+                                                    check-outcome/failed)))))
     (assert (= (step-of view merge-budget/available)
                (merge-step/send-checks-back (vec (str "check")))))))
 
@@ -138,7 +145,8 @@
              merge-step/update-branch)))
 
 (deftest waits-for-a-checked-pull-request-with-an-unknown-base-sync
-  (assert (= (step-of (checked-view base-sync/unknown check-result/passed)
+  (assert (= (step-of (checked-view base-sync/unknown
+                                    (finished-with check-outcome/passed))
                       merge-budget/available)
              merge-step/wait)))
 
@@ -149,11 +157,9 @@
 (deftest waits-while-an-earlier-run-of-a-check-runs-beside-a-later-passed-run
   (let (view (assoc (open-view base-sync/current host-gate/held)
                     :checks (vec (check-run-at "2026-12-22T19:43:35Z"
-                                               check-result/running
-                                               none)
+                                               check-progress/running)
                                  (check-run-at "2026-12-22T19:43:40Z"
-                                               check-result/passed
-                                               (some last-finish)))))
+                                               (passed-at last-finish)))))
     (assert (= (step-of view merge-budget/available) merge-step/wait))
     (assert (= (held-step-of view merge-budget/available
                              (red-main containment/contained))
@@ -174,7 +180,7 @@
              merge-step/wait)))
 
 (deftest waits-for-a-running-check
-  (assert (= (step-of (checked-view base-sync/current check-result/running)
+  (assert (= (step-of (checked-view base-sync/current check-progress/running)
                       merge-budget/available)
              merge-step/wait)))
 
