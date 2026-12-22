@@ -1,0 +1,94 @@
+(module
+  "Makes sure during a controller pass that a red main has its fix item, and logs a failure to file it once until the reason changes.")
+
+(use controller/item/listed-item listed-item)
+(use controller/log/log-mark last-line)
+(use controller/main-branch/fix/fix-filing ensure-main-fix)
+(use controller/main-branch/fix/fix-notice fix-outcome)
+
+(use controller/main-branch/fix/fix-progress fix-progress
+                                             unfiled-because?
+                                             up-to-date?)
+
+(use controller/main-branch/main-state red-main red-main-of)
+
+(use controller/pass/context/pass-context pass-context
+                                          pass-remote)
+
+(use controller/run/run-clock quiet-after-mark)
+(use controller/run/run-printer print-status)
+(use controller/run/run-state run-state)
+(use controller/run/signal stop-pending?)
+
+(export main-fix-step)
+
+(type main-fix-step
+  (fn ((ref pass-context)
+       run-state
+       (ref (vec listed-item)))
+    run-state))
+
+(defn main-fix-step (context state items)
+  (match (known-red-main (ref state))
+    ((some red) (fix-step context state items (ref red)))
+    (none (assoc state :main-fix fix-progress/unsettled))))
+
+(type known-red-main
+  (fn ((ref run-state)) (option red-main)))
+
+(defn known-red-main (state)
+  (then-some (clone (:state (:main state)))
+    (fn (main) (red-main-of (ref main)))))
+
+(type fix-step
+  (fn ((ref pass-context)
+       run-state
+       (ref (vec listed-item))
+       (ref red-main))
+    run-state))
+
+(defn fix-step (context state items red)
+  (if (or (stop-pending?)
+          (up-to-date? (:main-fix state) items red))
+    state
+    (after-filing context state
+                  (ensure-main-fix context items red))))
+
+(type after-filing
+  (fn ((ref pass-context) run-state (result fix-outcome string))
+    run-state))
+
+(defn after-filing (context state filed)
+  (match filed
+    ((ok outcome)
+     (assoc (heard context state (:mark outcome))
+            :main-fix (clone (:progress outcome))))
+    ((err reason) (after-failure context state reason))))
+
+(type after-failure
+  (fn ((ref pass-context) run-state string) run-state))
+
+(defn after-failure (context state reason)
+  (if (or (stop-pending?)
+          (unfiled-because? (:main-fix state) (ref reason)))
+    state
+    (with-logged-failure context state reason)))
+
+(type with-logged-failure
+  (fn ((ref pass-context) run-state string) run-state))
+
+(defn with-logged-failure (context state reason)
+  (let (mark (print-status (ref (pass-remote context))
+                           (as-str (str "cannot file the fix of main: "
+                                        reason))))
+    (assoc (heard context state mark)
+           :main-fix (fix-progress/unfiled reason))))
+
+(type heard
+  (fn ((ref pass-context) run-state last-line) run-state))
+
+(defn heard (context state mark)
+  (let (quiet (quiet-after-mark (clone (:quiet state))
+                                mark
+                                (:started (:settings context))))
+    (assoc state :quiet quiet)))
