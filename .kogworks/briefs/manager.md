@@ -29,6 +29,18 @@
 
 **Leave every message to the build session to the controller.**
 
+## Red main
+
+**Triage the fix item when you get a `main-red` notice.** The fix item is the build that the notice names. Triage the fix item although `rmap next` does not list it for you.
+
+1. Run `rmap item show <fix item id>`. Its description names the red commit, the failing checks, the CI run, the merges since the last green commit and the suspect.
+2. Read the log of each failing check in the CI run, and find the cause.
+3. If a merge caused the failure, record the cause and the merge as a ruling on the fix item. The controller dispatches the fix item.
+4. If something outside the repository caused the failure, rerun the failed checks of the CI run. When main is green, drop the fix item with `rmap item drop <fix item id> --reason '<cause>'`.
+5. If you cannot find the cause, record what you ruled out as a ruling on the fix item.
+
+**NEVER file a second fix item for the same red commit.**
+
 ## Type signatures
 
 **Lean toward fewer type signatures.** A needless signature is a `type` signature that inference does not need.
