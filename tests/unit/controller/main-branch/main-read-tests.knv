@@ -1,0 +1,76 @@
+(use code-host/commit-check commit-check commit-outcome)
+(use controller/failure/failure controller-error)
+(use controller/main-branch/main-read read-main-state)
+
+(use controller/main-branch/main-state ->main-state
+                                       main-verdict)
+
+(use controller/outage/outage-failure host-error)
+(use support/factories/code-hosts a-code-host)
+(use support/factories/commit-checks a-commit-check)
+
+(type list-three
+  (fn ((ref str) (ref string))
+    (result (vec string) host-error)))
+
+(defn list-three (_repo _branch)
+  (ok (vec (str "running")
+           (str "failed")
+           (str "passed"))))
+
+(type list-none
+  (fn ((ref str) (ref string))
+    (result (vec string) host-error)))
+
+(defn list-none (_repo _branch)
+  (ok (vec)))
+
+(type check-by-name
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-error)))
+
+(defn check-by-name (_repo commit)
+  (ok (vec (assoc (a-commit-check)
+                  :outcome (outcome-named (as-str commit))))))
+
+(defn outcome-named (commit)
+  (match commit
+    ("running" commit-outcome/running)
+    ("failed" commit-outcome/failed)
+    (_ commit-outcome/passed)))
+
+(type check-running
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-error)))
+
+(defn check-running (_repo _commit)
+  (ok (vec (assoc (a-commit-check) :outcome commit-outcome/running))))
+
+(type refuse-checks
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-error)))
+
+(defn refuse-checks (_repo _commit)
+  (err (host-error/lasting controller-error/clock-unreadable)))
+
+(deftest takes-the-verdict-of-the-newest-commit-that-has-one
+  (let (host (assoc (a-code-host)
+                    :recent-commits list-three
+                    :commit-checks check-by-name))
+    (assert (= (unwrap-ok (read-main-state (ref host) "/repo"))
+               (some (->main-state :verdict main-verdict/red
+                                   :head (str "failed")))))))
+
+(deftest has-no-state-when-no-commit-has-a-verdict
+  (let (host (assoc (a-code-host)
+                    :recent-commits list-three
+                    :commit-checks check-running))
+    (assert (none? (unwrap-ok (read-main-state (ref host) "/repo"))))))
+
+(deftest has-no-state-without-commits
+  (let (host (assoc (a-code-host) :recent-commits list-none))
+    (assert (none? (unwrap-ok (read-main-state (ref host) "/repo"))))))
+
+(deftest returns-the-failure-of-a-read
+  (let (host (assoc (a-code-host) :commit-checks refuse-checks))
+    (assert (err? (read-main-state (ref host) "/repo")))))
