@@ -1,15 +1,23 @@
 (module
   "Decides what a commit of main says about main, so that a failure counts only when the second attempt of its CI run fails too.")
 
-(use code-host/ci-run ci-run ci-run-progress)
+(use code-host/ci-run ci-run)
+(use code-host/commit-verdict commit-verdict)
 
 (use controller/main-branch/main-state ->main-state
                                        main-state
                                        main-verdict)
 
-(export ->due-rerun due-rerun failed-finding
-        inconclusive-finding main-finding passed-finding
-        recovered-finding)
+(use controller/main-branch/suite-runs any-failed-for-good?
+                                       any-unfinished?
+                                       first-attempt-ids)
+
+(export ->due-rerun due-rerun first-finding main-finding
+        runs-finding verdict-finding)
+
+(defenum first-finding
+  (known main-finding)
+  (needs-runs earlier-failure))
 
 (defenum main-finding
   unsettled
@@ -22,30 +30,61 @@
   :commit string
   :runs (vec string))
 
-(type passed-finding
-  (fn ((ref string)) main-finding))
+(defstruct earlier-failure
+  :kind failure-kind
+  :suites (vec string))
 
-(defn passed-finding (commit)
-  (settled-finding main-verdict/green commit))
+(defenum failure-kind
+  failed
+  recovered
+  inconclusive)
 
-(type recovered-finding
-  (fn ((ref (vec string))
+(type verdict-finding
+  (fn (commit-verdict (ref string)) first-finding))
+
+(defn verdict-finding (verdict commit)
+  (match verdict
+    (green (first-finding/known (settled-finding main-verdict/green commit)))
+    ((red suites) (runs-needed failure-kind/failed suites))
+    ((recovered suites)
+     (runs-needed failure-kind/recovered suites))
+    ((inconclusive-rerun suites)
+     (runs-needed failure-kind/inconclusive suites))
+    (rerunning (first-finding/known main-finding/undecided-failure))
+    (pending (first-finding/known main-finding/unsettled))
+    (no-verdict (first-finding/known main-finding/unsettled))))
+
+(type runs-finding
+  (fn ((ref earlier-failure)
        (ref (vec ci-run))
        (ref string))
     main-finding))
 
-(defn recovered-finding (suites runs commit)
-  (if (any? (runs-of suites runs) unfinished?)
-    main-finding/undecided-failure
-    (main-finding/flaked (clone commit))))
+(defn runs-finding (failure runs commit)
+  (match (:kind failure)
+    (failed (failed-finding (:suites failure) runs commit))
+    (recovered (finished-finding (:suites failure)
+                                 runs
+                                 (main-finding/flaked (clone commit))))
+    (inconclusive (finished-finding (:suites failure)
+                                    runs
+                                    main-finding/unsettled))))
 
-(type inconclusive-finding
-  (fn ((ref (vec string)) (ref (vec ci-run)))
+(type runs-needed
+  (fn (failure-kind (vec string)) first-finding))
+
+(defn runs-needed (kind suites)
+  (first-finding/needs-runs (->earlier-failure :kind kind :suites suites)))
+
+(type finished-finding
+  (fn ((ref (vec string))
+       (ref (vec ci-run))
+       main-finding)
     main-finding))
 
-(defn inconclusive-finding (suites runs)
-  (if (any? (runs-of suites runs) unfinished?)
-    main-finding/undecided-failure main-finding/unsettled))
+(defn finished-finding (suites runs finding)
+  (if (any-unfinished? suites runs)
+    main-finding/undecided-failure finding))
 
 (type failed-finding
   (fn ((ref (vec string))
@@ -54,12 +93,9 @@
     main-finding))
 
 (defn failed-finding (suites runs commit)
-  (let (failed-runs (runs-of suites runs)
-        first-attempts (first-attempt-ids (ref failed-runs)))
+  (let (first-attempts (first-attempt-ids suites runs))
     (cond
-      ((or (any? failed-runs failed-again?)
-           (any? suites
-             (fn (suite) (without-run? suite runs))))
+      ((any-failed-for-good? suites runs)
        (settled-finding main-verdict/red commit))
       ((empty? first-attempts) main-finding/undecided-failure)
       (else (main-finding/rerun-due (->due-rerun :commit (clone commit)
@@ -70,46 +106,3 @@
 
 (defn settled-finding (verdict commit)
   (main-finding/settled (->main-state :verdict verdict :head (clone commit))))
-
-(type unfinished?
-  (fn ((ref ci-run)) bool))
-
-(defn unfinished? (run)
-  (= (:progress run) ci-run-progress/unfinished))
-
-(type runs-of
-  (fn ((ref (vec string)) (ref (vec ci-run)))
-    (vec ci-run)))
-
-(defn runs-of (suites runs)
-  (-> runs
-      (filter (fn (run)
-                (contains? suites (clone (:suite run)))))
-      (map (fn (run) (clone run)))
-      collect))
-
-(type first-attempt-ids
-  (fn ((ref (vec ci-run))) (vec string)))
-
-(defn first-attempt-ids (runs)
-  (-> runs
-      (filter (fn (run)
-                (= (:progress run) (ci-run-progress/finished-attempt 1))))
-      (map (fn (run) (clone (:id run))))
-      collect))
-
-(type failed-again?
-  (fn ((ref ci-run)) bool))
-
-(defn failed-again? (run)
-  (match (:progress run)
-    ((finished-attempt attempt) (> attempt 1))
-    (unfinished false)))
-
-(type without-run?
-  (fn ((ref string) (ref (vec ci-run)))
-    bool))
-
-(defn without-run? (suite runs)
-  (not (any? runs
-         (fn (run) (= (:suite run) suite)))))

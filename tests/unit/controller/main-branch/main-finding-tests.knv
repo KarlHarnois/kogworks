@@ -1,12 +1,12 @@
 (use code-host/ci-run ci-run ci-run-progress)
+(use code-host/commit-verdict commit-verdict)
 
-(use controller/main-branch/main-finding ->due-rerun
-                                         failed-finding
-                                         inconclusive-finding
+(use controller/main-branch/main-finding first-finding
                                          main-finding
-                                         passed-finding
-                                         recovered-finding)
+                                         runs-finding
+                                         verdict-finding)
 
+(use support/factories/due-reruns a-due-rerun)
 (use controller/main-branch/main-state main-verdict)
 (use support/factories/ci-runs a-ci-run)
 (use support/factories/main-states a-main-state)
@@ -40,70 +40,99 @@
     (assoc (a-main-state) :verdict verdict :head (clone commit))))
 
 (defn rerun-of (runs)
-  (main-finding/rerun-due (->due-rerun :commit (clone commit) :runs runs)))
+  (main-finding/rerun-due
+    (assoc (a-due-rerun) :commit (clone commit) :runs runs)))
 
-(deftest a-passed-commit-settles-main-as-green
-  (assert (= (passed-finding commit) (settled-at main-verdict/green))))
+(type finding-of
+  (fn (commit-verdict (vec ci-run)) main-finding))
+
+(defn finding-of (verdict runs)
+  (match (verdict-finding verdict commit)
+    ((known finding) finding)
+    ((needs-runs failure)
+     (runs-finding (ref failure) (ref runs) commit))))
+
+(type known? (fn (commit-verdict) bool))
+
+(defn known? (verdict)
+  (match (verdict-finding verdict commit)
+    ((known _) true)
+    ((needs-runs _) false)))
+
+(deftest a-green-commit-settles-main-as-green
+  (assert (= (finding-of commit-verdict/green (vec))
+             (settled-at main-verdict/green))))
+
+(deftest a-pending-commit-settles-nothing
+  (assert (= (finding-of commit-verdict/pending (vec))
+             main-finding/unsettled)))
+
+(deftest a-commit-without-a-verdict-settles-nothing
+  (assert (= (finding-of commit-verdict/no-verdict (vec))
+             main-finding/unsettled)))
+
+(deftest a-rerunning-commit-is-undecided
+  (assert (= (finding-of commit-verdict/rerunning (vec))
+             main-finding/undecided-failure)))
+
+(deftest only-a-verdict-with-a-failure-needs-the-runs
+  (assert (known? commit-verdict/green))
+  (assert (known? commit-verdict/pending))
+  (assert (known? commit-verdict/rerunning))
+  (assert (known? commit-verdict/no-verdict))
+  (assert (not (known? (commit-verdict/red (clone suites)))))
+  (assert (not (known? (commit-verdict/recovered (clone suites)))))
+  (assert (not (known? (commit-verdict/inconclusive-rerun (clone suites))))))
 
 (deftest a-first-failed-attempt-is-due-for-a-rerun
-  (assert (= (failed-finding suites
-                             (ref (vec (finished-run "1" "first-suite" 1)
-                                       (finished-run "2" "other-suite" 1)))
-                             commit)
+  (assert (= (finding-of (commit-verdict/red (clone suites))
+                         (vec (finished-run "1" "first-suite" 1)
+                              (finished-run "2" "other-suite" 1)))
              (rerun-of (vec (str "1"))))))
 
 (deftest a-failed-run-that-still-runs-is-undecided
-  (assert (= (failed-finding suites
-                             (ref (vec (unfinished-run "1" "first-suite")))
-                             commit)
+  (assert (= (finding-of (commit-verdict/red (clone suites))
+                         (vec (unfinished-run "1" "first-suite")))
              main-finding/undecided-failure)))
 
 (deftest a-failed-second-attempt-settles-main-as-red
-  (assert (= (failed-finding suites
-                             (ref (vec (finished-run "1" "first-suite" 2)))
-                             commit)
+  (assert (= (finding-of (commit-verdict/red (clone suites))
+                         (vec (finished-run "1" "first-suite" 2)))
              (settled-at main-verdict/red))))
 
 (deftest a-failure-without-a-run-to-rerun-settles-main-as-red
-  (assert (= (failed-finding suites
-                             (ref (vec (finished-run "2" "other-suite" 1)))
-                             commit)
+  (assert (= (finding-of (commit-verdict/red (clone suites))
+                         (vec (finished-run "2" "other-suite" 1)))
              (settled-at main-verdict/red))))
 
 (deftest one-failed-second-attempt-settles-main-beside-a-first-attempt
-  (assert (= (failed-finding two-suites
-                             (ref (vec (finished-run "1" "first-suite" 1)
-                                       (finished-run "2" "second-suite" 2)))
-                             commit)
+  (assert (= (finding-of (commit-verdict/red (clone two-suites))
+                         (vec (finished-run "1" "first-suite" 1)
+                              (finished-run "2" "second-suite" 2)))
              (settled-at main-verdict/red))))
 
 (deftest only-the-finished-first-attempts-are-due-for-a-rerun
-  (assert (= (failed-finding two-suites
-                             (ref (vec (finished-run "1" "first-suite" 1)
-                                       (unfinished-run "2" "second-suite")))
-                             commit)
+  (assert (= (finding-of (commit-verdict/red (clone two-suites))
+                         (vec (finished-run "1" "first-suite" 1)
+                              (unfinished-run "2" "second-suite")))
              (rerun-of (vec (str "1"))))))
 
 (deftest a-commit-that-passed-on-a-finished-rerun-is-a-flake
-  (assert (= (recovered-finding suites
-                                (ref (vec (finished-run "1" "first-suite" 2)))
-                                commit)
+  (assert (= (finding-of (commit-verdict/recovered (clone suites))
+                         (vec (finished-run "1" "first-suite" 2)))
              (main-finding/flaked (clone commit)))))
 
 (deftest a-commit-whose-rerun-still-runs-is-undecided
-  (assert (= (recovered-finding suites
-                                (ref (vec (unfinished-run "1" "first-suite")))
-                                commit)
+  (assert (= (finding-of (commit-verdict/recovered (clone suites))
+                         (vec (unfinished-run "1" "first-suite")))
              main-finding/undecided-failure)))
 
 (deftest an-inconclusive-rerun-that-still-runs-is-undecided
-  (assert (= (inconclusive-finding suites
-                                   (ref (vec (unfinished-run "1"
-                                                             "first-suite"))))
+  (assert (= (finding-of (commit-verdict/inconclusive-rerun (clone suites))
+                         (vec (unfinished-run "1" "first-suite")))
              main-finding/undecided-failure)))
 
 (deftest an-inconclusive-rerun-that-finished-settles-nothing
-  (assert (= (inconclusive-finding suites
-                                   (ref (vec
-                                          (finished-run "1" "first-suite" 2))))
+  (assert (= (finding-of (commit-verdict/inconclusive-rerun (clone suites))
+                         (vec (finished-run "1" "first-suite" 2)))
              main-finding/unsettled)))
