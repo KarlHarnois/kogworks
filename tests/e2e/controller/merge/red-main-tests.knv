@@ -1,7 +1,8 @@
 (use support/recorded-commands count-command
                                records-command?)
 
-(use support/factories/rmap-items ready-item
+(use support/factories/rmap-items an-item-document
+                                  item-list->json ready-item
                                   ready-list->json)
 
 (use support/factories/rmap-next next-list->json)
@@ -245,6 +246,40 @@
                     (commit-entry red-commit "")
                     "]"))))
 
+(type write-fix-item
+  (fn ((ref string)) unit))
+
+(defn write-fix-item (root)
+  (write root "commits-1.json" (red-above-green))
+  (write root "commits-2.json" (red-above-green))
+  (write root "commits-3.json" (red-above-green))
+  (write root
+         (as-str (str "pulls-" red-commit ".json"))
+         (str "[{\"branch\":\"build-rm-8089\",\"merge_commit_sha\":\""
+              red-commit "\",\"number\":300}]\n"))
+  (write root "items.json"
+         (item-list->json (vec (merging-document "rm-b156")
+                               (merging-document "rm-c0cd")
+                               (assoc (an-item-document)
+                                      :id (str "rm-8089")
+                                      :status (str "merged")
+                                      :closed-at (some (str "2026-12-14T05:00:00.000Z"))))))
+  (write root "item-rm-8089.json"
+         (fixture "rmap/main-red/merged-build.json"))
+  (write root "log-rm-b156.json"
+         (fixture "rmap/main-red/told-fix-log.json"))
+  (write root "item-rm-b156.json"
+         (-> (fixture "rmap/refresh/refresh-item-rm-b156.json")
+             (replaced "\"origin\":\"planned\""
+                       "\"origin\":\"user-bug\"")
+             (replaced "\"deps\":[]"
+                       "\"deps\":[{\"item\":\"rm-b156\",\"on\":\"rm-8089\",\"type\":\"discovered_from\"}]"))))
+
+(defn merging-document (id)
+  (assoc (an-item-document)
+         :id (str id)
+         :status (str "merging")))
+
 (defn red-above-green ()
   (str "["
        (commit-entry red-commit
@@ -400,6 +435,29 @@
       (assert (records-command? (ref sequence) "gh pr merge 103"))
       (assert (not (records-command? (ref sequence) "gh pr merge 101")))
       (assert (not (records-command? (ref sequence) "gh pr update-branch"))))))
+
+(deftest updates-only-the-fix-of-main-while-main-is-red
+  (let (root (merging-root "fix" main-history/red))
+    (write-fix-item (ref root))
+    (write-view (ref root)
+                "101"
+                (failed-view first-head "cargo (ubuntu-latest)"))
+    (write (ref root)
+           "view-101-after-update.json"
+           (passed-view moved-head))
+    (write-view (ref root)
+                "103"
+                (replaced (fixture "gh/pr-view-133-behind.json")
+                          behind-head second-head))
+    (write-comparison (ref root) "main" first-head "missing")
+    (write-comparison (ref root) "main" second-head "missing")
+    (let (sequence (run-once (ref root)))
+      (assert (records-command? (ref sequence) "gh pr update-branch 101"))
+      (assert (records-command? (ref sequence)
+                                (as-str (str "rmap pr head rm-b156 "
+                                             moved-head))))
+      (assert (= (count-command (ref sequence) "gh pr update-branch") 1))
+      (assert (not (records-command? (ref sequence) "gh pr merge"))))))
 
 (deftest keeps-a-build-that-fails-only-with-the-red-main
   (let (root (merging-root "send-back" main-history/red))
