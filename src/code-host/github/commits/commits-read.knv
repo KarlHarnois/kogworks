@@ -1,17 +1,20 @@
 (module
-  "Reads the recent commits of a branch and the check runs of a commit from GitHub with gh api.")
+  "Reads the recent commits of a branch and the check runs and workflow runs of a commit from GitHub with gh api.")
 
+(use code-host/ci-run ci-run)
 (use code-host/commit-check commit-check)
 (use code-host/github/commits/branch-commits text->branch-commits)
 (use code-host/github/commits/check-runs text->commit-checks)
-(use code-host/github/github-command github-read-failure)
+(use code-host/github/commits/workflow-runs text->ci-runs)
+(use code-host/github/github-command github-host-failure)
 (use controller/outage/host-failure host-failure)
 (use controller/process execute)
 (use controller/process/command ->command command)
 (use controller/process/failed-command unreadable-output)
 (use controller/process/outcome successful?)
 
-(export read-commit-checks read-recent-commits)
+(export read-commit-checks read-commit-runs
+        read-recent-commits)
 
 (def largest-page 100)
 
@@ -19,7 +22,10 @@
   "[.[] | {sha, parents: [.parents[].sha]}]")
 
 (def check-runs-filter
-  "[.check_runs[] | {name, status, conclusion, started_at}]")
+  "[.check_runs[] | {name, status, conclusion, started_at, suite: .check_suite.id}]")
+
+(def workflow-runs-filter
+  "[.workflow_runs[] | {id, suite: .check_suite_id, status, attempt: .run_attempt}]")
 
 (type read-recent-commits
   (fn ((ref str) (ref string))
@@ -39,9 +45,23 @@
 (defn read-commit-checks (repo commit)
   (read-parsed
     repo
-    (api-command (str "commits/" commit "/check-runs?per_page=" largest-page)
-                 check-runs-filter)
+    (every-page (api-command (str "commits/" commit
+                                  "/check-runs?filter=all&per_page="
+                                  largest-page)
+                             check-runs-filter))
     "invalid check runs JSON" text->commit-checks))
+
+(type read-commit-runs
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn read-commit-runs (repo commit)
+  (read-parsed repo
+               (api-command (str "actions/runs?head_sha="
+                                 commit "&per_page="
+                                 largest-page)
+                            workflow-runs-filter)
+               "invalid workflow runs JSON" text->ci-runs))
 
 (defn read-parsed (repo command description parse-output)
   (let (outcome (execute repo (ref command)))
@@ -51,7 +71,7 @@
           (host-failure/lasting (unreadable-output (ref (:label command))
                                                    description
                                                    (as-str reason)))))
-      (err (github-read-failure (ref command) outcome)))))
+      (err (github-host-failure (ref command) outcome)))))
 
 (type api-command
   (fn (string (ref str)) command))
@@ -64,3 +84,10 @@
                           (str "--jq")
                           (str filter-text))
                :label (str "gh api " path))))
+
+(type every-page (fn (command) command))
+
+(defn every-page (command)
+  (let (args (clone (:args command)))
+    (push! args (str "--paginate"))
+    (assoc command :args args)))

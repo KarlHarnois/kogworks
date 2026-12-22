@@ -1,15 +1,18 @@
 (module
-  "Reads the state of main once per controller pass, logs a change and keeps what it read in the run state.")
+  "Reads main once per controller pass, reruns the failed checks of a first red run, logs a change and keeps what it read in the run state.")
 
+(use code-host/code-host code-host)
 (use controller/log/log-mark last-line)
 (use controller/main-branch/main-failure host-failure->text)
-(use controller/main-branch/main-read read-main-state)
-(use controller/main-branch/main-state main-state)
+
+(use controller/main-branch/main-finding due-rerun
+                                         main-finding)
+
+(use controller/main-branch/main-read read-main-finding)
+(use controller/main-branch/main-rerun rerun-due-runs)
 
 (use controller/main-branch/main-watch after-read main-read
                                        read-line-text)
-
-(use controller/outage/host-failure host-failure)
 
 (use controller/pass/context/pass-context pass-context
                                           pass-remote)
@@ -21,12 +24,17 @@
 
 (export watch-main)
 
+(defenum main-sight
+  (seen main-read)
+  (failure-to-rerun due-rerun))
+
 (type watch-main
   (fn ((ref pass-context) run-state) run-state))
 
 (defn watch-main (context state)
-  (let (read (main-read-of (read-main-state (:code-host (:settings context))
-                                            (as-str (:repo context))))
+  (let (host (:code-host (:settings context))
+        repo (as-str (:repo context))
+        read (rerun-first-failure host repo (read-main host repo))
         mark (print-read context
                          (read-line-text (:main state) (ref read)))
         watch (after-read (:main state) (ref read))
@@ -35,22 +43,49 @@
                                 (:started (:settings context))))
     (assoc state :main watch :quiet quiet)))
 
-(type main-read-of
-  (fn ((result (option main-state) host-failure))
+(type read-main
+  (fn ((ref code-host) (ref str))
+    main-sight))
+
+(defn read-main (host repo)
+  (match (read-main-finding host repo)
+    ((ok unsettled) (main-sight/seen main-read/unsettled))
+    ((ok undecided-failure)
+     (main-sight/seen main-read/unsettled))
+    ((ok (settled state))
+     (main-sight/seen (main-read/settled state)))
+    ((ok (flaked head))
+     (main-sight/seen (main-read/flaked head)))
+    ((ok (rerun-due rerun)) (main-sight/failure-to-rerun rerun))
+    ((err failure)
+     (main-sight/seen (unless-interrupted (main-read/failed
+                                            (host-failure->text (ref failure))))))))
+
+(type rerun-first-failure
+  (fn ((ref code-host) (ref str) main-sight)
     main-read))
 
-(defn main-read-of (read)
-  (match read
-    ((ok (some state)) (main-read/settled state))
-    ((ok none) main-read/unsettled)
-    ((err failure) (failed-read failure))))
+(defn rerun-first-failure (host repo sight)
+  (match sight
+    ((seen read) read)
+    ((failure-to-rerun rerun) (rerun-main host repo rerun))))
 
-(type failed-read (fn (host-failure) main-read))
+(type rerun-main
+  (fn ((ref code-host) (ref str) due-rerun)
+    main-read))
 
-(defn failed-read (failure)
+(defn rerun-main (host repo rerun)
+  (match (rerun-due-runs host repo (ref rerun))
+    ((ok _) (main-read/rerun-started (clone (:commit rerun))))
+    ((err failure)
+     (unless-interrupted (main-read/rerun-failed (host-failure->text (ref failure)))))))
+
+(type unless-interrupted (fn (main-read) main-read))
+
+(defn unless-interrupted (read)
   (match (read-stop-signal)
     ((some _) main-read/interrupted)
-    (none (main-read/failed (host-failure->text (ref failure))))))
+    (none read)))
 
 (type print-read
   (fn ((ref pass-context) (option string))
