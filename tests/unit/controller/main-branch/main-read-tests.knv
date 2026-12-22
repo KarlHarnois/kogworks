@@ -8,8 +8,6 @@
                                          main-finding)
 
 (use controller/main-branch/main-read read-main-finding)
-(use controller/main-branch/main-state main-verdict)
-(use support/factories/main-states a-main-state)
 (use controller/outage/host-failure host-failure)
 (use support/factories/code-hosts a-code-host)
 (use support/factories/commit-checks a-commit-check)
@@ -33,20 +31,6 @@
 
 (defn list-none (_repo _branch)
   (ok (vec)))
-
-(type check-by-name
-  (fn ((ref str) (ref string))
-    (result (vec commit-check) host-failure)))
-
-(defn check-by-name (_repo commit)
-  (ok (vec (assoc (a-commit-check)
-                  :outcome (outcome-named (as-str commit))))))
-
-(defn outcome-named (commit)
-  (match commit
-    ("running" commit-outcome/running)
-    ("failed" commit-outcome/failed)
-    (_ commit-outcome/passed)))
 
 (type check-running
   (fn ((ref str) (ref string))
@@ -90,6 +74,36 @@
                               :start (check-start/started (str "2026-12-20T11:00:00Z")))
                   :outcome commit-outcome/passed))))
 
+(type check-rerunning-first
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn check-rerunning-first (repo commit)
+  (if (= commit "running")
+    (ok (vec (assoc (a-commit-check)
+                    :run (assoc (a-check-run)
+                                :start (check-start/started (str "2026-12-20T10:00:00Z")))
+                    :outcome commit-outcome/failed)
+             (assoc (a-commit-check)
+                    :run (assoc (a-check-run)
+                                :start (check-start/started (str "2026-12-20T11:00:00Z")))
+                    :outcome commit-outcome/running)))
+    (check-by-name repo commit)))
+
+(type check-by-name
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn check-by-name (_repo commit)
+  (ok (vec (assoc (a-commit-check)
+                  :outcome (outcome-named (as-str commit))))))
+
+(defn outcome-named (commit)
+  (match commit
+    ("running" commit-outcome/running)
+    ("failed" commit-outcome/failed)
+    (_ commit-outcome/passed)))
+
 (type found-by (fn (code-host) main-finding))
 
 (defn found-by (host)
@@ -103,15 +117,18 @@
                (main-finding/rerun-due (->due-rerun :commit (str "failed")
                                                     :runs (vec (str "51004947727"))))))))
 
-(deftest passes-over-a-commit-whose-failed-run-still-runs
+(deftest stops-at-a-commit-whose-failed-run-still-runs
   (let (host (assoc (a-code-host)
                     :recent-commits list-three
                     :commit-checks check-by-name
                     :commit-runs list-unfinished))
-    (assert (= (found-by host)
-               (main-finding/settled (assoc (a-main-state)
-                                            :verdict main-verdict/green
-                                            :head (str "passed")))))))
+    (assert (= (found-by host) main-finding/undecided-failure))))
+
+(deftest reruns-no-older-failure-while-a-newer-commit-reruns
+  (let (host (assoc (a-code-host)
+                    :recent-commits list-three
+                    :commit-checks check-rerunning-first))
+    (assert (= (found-by host) main-finding/undecided-failure))))
 
 (deftest has-a-flake-when-the-newest-commit-passed-on-a-rerun
   (let (host (assoc (a-code-host)
