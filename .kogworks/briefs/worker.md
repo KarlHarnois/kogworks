@@ -61,7 +61,7 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 
 ## Real output
 
-**If the change reads the output of `rmap`, `gh` or `{{runner}}`, check the change against real output of that command.** Run the check before the done or fixed report.
+**If the change reads the output of `rmap`, `{{host-cli}}` or `{{runner}}`, check the change against real output of that command.** Run the check before the done or fixed report.
 
 **If the change reads rmap output, check the change against a scratch ledger.**
 
@@ -71,7 +71,7 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 
 **NEVER run an rmap command for this check without `--db "{{scratch}}/<name>.db"`:** without `--db`, the command writes to the repository's own ledger.
 
-**If the change reads `gh` or `{{runner}}` output, capture a real sample of that output in `{{scratch}}`.** Capture the sample with a command that changes no pull request and no session. If no real sample can be captured, state why in the report body.
+**If the change reads `{{host-cli}}` or `{{runner}}` output, capture a real sample of that output in `{{scratch}}`.** Capture the sample with a command that changes no pull request and no session. If no real sample can be captured, state why in the report body.
 
 **Build each test fixture from captured real output.** NEVER write a fixture from the format the change expects.
 
@@ -109,13 +109,13 @@ rmap ruling add --item {{item}} --question '<one sentence>' --choice '<one sente
 git push -u origin {{branch}}
 ```
 
-**Open the pull request with the `describing-prs` skill and `gh pr create`.** Invoke the `describing-prs` skill to draft the title and body for `{{branch}}`. If the `describing-prs` skill is unavailable, record a question report and stop. Save the drafted title to `{{scratch}}/pr-title.txt` and the drafted body to `{{scratch}}/pr-body.md`. Then run:
+**Open the pull request with the `describing-prs` skill and `{{open-pull-request}}`.** Invoke the `describing-prs` skill to draft the title and body for `{{branch}}`. If the `describing-prs` skill is unavailable, record a question report and stop. Save the drafted title to `{{scratch}}/pr-title.txt` and the drafted body to `{{scratch}}/pr-body.md`. Then run:
 
 ```sh
-gh pr create --base {{base}} --assignee @me --title "$(cat "{{scratch}}/pr-title.txt")" --body-file "{{scratch}}/pr-body.md"
+{{open-pull-request}} --base {{base}} --assignee @me --title "$(cat "{{scratch}}/pr-title.txt")" --body-file "{{scratch}}/pr-body.md"
 ```
 
-**Use the drafted title and body in the command.** If `gh pr create` fails, fix the cause and rerun it at most twice. If it still fails, record a question report and stop.
+**Use the drafted title and body in the command.** If `{{open-pull-request}}` fails, fix the cause and rerun it at most twice. If it still fails, record a question report and stop.
 
 **Record the done report with `rmap report add`.** Run:
 

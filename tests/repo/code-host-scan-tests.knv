@@ -1,0 +1,134 @@
+(use support/source-scan knave-sources)
+
+(def adapter-folder "src/code-host/github/")
+
+(def pull-request-words
+  (vec "mergeStateStatus" "statusCheckRollup" "MERGEABLE"
+       "CONFLICTING" "\"DIRTY\"" "\"BEHIND\"" "\"BLOCKED\""
+       "HAS_HOOKS" "UNSTABLE" "CheckRun" "StatusContext"
+       "\"COMPLETED\"" "\"FAILURE\"" "TIMED_OUT" "CANCELLED"
+       "ACTION_REQUIRED" "STARTUP_FAILURE" "\"ERROR\""
+       "\"PENDING\"" "\"EXPECTED\""))
+
+(def branch-rule-words
+  (vec "ruleset" "branch protection"
+       "required_status_checks" "/protection"))
+
+(def check-run-words
+  (vec "check-runs" "check_runs" "\"timed_out\""
+       "started_at" "{owner}/{repo}"))
+
+(def github-name "github")
+
+(def github-program "gh")
+
+(defstruct allowed-text
+  :path string
+  :text string)
+
+(defn sources-naming-github ()
+  (-> (knave-sources "src")
+      (filter (fn (path)
+                (names-github? (as-str path)
+                               (unwrap-ok (slurp (as-str path))))))
+      (map (fn (path) (clone path)))
+      collect))
+
+(type names-github?
+  (fn ((ref str) string) bool))
+
+(defn names-github? (path text)
+  (and (not (starts-with? path adapter-folder))
+       (holds-a-github-word? (as-str (without-allowed-texts path text)))))
+
+(type without-allowed-texts
+  (fn ((ref str) string) string))
+
+(defn without-allowed-texts (path text)
+  (reduce (allowed-texts) text
+    (fn (kept allowed)
+      (if (starts-with? path (as-str (:path allowed)))
+        (without-text kept (as-str (:text allowed)))
+        kept))))
+
+(defn allowed-texts ()
+  (vec (->allowed-text :path (str "src/factory/")
+                       :text (str "gh-direct"))
+       (->allowed-text :path (str "src/controller/factory-json/factory-config-json.knv")
+                       :text (str "gh-direct"))
+       (->allowed-text :path (str "src/controller/failure/factory-error.knv")
+                       :text (str "gh-direct"))
+       (->allowed-text :path (str "src/init/factory-text.knv")
+                       :text (str "gh-direct"))
+       (->allowed-text :path (str "src/factory-workspace/factory-home.knv")
+                       :text (str "https://github.com/KarlHarnois/kogworks"))
+       (->allowed-text :path (str "src/controller/item/notice-kind.knv")
+                       :text (str "\"github-outage-\""))
+       (->allowed-text :path (str "src/main.knv")
+                       :text (str "(use code-host/github/github-host github-host)"))
+       (->allowed-text :path (str "src/main.knv")
+                       :text (str "(github-host)"))))
+
+(type without-text
+  (fn (string (ref str)) string))
+
+(defn without-text (text removed)
+  (join (collect (split (as-str text) removed))
+        " "))
+
+(type holds-a-github-word?
+  (fn ((ref str)) bool))
+
+(defn holds-a-github-word? (text)
+  (let (lowered (lower-case text))
+    (or (contains? (as-str lowered) github-name)
+        (names-the-program? (as-str lowered))
+        (holds-any? (as-str lowered) (ref branch-rule-words))
+        (holds-any? text (ref check-run-words))
+        (holds-any? text (ref pull-request-words)))))
+
+(type names-the-program?
+  (fn ((ref str)) bool))
+
+(defn names-the-program? (text)
+  (any? (split text
+          (fn (character)
+            (not (alphanumeric? character))))
+        (fn (word) (= word github-program))))
+
+(defn holds-any? (text words)
+  (any? (iter words)
+    (fn (word)
+      (contains? text (as-str (str word))))))
+
+(defn found-in? (path text)
+  (names-github? path (str text)))
+
+(deftest no-module-outside-the-adapter-names-github
+  (assert (= (sources-naming-github) (vec))))
+
+(deftest finds-a-github-word-in-a-module-outside-the-adapter
+  (assert (found-in? "src/controller/controller.knv"
+                     "\"GitHub refused the merge\""))
+  (assert (found-in? "src/controller/controller.knv" "`gh pr view`"))
+  (assert (found-in? "src/controller/controller.knv" "(str \"gh\")"))
+  (assert (found-in? "src/controller/controller.knv" "gh-direct"))
+  (assert (found-in? "src/controller/controller.knv"
+                     "mergeStateStatus"))
+  (assert (found-in? "src/controller/controller.knv" "check-runs"))
+  (assert (found-in? "src/controller/controller.knv"
+                     "the branch protection of main")))
+
+(deftest finds-a-github-word-beside-an-allowed-text
+  (assert (found-in? "src/factory/settings.knv" "gh-direct runs gh"))
+  (assert (found-in? "src/main.knv" "(github-host) (github-words)")))
+
+(deftest leaves-an-allowed-text-in-its-module
+  (assert (not (found-in? "src/factory/settings.knv" "`gh-direct`"))))
+
+(deftest leaves-a-word-that-only-contains-the-program-name
+  (assert (not (found-in? "src/controller/controller.knv"
+                          "the right height through"))))
+
+(deftest leaves-the-adapter
+  (assert (not (found-in? "src/code-host/github/github-host.knv" "GitHub"))))

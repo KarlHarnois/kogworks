@@ -2,14 +2,14 @@
 name: writing-knave
 description: Rules for writing, designing, fixing and reviewing Knave code, a Lisp that compiles to Rust. Use this skill before you write, edit, run, test or explain a `.knv` file, and to read an error that the `knave` command reports.
 metadata:
-  knave-version: "0.22.1"
+  knave-version: "0.23.1"
 ---
 
 # Writing Knave
 
 **NEVER write a form from memory of another language.** Take each form from this file or from `knave doc`.
 
-**Before you write Knave code, run `knave --version`.** If it prints a version other than `0.22.1`, trust `knave doc` over this file.
+**Before you write Knave code, run `knave --version`.** If it prints a version other than `0.23.1`, trust `knave doc` over this file.
 
 ## Design principles
 
@@ -186,7 +186,7 @@ A `=>` line shows the value of the form above it, as `knave eval` prints it.
 
 ```text
 shop/
-├── project.knv                    (defproject shop :knave "0.22.1")
+├── project.knv                    (defproject shop :knave "0.23.1")
 ├── src/
 │   ├── main.knv                   the entry, which defines main (lib.knv in a library)
 │   └── checkout/
@@ -233,7 +233,7 @@ shop/
 | `knave test` | Runs the tests under `tests/`. |
 | `knave task` | Lists the tasks of the project and of its libraries. |
 | `knave task <name> <arguments>` | Runs a task, such as `knave task deploy --env staging`. |
-| `knave fmt` | Lays out the files. |
+| `knave fmt` | Lays out the files, by the shapes of the project and its libraries. Fetches a git library that `knave check` would fetch. |
 | `knave lint` | Prints style warnings. |
 
 **The task is done when `knave check`, `knave test` and `knave lint` print no error or warning, and `knave fmt --check` lists no file.**
