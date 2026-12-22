@@ -1,22 +1,36 @@
 (use code-host/commits/containment containment)
+(use code-host/check-start check-start)
+(use code-host/pr-check check-result)
+(use code-host/pull-request-view pull-request-view)
 (use controller/main-branch/main-guard main-guard)
+(use controller/main-branch/main-recovery recovery-cause)
 (use controller/merge/hold/hold-read read-merge-hold)
 (use controller/merge/hold/merge-hold merge-hold)
 (use controller/outage/host-failure host-failure)
 (use support/factories/code-hosts a-code-host)
 (use support/factories/failed-commands a-failed-command)
+(use support/factories/check-runs a-check-run)
+(use support/factories/pr-checks a-pr-check)
+(use support/factories/pull-request-views a-pull-request-view)
 (use support/factories/recoveries a-recovery)
 
 (type hold-of
   (fn (main-guard (ref str)) merge-hold))
 
 (defn hold-of (guard head)
+  (hold-of-view guard
+                (assoc (a-pull-request-view) :head (str head))))
+
+(type hold-of-view
+  (fn (main-guard pull-request-view) merge-hold))
+
+(defn hold-of-view (guard view)
   (let (host (assoc (a-code-host) :containment contain-in-fixed-head))
     (unwrap-ok (read-merge-hold (ref host)
                                 "/repo"
                                 (ref (str "rm-0001"))
                                 (ref guard)
-                                (ref (str head))))))
+                                (ref view)))))
 
 (type contain-in-fixed-head
   (fn ((ref str) (ref string) (ref string))
@@ -50,6 +64,26 @@
   (assert (= (hold-of (recovered-at "green") "holds-green")
              merge-hold/free)))
 
+(deftest reruns-the-outdated-failure-of-a-head-that-holds-the-recovery
+  (let (recovery (assoc (a-recovery)
+                        :commit (str "red")
+                        :failed-checks (vec (str "check"))
+                        :cause (recovery-cause/rerun (check-start/started (str "2026-12-20T12:00:00Z"))))
+        failed (assoc (a-pr-check)
+                      :run (assoc (a-check-run)
+                                  :name (str "check")
+                                  :start (check-start/started (str "2026-12-20T11:00:00Z")))
+                      :result check-result/failed)
+        view (assoc (a-pull-request-view)
+                    :head (str "holds-red")
+                    :checks (vec failed)))
+    (assert (= (hold-of-view (main-guard/recovered (clone recovery))
+                             (clone view))
+               (merge-hold/rerun-due (vec (str "check")))))
+    (assert (= (hold-of-view (main-guard/recovered (clone recovery))
+                             (assoc view :head (str "old")))
+               (merge-hold/update-due recovery)))))
+
 (deftest updates-a-head-that-lacks-the-recovery
   (assert (= (hold-of (recovered-at "green") "holds-main")
              (merge-hold/update-due (assoc (a-recovery)
@@ -61,9 +95,9 @@
                                   "/repo"
                                   (ref (str "rm-0001"))
                                   (ref main-guard/clear)
-                                  (ref (str "head")))))
+                                  (ref (a-pull-request-view)))))
     (assert (err? (read-merge-hold (ref host)
                                    "/repo"
                                    (ref (str "rm-0001"))
                                    (ref (recovered-at "green"))
-                                   (ref (str "head")))))))
+                                   (ref (a-pull-request-view)))))))

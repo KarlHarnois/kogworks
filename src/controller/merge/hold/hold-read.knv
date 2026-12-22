@@ -4,11 +4,13 @@
 (use code-host/code-host code-host)
 (use code-host/commits/commit-reads read-containment)
 (use code-host/commits/containment containment)
+(use code-host/pull-request-view pull-request-view)
 (use controller/failure/failure controller-error)
 (use controller/main-branch/base-branch base-branch)
 (use controller/main-branch/main-guard main-guard)
 (use controller/main-branch/main-recovery recovery)
 (use controller/merge/hold/merge-hold merge-hold)
+(use controller/merge/hold/outdated-failures outdated-failures)
 (use controller/outage/host-failure item-failure)
 (use controller/outage/outage-failure before-change)
 
@@ -19,24 +21,24 @@
        (ref str)
        (ref string)
        (ref main-guard)
-       (ref string))
+       (ref pull-request-view))
     (result merge-hold controller-error)))
 
-(defn read-merge-hold (host repo item guard head)
+(defn read-merge-hold (host repo item guard view)
   (match guard
     (clear (ok merge-hold/free))
     (unread (ok merge-hold/main-unread))
     ((red failed-checks)
      (map-ok (read-item-containment host repo item
                                     (ref (str base-branch))
-                                    head)
+                                    (:head view))
              (fn (found)
                (merge-hold/main-red (clone failed-checks) found))))
     ((recovered recovery)
      (map-ok (read-item-containment host repo item
                                     (:commit recovery)
-                                    head)
-             (fn (found) (recovered-hold recovery found))))))
+                                    (:head view))
+             (fn (found) (recovered-hold recovery view found))))))
 
 (type read-item-containment
   (fn ((ref code-host)
@@ -52,9 +54,18 @@
                    (fn (failure) (item-failure item failure)))))
 
 (type recovered-hold
-  (fn ((ref recovery) containment) merge-hold))
+  (fn ((ref recovery) (ref pull-request-view) containment)
+    merge-hold))
 
-(defn recovered-hold (recovery found)
+(defn recovered-hold (recovery view found)
   (match found
-    (contained merge-hold/free)
+    (contained (contained-hold (outdated-failures recovery (:checks view))))
     (missing (merge-hold/update-due (clone recovery)))))
+
+(type contained-hold
+  (fn ((vec string)) merge-hold))
+
+(defn contained-hold (outdated)
+  (if (empty? outdated)
+    merge-hold/free
+    (merge-hold/rerun-due outdated)))
