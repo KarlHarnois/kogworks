@@ -39,6 +39,9 @@
 (def conflicting-sample-head
   (str "57f7a6163e8111cabd16af9943941944297881a6"))
 
+(def behind-sample-head
+  (str "e8f583cd6cabae3a3d2c87843f933d199dd89f28"))
+
 (def merged-sample-head
   (str "aa3dbf2e86d7eb8e49b0060c7df20f59b5a76a0c"))
 
@@ -61,7 +64,7 @@
   (assoc (default-settings (next-list->json (vec))
                            (ready-list->json (vec)))
          :items-json (rmap-fixture "refresh/refresh-items")
-         :view-json (clean-view)
+         :view-json (clean-view "a")
          :later-view-json merged-view
          :slug (str "fake-owner/fake-repo")
          :required-checks (str "1")))
@@ -81,10 +84,12 @@
 
 (defn refresh-sequence ()
   (str (show-line updated-item)
+       (view-line "102")
        (update-line "102")
        (view-line "102")
        "rmap pr head " updated-item " " moved-head "\n"
        (show-line conflicting-item)
+       (view-line "103")
        (update-line "103")
        (view-line "103")
        "ringleader send build-" conflicting-item " "
@@ -93,10 +98,32 @@
        "\n" "rmap item advance " conflicting-item
        " fixing\n"
        (show-line failing-item)
+       (view-line "104")
        (update-line "104")
        (view-line "104")
        (show-line unapproved-item)
        "rmap next --roadmap fake-roadmap --json\n"))
+
+(defn clean-sequence ()
+  (str (show-line updated-item)
+       (view-line "102")
+       (show-line conflicting-item)
+       (view-line "103")
+       (show-line failing-item)
+       (view-line "104")
+       (show-line unapproved-item)
+       "rmap next --roadmap fake-roadmap --json\n"))
+
+(defn clean-files ()
+  (vec (assoc (a-value-file)
+              :name (str "view-102.json")
+              :text (clean-view "b"))
+       (assoc (a-value-file)
+              :name (str "view-103-from-read-2.json")
+              :text (clean-view "c"))
+       (assoc (a-value-file)
+              :name (str "view-104.json")
+              :text (clean-view "d"))))
 
 (defn show-line (item)
   (str "rmap item show " item " --json\n"))
@@ -104,8 +131,8 @@
 (defn occurrences (text needle)
   (dec (len (collect (split (as-str text) (as-str needle))))))
 
-(defn clean-view ()
-  (-> (unknown-view "a")
+(defn clean-view (letter)
+  (-> (unknown-view letter)
       (replace-text (str "\"mergeStateStatus\": \"UNKNOWN\"")
                     (str "\"mergeStateStatus\": \"CLEAN\""))
       (replace-text (str "\"mergeable\": \"UNKNOWN\"")
@@ -128,7 +155,7 @@
        (item-file unapproved-item)
        (assoc (a-value-file)
               :name (str "view-102.json")
-              :text (unknown-view "b"))
+              :text (behind-view "b"))
        (assoc (a-value-file)
               :name (str "view-102-after-update.json")
               :text (replace-text (unknown-view "b")
@@ -138,6 +165,9 @@
               :name (str "view-103.json")
               :text (unknown-view "c"))
        (assoc (a-value-file)
+              :name (str "view-103-from-read-2.json")
+              :text (conflicting-view "c"))
+       (assoc (a-value-file)
               :name (str "view-103-after-update.json")
               :text (conflicting-view "c"))
        (assoc (a-value-file)
@@ -145,7 +175,7 @@
               :text (clone update-refusal))
        (assoc (a-value-file)
               :name (str "view-104.json")
-              :text (unknown-view "d"))
+              :text (behind-view "d"))
        (assoc (a-value-file)
               :name (str "update-104-error")
               :text (clone gh-failure))
@@ -174,6 +204,11 @@
 
 (defn rmap-fixture (name)
   (fixture (str "rmap/" name)))
+
+(defn behind-view (letter)
+  (replace-text (gh-fixture "pr-view-133-behind")
+                behind-sample-head
+                (approved-head letter)))
 
 (defn conflicting-view (letter)
   (replace-text (gh-fixture "pr-view-96-conflicting")
@@ -208,7 +243,7 @@
        " a fixed report with the new head. A fresh review is needed"
        " at the new head."))
 
-(deftest updates-every-other-approved-build-after-a-merge
+(deftest updates-every-other-approved-build-that-is-behind-or-conflicting-after-a-merge
   (let (root (unwrap-ok (setup "refresh-after-merge"
                                (refresh-settings (merged-view))))
         output (unwrap-ok (run root))
@@ -220,6 +255,18 @@
                (command-position sequence
                                  (as-str (show-line updated-item)))))
     (assert (= (count-command sequence "gh pr update-branch ") 3))))
+
+(deftest updates-no-clean-branch-after-a-merge
+  (let (root (unwrap-ok (setup-with "refresh-clean"
+                                    (refresh-settings (merged-view))
+                                    (clean-files)))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (= (exit-code output) 0))
+    (assert (records-command? sequence
+                              (as-str (str "rmap item close " merged-item))))
+    (assert (records-command? sequence (as-str (clean-sequence))))
+    (assert (not (records-command? sequence "gh pr update-branch")))))
 
 (deftest prints-the-hand-back-of-a-conflicting-update
   (let (root (unwrap-ok (setup "refresh-conflict-log"
@@ -248,7 +295,7 @@
 
 (deftest updates-no-branch-when-github-has-not-merged-yet
   (let (root (unwrap-ok (setup "refresh-no-merge"
-                               (refresh-settings (clean-view))))
+                               (refresh-settings (clean-view "a"))))
         output (unwrap-ok (run root))
         sequence (sequence-text root))
     (assert (= (exit-code output) 0))
@@ -275,20 +322,17 @@
                                            (show-line unapproved-item)))))))
 
 (deftest refreshes-after-a-merge-when-a-later-merging-build-fails
-  (let (moved (replace-text (unknown-view "c")
-                            (approved-head "c")
-                            moved-head)
-        closed (replace-text (unknown-view "c")
+  (let (closed (replace-text (unknown-view "c")
                              (str "\"state\": \"OPEN\"")
                              (str "\"state\": \"CLOSED\""))
         root (unwrap-ok (setup-with "refresh-after-failed-pass"
                                     (refresh-settings (merged-view))
                                     (vec (assoc (a-value-file)
                                                 :name (str "view-103.json")
-                                                :text closed)
+                                                :text (clone closed))
                                          (assoc (a-value-file)
-                                                :name (str "view-103-after-update.json")
-                                                :text moved))))
+                                                :name (str "view-103-from-read-2.json")
+                                                :text closed))))
         output (unwrap-ok (run root))
         sequence (sequence-text root))
     (assert (= (exit-code output) 1))
