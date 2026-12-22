@@ -8,6 +8,9 @@
                                        step-effect)
 
 (use controller/failure/failure controller-error)
+(use controller/merge/hold/held-update update-held-build)
+(use controller/merge/hold/hold-read read-merge-hold)
+(use controller/merge/hold/merge-hold merge-hold)
 (use controller/merge/check/merge-checks send-checks-back)
 (use controller/merge/check/merge-conflict resolve-conflict)
 (use controller/merge/check/merge-moved record-merged-head)
@@ -28,7 +31,8 @@
 (defstruct merging-build
   :item string
   :target merge-target
-  :view pull-request-view)
+  :view pull-request-view
+  :hold merge-hold)
 
 (type check-merging-build
   (fn ((ref rmap-access)
@@ -42,15 +46,32 @@
     (revived (result item-check controller-error))))
 
 (defn check-merging-build (rmap repo route host item target view turn)
-  (let (build (->merging-build :item (clone item)
-                               :target (clone target)
-                               :view (clone view))
-        step (build-step (ref build) turn)
+  (match (read-merge-hold host repo item (:guard turn) (:head view))
+    ((ok hold)
+     (check-build rmap repo route host
+                  (->merging-build :item (clone item)
+                                   :target (clone target)
+                                   :view (clone view)
+                                   :hold hold)
+                  turn))
+    ((err failure) (unrevived (err failure)))))
+
+(type check-build
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref hand-back-route)
+       (ref code-host)
+       merging-build merge-turn)
+    (revived (result item-check controller-error))))
+
+(defn check-build (rmap repo route host build turn)
+  (let (step (build-step (ref build) (ref turn))
         budget (:budget turn))
     (revived-map (run-step rmap repo route host (ref build) turn step)
       (fn (effect)
         (then-ok effect
-          (fn (found) (step-check found target budget)))))))
+          (fn (found)
+            (step-check found (ref (:target build)) budget)))))))
 
 (type run-step
   (fn ((ref rmap-access)
@@ -90,13 +111,25 @@
                        (update-build-branch rmap repo route host item target)
                        (fn (outcome)
                          (ok (step-effect/branch-updated outcome)))))
+      ((update-when-next recovery)
+       (revived-map (update-held-build rmap repo route host
+                                       target
+                                       (ref recovery)
+                                       (ref turn))
+                    (fn (outcome)
+                      (ok (step-effect/branch-updated outcome)))))
       (warn-no-checks (unrevived (map-ok (warn-no-checks (:session route)
                                                          target
                                                          (:stall turn))
                                          (fn (_) step-effect/waited))))
       (wait (unrevived (ok step-effect/waited))))))
 
+(type build-step
+  (fn ((ref merging-build) (ref merge-turn))
+    merge-step))
+
 (defn build-step (build turn)
   (merge-step-of (ref (:target build))
                  (ref (:view build))
-                 (:budget turn)))
+                 (:budget turn)
+                 (ref (:hold build))))

@@ -1,0 +1,69 @@
+(use code-host/commits/containment containment)
+(use controller/main-branch/main-guard main-guard)
+(use controller/merge/hold/hold-read read-merge-hold)
+(use controller/merge/hold/merge-hold merge-hold)
+(use controller/outage/host-failure host-failure)
+(use support/factories/code-hosts a-code-host)
+(use support/factories/failed-commands a-failed-command)
+(use support/factories/recoveries a-recovery)
+
+(type hold-of
+  (fn (main-guard (ref str)) merge-hold))
+
+(defn hold-of (guard head)
+  (let (host (assoc (a-code-host) :containment contain-in-fixed-head))
+    (unwrap-ok (read-merge-hold (ref host)
+                                "/repo"
+                                (ref (str "rm-0001"))
+                                (ref guard)
+                                (ref (str head))))))
+
+(type contain-in-fixed-head
+  (fn ((ref str) (ref string) (ref string))
+    (result containment host-failure)))
+
+(defn contain-in-fixed-head (_repo base head)
+  (if (= head (as-str (str "holds-" base)))
+    (ok containment/contained)
+    (ok containment/missing)))
+
+(type refuse-comparison
+  (fn ((ref str) (ref string) (ref string))
+    (result containment host-failure)))
+
+(defn refuse-comparison (_repo _base _head)
+  (err (host-failure/lasting (a-failed-command))))
+
+(defn recovered-at (commit)
+  (main-guard/recovered (assoc (a-recovery) :commit (str commit))))
+
+(deftest compares-the-head-with-main-while-main-is-red
+  (let (guard (main-guard/red (vec (str "check"))))
+    (assert (= (hold-of (clone guard) "holds-main")
+               (merge-hold/main-red (vec (str "check"))
+                                    containment/contained)))
+    (assert (= (hold-of guard "old")
+               (merge-hold/main-red (vec (str "check"))
+                                    containment/missing)))))
+
+(deftest frees-a-head-that-holds-the-recovery
+  (assert (= (hold-of (recovered-at "green") "holds-green")
+             merge-hold/free)))
+
+(deftest updates-a-head-that-lacks-the-recovery
+  (assert (= (hold-of (recovered-at "green") "holds-main")
+             (merge-hold/update-due (assoc (a-recovery)
+                                           :commit (str "green"))))))
+
+(deftest reads-no-comparison-while-main-is-clear
+  (let (host (assoc (a-code-host) :containment refuse-comparison))
+    (assert (ok? (read-merge-hold (ref host)
+                                  "/repo"
+                                  (ref (str "rm-0001"))
+                                  (ref main-guard/clear)
+                                  (ref (str "head")))))
+    (assert (err? (read-merge-hold (ref host)
+                                   "/repo"
+                                   (ref (str "rm-0001"))
+                                   (ref (recovered-at "green"))
+                                   (ref (str "head")))))))
