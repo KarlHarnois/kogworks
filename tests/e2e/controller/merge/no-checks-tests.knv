@@ -36,14 +36,19 @@
 (def later-than-now "2999-01-01T00:00:00.000Z")
 
 (defn setup-log (name events)
-  (setup name
-         (merge-settings "conflict/conflict-merging-next"
-                         "conflict/conflict-merging-items")
+  (setup-with name (unchecked-settings) events))
+
+(defn setup-with (name settings events)
+  (setup name settings
          (vec (item-file merging-item "conflict/conflict-merging-item")
               (view-file (str "92") (unchecked-view))
               (assoc (a-value-file)
                      :name (log-file)
                      :text (event-list->json events)))))
+
+(defn unchecked-settings ()
+  (merge-settings "conflict/conflict-merging-next"
+                  "conflict/conflict-merging-items"))
 
 (defn unchecked-view ()
   (replace-text (gh-fixture "pr-view-15251-no-checks")
@@ -121,3 +126,33 @@
     (assert (= (exit-code output) 0))
     (assert (not (records-command? sequence "ringleader send")))
     (assert (not (records-command? sequence "rmap item notify")))))
+
+(deftest sends-the-notice-again-on-the-pass-after-a-failed-send
+  (let (root (unwrap-ok (setup-with
+                          "no-checks-send-failed"
+                          (assoc (unchecked-settings) :manager-send-failures 1)
+                          (vec (head-recorded merging-head long-ago))))
+        first (unwrap-ok (run root))
+        first-sequence (sequence-text root)
+        second (unwrap-ok (run root)))
+    (assert (= (exit-code first) 0))
+    (assert (contains? (as-str (stderr-text first))
+                       "message to fake-manager failed"))
+    (assert (not (records-command? first-sequence "rmap item notify")))
+    (assert (= (exit-code second) 0))
+    (assert (records-command? (sequence-text root)
+                              (as-str (notice-lines))))))
+
+(deftest sends-no-notice-when-the-item-log-cannot-be-read
+  (let (root (unwrap-ok (setup-with "no-checks-log-failed"
+                                    (assoc (unchecked-settings)
+                                           :log-exit 3
+                                           :log-error (str "fake log failure"))
+                                    (vec (head-recorded merging-head
+                                                        long-ago))))
+        output (unwrap-ok (run root))
+        sequence (sequence-text root))
+    (assert (contains? (as-str (stderr-text output)) "fake log failure"))
+    (assert (not (records-command? sequence "rmap item notify")))
+    (assert (not (records-command? sequence
+                                   (as-str (fixing-line merging-item)))))))
