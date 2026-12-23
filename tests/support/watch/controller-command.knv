@@ -1,0 +1,97 @@
+(module
+  "Builds the command that starts the built controller in a test, with the fake programs first on the PATH and the cache and the ledger beside them.")
+
+(export controller-command controller-command-without-repo
+        in-directory in-terminal output-of process-command
+        process-output with-env with-ignored-children)
+
+(def controller-command-without-repo
+  (rust "(|| -> Result<std::process::Command, String> {{
+    let program = std::fs::canonicalize(\"./target/knave/kogworks/kogworks\")
+      .map_err(|error| error.to_string())?;
+    let bin = std::fs::canonicalize({0}).map_err(|error| error.to_string())?;
+    let path = format!(\"{{}}:{{}}\",
+                       bin.display(),
+                       std::env::var(\"PATH\").unwrap_or_default());
+    let mut command = std::process::Command::new(program);
+    command
+      .arg(\"controller\")
+      .args({1}.iter().map(|argument| argument.as_str()))
+      .env(\"PATH\", path)
+      .env(\"XDG_CACHE_HOME\", bin.with_file_name(\"cache\"))
+      .env(\"RMAP_DB\", bin.with_file_name(\"ledger.db\"));
+    Ok(command)
+  }})()"
+    (fn ((ref str) (ref (vec string)))
+      (result process-command string))))
+
+(def with-repo
+  (rust "{{
+    let mut command = {0};
+    command.arg(\"--repo\").arg({1});
+    command
+  }}"
+    (fn (process-command (ref str)) process-command)))
+
+(def with-env
+  (rust "{{
+    let mut command = {0};
+    command.env({1}, {2});
+    command
+  }}"
+    (fn (process-command (ref str) (ref str))
+      process-command)))
+
+(def in-directory
+  (rust "{{
+    let mut command = {0};
+    command.current_dir({1});
+    command
+  }}"
+    (fn (process-command (ref str)) process-command)))
+
+(def in-terminal
+  (rust "{{
+    let command = {0};
+    let line = std::iter::once(command.get_program())
+      .chain(command.get_args())
+      .map(|word| format!(\"'{{}}'\", word.to_string_lossy()))
+      .collect::<Vec<_>>()
+      .join(\" \");
+    let mut terminal = std::process::Command::new(\"script\");
+    terminal
+      .args([\"-qec\", line.as_str(), \"/dev/null\"])
+      .envs(command.get_envs().filter_map(|(name, value)| Some((name, value?))))
+      .env(\"SHELL\", \"/bin/sh\");
+    terminal
+  }}"
+    (fn (process-command) process-command)))
+
+(def with-ignored-children
+  (rust "{{
+    use std::os::unix::process::CommandExt;
+    let mut command = {0};
+    unsafe {{
+      command.pre_exec(|| {{
+        libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+        Ok(())
+      }});
+    }}
+    command
+  }}"
+    (fn (process-command) process-command)))
+
+(def output-of
+  (rust "{{
+    let mut command = {0};
+    command.output().map_err(|error| error.to_string())
+  }}"
+    (fn (process-command) (result process-output string))))
+
+(deftype process-command (rust "std::process::Command"))
+
+(deftype process-output (rust "std::process::Output"))
+
+(defn controller-command (bin repo args)
+  (map-ok (controller-command-without-repo bin args)
+    (fn (command) (with-repo command repo))))
