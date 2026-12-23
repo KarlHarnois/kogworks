@@ -1,0 +1,66 @@
+(use controller/runner/runner session-state)
+(use controller/session/refusal/message-plan message-plan-of)
+(use controller/session/refusal/refusal-standing refusal-standing)
+
+(use controller/session/refusal/refusal-step refusal-clock-of
+                                             refusal-step)
+
+(use controller/session/step/session-step session-step)
+(use controller/session/step/watched-session fresh-record)
+(use support/factories/idle-clocks an-idle-clock)
+
+(use support/factories/refusal-standings a-refused-run
+                                a-stuck-restart)
+
+(use support/factories/session-turns a-session-turn)
+(use support/factories/stuck-turns a-stuck-turn)
+
+(defn refused ()
+  (refusal-standing/refused
+    (assoc (a-refused-run) :since 0 :last-try 0 :restarts 0)))
+
+(defn restarted (at restarts)
+  (refusal-standing/restarted
+    (assoc (a-stuck-restart) :at at :restarts restarts)))
+
+(defn record-with (refusals)
+  (assoc (fresh-record (a-session-turn)) :refusals refusals))
+
+(defn clock-at (now)
+  (assoc (an-idle-clock) :now now :stuck 900))
+
+(defn step-at (refusals state now)
+  (refusal-step (ref (record-with refusals))
+                (ref state)
+                (ref (clock-at now))))
+
+(deftest a-session-without-a-refusal-needs-no-refusal-step
+  (assert (none? (step-at refusal-standing/quiet session-state/waiting 900))))
+
+(deftest a-refusing-session-is-kept-until-its-next-try
+  (assert (= (step-at (refused) session-state/waiting 449)
+             (some (session-step/keep (record-with (refused)))))))
+
+(deftest a-refusing-session-is-messaged-again-at-its-next-try
+  (assert (= (step-at (refused) session-state/waiting 450)
+             (some (session-step/message-again
+                     (assoc (a-stuck-turn)
+                            :record (assoc (record-with (refused))
+                                           :idle-since (some 450))
+                            :state session-state/waiting)
+                     (message-plan-of (ref (refused))
+                                      (ref (refusal-clock-of (ref (clock-at 450))))))))))
+
+(deftest a-restarted-session-that-works-recovered
+  (assert (= (step-at (restarted 900 1) session-state/working 1200)
+             (some (session-step/recovered (record-with
+                                             refusal-standing/quiet))))))
+
+(deftest a-restarted-session-that-ended-restarts-after-its-wait
+  (assert (= (step-at (restarted 900 1) session-state/stopped 2699)
+             (some (session-step/keep (record-with (restarted 900 1))))))
+  (assert (= (step-at (restarted 900 1) session-state/stopped 2700)
+             (some (session-step/restart-stuck
+                     (assoc (a-stuck-turn)
+                            :record (record-with (restarted 2700 2))
+                            :state session-state/stopped))))))
