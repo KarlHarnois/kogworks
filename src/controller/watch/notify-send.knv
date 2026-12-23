@@ -1,80 +1,20 @@
 (module
   "Shows a notification on the desktop with the `notify-send` command.")
 
+(use controller/process/bounded-run execute-within)
 (use controller/watch/notifier notification)
+
+(use controller/watch/notify-send-command notification->command
+                                          notify-send-result)
 
 (export send-with-notify-send)
 
 (def answer-limit-seconds 10)
-
-(def run-notify-send
-  (rust "{{
-    use std::process::{{Child, Command, ExitStatus, Stdio}};
-    use std::time::{{Duration, Instant}};
-
-    fn start(summary: &str, body: &str) -> std::io::Result<Child> {{
-      use std::os::unix::process::CommandExt;
-      Command::new(\"notify-send\")
-        .args([\"--app-name=kogworks\", \"--urgency=critical\", \"--\", summary, body])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-    }}
-
-    fn wait_until(deadline: Instant, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {{
-      loop {{
-        let ended = child.try_wait()?;
-        if ended.is_some() || Instant::now() >= deadline {{
-          return Ok(ended);
-        }}
-        std::thread::sleep(Duration::from_millis(20));
-      }}
-    }}
-
-    fn kill_group(child: &mut Child) {{
-      unsafe {{ libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) }};
-      let _ = child.wait();
-    }}
-
-    fn written_errors(child: &mut Child) -> String {{
-      use std::io::Read;
-      use std::os::fd::AsRawFd;
-      let mut bytes = Vec::new();
-      if let Some(mut stderr) = child.stderr.take() {{
-        unsafe {{ libc::fcntl(stderr.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) }};
-        let _ = stderr.read_to_end(&mut bytes);
-      }}
-      String::from_utf8_lossy(&bytes).split_whitespace().collect::<Vec<_>>().join(\" \")
-    }}
-
-    fn run(summary: &str, body: &str, limit: i64) -> Result<(), String> {{
-      let deadline = Instant::now() + Duration::from_secs(limit as u64);
-      let mut child = start(summary, body).map_err(|error| error.to_string())?;
-      match wait_until(deadline, &mut child).map_err(|error| error.to_string())? {{
-        None => {{
-          kill_group(&mut child);
-          Err(format!(\"it did not finish in {{limit}} seconds\"))
-        }}
-        Some(status) if status.success() => Ok(()),
-        Some(status) => {{
-          let reason = written_errors(&mut child);
-          Err(if reason.is_empty() {{ status.to_string() }} else {{ reason }})
-        }}
-      }}
-    }}
-    run({0}, {1}, {2})
-  }}"
-    (fn ((ref str) (ref str) int)
-      (result unit string))))
 
 (type send-with-notify-send
   (fn ((ref notification))
     (result unit string)))
 
 (defn send-with-notify-send (notification)
-  (map-err (run-notify-send (as-str (:summary notification))
-                            (as-str (:body notification))
-                            answer-limit-seconds)
-           (fn (reason) (str "`notify-send` failed: " reason))))
+  (notify-send-result (execute-within (notification->command notification)
+                                      answer-limit-seconds)))
