@@ -1,0 +1,193 @@
+(use code-host/ci-run ci-run)
+(use code-host/code-host code-host)
+(use code-host/commit-check commit-check commit-outcome)
+(use code-host/commits/merged-pull-request merged-pull-request)
+(use code-host/github/commits/check-runs text->commit-checks)
+(use code-host/github/commits/commit-pulls text->merged-pull-request)
+(use code-host/github/commits/commit-tree text->commit-tree)
+(use code-host/github/commits/matrix-name matrix-name-of?)
+(use code-host/github/commits/workflow-runs text->ci-runs)
+(use controller/main-branch/commit/commit-pass commit-pass)
+(use controller/main-branch/commit/commit-standing commit-standing)
+(use controller/main-branch/commit/commit-read read-commit)
+(use controller/outage/host-failure host-failure)
+(use support/factories/code-hosts a-code-host)
+(use support/factories/failed-commands a-failed-command)
+(use support/fixtures/controller-fixture read-text)
+
+(def fix-commit "5eb094bc75e65a53d684a2a55612f581386f0073")
+
+(def red-commit "4fd4e125b6b888ae9b7eccf44a7a535c6952c6bf")
+
+(defn captured-host ()
+  (assoc (a-code-host)
+         :commit-checks captured-checks
+         :commit-runs captured-runs
+         :unexpanded-name-of? matrix-name-of?
+         :merged-pull-request captured-pull-request
+         :commit-tree captured-tree))
+
+(type captured-runs
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn captured-runs (_repo commit)
+  (ok (unwrap-ok (text->ci-runs (as-str (capture-of "ci-runs" commit))))))
+
+(type captured-pull-request
+  (fn ((ref str) (ref string))
+    (result (option merged-pull-request) host-failure)))
+
+(defn captured-pull-request (_repo commit)
+  (ok (unwrap-ok (text->merged-pull-request (as-str (capture-of "pulls" commit))
+                                            commit))))
+
+(type captured-tree
+  (fn ((ref str) (ref string))
+    (result string host-failure)))
+
+(defn captured-tree (_repo commit)
+  (ok (unwrap-ok (text->commit-tree (as-str (capture-of "tree" commit))))))
+
+(type own-tree
+  (fn ((ref str) (ref string))
+    (result string host-failure)))
+
+(defn own-tree (_repo commit)
+  (ok (str "tree of " commit)))
+
+(type merge-nothing
+  (fn ((ref str) (ref string))
+    (result (option merged-pull-request) host-failure)))
+
+(defn merge-nothing (_repo _commit) (ok none))
+
+(type refuse-tree
+  (fn ((ref str) (ref string))
+    (result string host-failure)))
+
+(defn refuse-tree (_repo _commit)
+  (err (host-failure/lasting (a-failed-command))))
+
+(type fail-cargo-on-head
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn fail-cargo-on-head (repo commit)
+  (map-ok (captured-checks repo commit) with-failed-cargo))
+
+(type with-failed-cargo
+  (fn ((vec commit-check))
+    (vec commit-check)))
+
+(defn with-failed-cargo (checks)
+  (collect (map checks
+             (fn (check)
+               (if (and (= (:name (:run check)) "cargo (ubuntu-latest)")
+                        (= (:outcome check) commit-outcome/passed))
+                 (assoc (clone check) :outcome commit-outcome/failed)
+                 (clone check))))))
+
+(type drop-cargo-on-head
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn drop-cargo-on-head (repo commit)
+  (if (= commit fix-commit)
+    (captured-checks repo commit)
+    (map-ok (captured-checks repo commit) without-cargo)))
+
+(type captured-checks
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn captured-checks (_repo commit)
+  (ok (unwrap-ok (text->commit-checks (as-str (capture-of "check-runs"
+                                                          commit))))))
+
+(type capture-of
+  (fn ((ref str) (ref string)) string))
+
+(defn capture-of (kind commit)
+  (unwrap-ok (read-text (as-str (str "tests/fixtures/gh/skipped-fix/"
+                                     kind "-"
+                                     (capture-name (as-str commit))
+                                     ".json")))))
+
+(defn capture-name (commit)
+  (cond
+    ((= commit fix-commit) "fix")
+    ((= commit red-commit) "red")
+    (else "head")))
+
+(type without-cargo
+  (fn ((vec commit-check))
+    (vec commit-check)))
+
+(defn without-cargo (checks)
+  (-> checks
+      (filter (fn (check)
+                (not= (:name (:run check)) "cargo (ubuntu-latest)")))
+      (map (fn (check) (clone check)))
+      collect))
+
+(type green? (fn (code-host) bool))
+
+(defn green? (host)
+  (match (standing-of host fix-commit)
+    ((passed _) true)
+    (_ false)))
+
+(type standing-of
+  (fn (code-host (ref str)) commit-standing))
+
+(defn standing-of (host commit)
+  (clone (:standing (:report (unwrap-ok (read-commit (ref host)
+                                                     "/repo"
+                                                     (ref (required))
+                                                     (ref (str commit))))))))
+
+(defn required ()
+  (vec (str "cargo (ubuntu-latest)")
+       (str "flake (ubuntu-latest)")
+       (str "commit builds (ubuntu-latest)")
+       (str "front-end instruction counts")))
+
+(deftest counts-the-captured-fix-as-green-by-its-merged-head
+  (assert (= (standing-of (captured-host) fix-commit)
+             (commit-standing/passed commit-pass/clean))))
+
+(deftest leaves-no-required-check-of-the-captured-fix-to-an-older-commit
+  (let (report (unwrap-ok (read-commit (ref (captured-host))
+                                       "/repo"
+                                       (ref (required))
+                                       (ref (str fix-commit)))))
+    (assert (empty? (:unanswered (:report report))))))
+
+(deftest counts-the-captured-red-commit-as-red
+  (match (standing-of (captured-host) red-commit)
+    ((red names)
+     (assert (contains? names (str "cargo (ubuntu-latest)"))))
+    (_ (assert false))))
+
+(deftest does-not-count-the-fix-as-green-when-the-trees-differ
+  (assert (not (green? (assoc (captured-host) :commit-tree own-tree)))))
+
+(deftest does-not-count-the-fix-as-green-when-no-pull-request-merged-as-it
+  (assert (not (green? (assoc (captured-host)
+                              :merged-pull-request merge-nothing)))))
+
+(deftest does-not-count-the-fix-as-green-when-a-required-check-of-the-head-failed
+  (assert (not (green? (assoc (captured-host)
+                              :commit-checks fail-cargo-on-head)))))
+
+(deftest does-not-count-the-fix-as-green-when-a-required-check-of-the-head-has-no-result
+  (assert (not (green? (assoc (captured-host)
+                              :commit-checks drop-cargo-on-head)))))
+
+(deftest returns-the-failure-of-a-tree-read
+  (let (host (assoc (captured-host) :commit-tree refuse-tree))
+    (assert (err? (read-commit (ref host)
+                               "/repo"
+                               (ref (required))
+                               (ref (str fix-commit)))))))
