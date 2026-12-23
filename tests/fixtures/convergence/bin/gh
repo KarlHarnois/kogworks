@@ -1,7 +1,7 @@
 #!/bin/sh
-. "$(dirname "$0")/stop-point"
-pull_request=$(cat "$state/pull-request")
-main=$(cat "$state/main")
+. "${0%/*}/stop-point"
+read -r pull_request < "$state/pull-request"
+read -r main < "$state/main"
 recovery_commit=55c796efc24f682a979c35d4e7439a29b77b4931
 pull_request_head=abcdef0123456789abcdef0123456789abcdef01
 held_pull_request_head=0123456789abcdef0123456789abcdef01234567
@@ -16,32 +16,65 @@ if [ "$main" = "recovered" ]; then
   recovered=-recovered
 fi
 
-case "$1 $2" in
-  "repo view") printf 'fake-owner/fake-repo\n' ;;
-  "api repos/{owner}/{repo}/commits?sha=main&per_page=100")
-    if [ "$main" = "without-commits" ]; then
+api_call_may_write() {
+  case "$1:$3:$5:$6" in
+    api:::|api:--jq::|api:--jq:--paginate:) return 1 ;;
+    api:*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+serve_read() {
+  case "$1 $2" in
+    "repo view")
+      printf 'fake-owner/fake-repo\n'
+      exit ;;
+    "api repos/{owner}/{repo}/commits?sha=main&per_page=100")
+      if [ "$main" = "without-commits" ]; then
+        printf '[]\n'
+        exit
+      else
+        exec cat "$fixtures/gh/main-commits$recovered.json"
+      fi ;;
+    "api repos/{owner}/{repo}/commits/$recovery_commit/check-runs?"*) exec cat "$fixtures/gh/main-check-runs-passed.json" ;;
+    "api repos/{owner}/{repo}/commits/$pull_request_head/check-runs?"*)
+      if [ "$pull_request" = "external-status-failed" ]; then
+        exec cat "$fixtures/gh/head-check-runs-passed.json"
+      else
+        exec cat "$fixtures/gh/head-check-runs-failed.json"
+      fi ;;
+    "api repos/{owner}/{repo}/actions/runs?head_sha=$pull_request_head&"*) exec cat "$fixtures/gh/head-ci-runs-failed.json" ;;
+    "api repos/{owner}/{repo}/commits/"*"/check-runs?"*) exec cat "$fixtures/gh/main-check-runs-$main_checks.json" ;;
+    "api repos/{owner}/{repo}/commits/"*"/pulls")
       printf '[]\n'
-    else
-      cat "$fixtures/gh/main-commits$recovered.json"
-    fi ;;
-  "api repos/{owner}/{repo}/commits/$recovery_commit/check-runs?"*) cat "$fixtures/gh/main-check-runs-passed.json" ;;
-  "api repos/{owner}/{repo}/commits/$pull_request_head/check-runs?"*)
-    if [ "$pull_request" = "external-status-failed" ]; then
-      cat "$fixtures/gh/head-check-runs-passed.json"
-    else
-      cat "$fixtures/gh/head-check-runs-failed.json"
-    fi ;;
-  "api repos/{owner}/{repo}/actions/runs?head_sha=$pull_request_head&"*) cat "$fixtures/gh/head-ci-runs-failed.json" ;;
-  "api repos/{owner}/{repo}/commits/"*"/check-runs?"*) cat "$fixtures/gh/main-check-runs-$main_checks.json" ;;
-  "api repos/{owner}/{repo}/commits/"*"/pulls") printf '[]\n' ;;
-  "api repos/{owner}/{repo}/actions/runs?head_sha="*) cat "$fixtures/gh/main-ci-runs-$main_runs.json" ;;
-  "api repos/{owner}/{repo}/compare/"*"$held_pull_request_head") cat "$fixtures/gh/compare-missing.json" ;;
-  "api repos/{owner}/{repo}/compare/"*)
-    if [ "$pull_request" = "failed-with-main" ] || [ "$pull_request" = "refused" ]; then
-      cat "$fixtures/gh/compare-missing.json"
-    else
-      cat "$fixtures/gh/compare-contained.json"
-    fi ;;
+      exit ;;
+    "api repos/{owner}/{repo}/actions/runs?head_sha="*) exec cat "$fixtures/gh/main-ci-runs-$main_runs.json" ;;
+    "api repos/{owner}/{repo}/compare/"*"$held_pull_request_head") exec cat "$fixtures/gh/compare-missing.json" ;;
+    "api repos/{owner}/{repo}/compare/"*)
+      if [ "$pull_request" = "failed-with-main" ] || [ "$pull_request" = "refused" ]; then
+        exec cat "$fixtures/gh/compare-missing.json"
+      else
+        exec cat "$fixtures/gh/compare-contained.json"
+      fi ;;
+    "api repos/"*"/rules/branches/main?per_page=100") exec cat "$fixtures/gh/rules-main-empty.json" ;;
+    "api repos/"*"/branches/main/protection") exec cat "$fixtures/gh/protection-main-contexts.json" ;;
+    "pr view")
+      if [ "$5" = "mergeCommit" ]; then
+        exec cat "$fixtures/gh/pr-view-merge-commit.json"
+      elif [ "$pull_request" = "external-status-failed" ] && [ "$3" = "8" ]; then
+        exec cat "$fixtures/gh/pr-view-held.json"
+      else
+        exec cat "$fixtures/gh/pr-view-$pull_request.json"
+      fi ;;
+  esac
+}
+
+if ! api_call_may_write "$@"; then
+  serve_read "$@"
+fi
+
+begin_change
+case "$1 $2" in
   "run rerun")
     if [ "$main" = "recovered-on-rerun" ]; then
       if [ "$pull_request" != "failed-before-rerun" ]; then
@@ -56,16 +89,6 @@ case "$1 $2" in
       exit 1
     fi
     printf 'rerun' > "$state/main" ;;
-  "api repos/"*"/rules/branches/main?per_page=100") cat "$fixtures/gh/rules-main-empty.json" ;;
-  "api repos/"*"/branches/main/protection") cat "$fixtures/gh/protection-main-contexts.json" ;;
-  "pr view")
-    if [ "$5" = "mergeCommit" ]; then
-      cat "$fixtures/gh/pr-view-merge-commit.json"
-    elif [ "$pull_request" = "external-status-failed" ] && [ "$3" = "8" ]; then
-      cat "$fixtures/gh/pr-view-held.json"
-    else
-      cat "$fixtures/gh/pr-view-$pull_request.json"
-    fi ;;
   "pr merge")
     if [ "$pull_request" = "merged" ] || [ "$pull_request" = "merged-updated" ]; then
       violate "repeated gh pr merge of a merged pull request"
@@ -77,7 +100,8 @@ case "$1 $2" in
     else
       printf 'merged' > "$state/pull-request"
     fi
-    if [ "$(cat "$state/stage")" = "fix-merging-updated" ]; then
+    read -r stage < "$state/stage"
+    if [ "$stage" = "fix-merging-updated" ]; then
       printf 'recovered' > "$state/main"
     fi ;;
   "pr update-branch")
