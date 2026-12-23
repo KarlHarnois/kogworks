@@ -1,7 +1,8 @@
 (module
   "Builds a governed repository with a fake rmap that replays captured output, with the close times moved to the time the scenario asks for, and a fake gh that only logs its calls, and runs the status command against it.")
 
-(export exit-code logged-calls prepare-status-repo
+(export ->slow-replies exit-code logged-calls
+        prepare-slow-status-repo prepare-status-repo
         run-status status-scenario stderr-text stdout-text)
 
 (def reset-dir
@@ -85,6 +86,17 @@
        "  *) echo \"unexpected rmap call\" >&2; exit 2 ;;\n"
        "esac\n"))
 
+(def slow-rmap-script
+  (str "#!/bin/sh\n"
+       "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
+       "sleep \"0.$(printf %03d [MILLIS])\"\n"
+       "case \"$1 $2\" in\n"
+       "  \"item list\") cat \"$root/item-list.json\" ;;\n"
+       "  \"decision list\") cat \"$root/decision-list.json\" ;;\n"
+       "  \"item show\") cat \"$root/item-show.json\" ;;\n"
+       "  *) echo \"unexpected rmap call\" >&2; exit 2 ;;\n"
+       "esac\n"))
+
 (def fake-gh-script
   (str "#!/bin/sh\n"
        "root=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
@@ -102,10 +114,28 @@
 
 (deftype process-output (rust "std::process::Output"))
 
+(defstruct slow-replies
+  :command-millis int
+  :item-list string
+  :item-show string)
+
 (defenum status-scenario
   roadmap-screen
   merges
   unreadable-row)
+
+(defn prepare-slow-status-repo (root replies)
+  (let-try (decisions (read-text "tests/fixtures/status/decision-list.json")
+            _ (prepare-status-repo root status-scenario/roadmap-screen)
+            _ (write-text (as-str (str root "/item-list.json"))
+                          (as-str (:item-list replies)))
+            _ (write-text (as-str (str root "/item-show.json"))
+                          (as-str (:item-show replies)))
+            _ (write-text (as-str (str root "/decision-list.json"))
+                          (as-str decisions)))
+    (write-script root "rmap"
+                  (join (collect (split (as-str slow-rmap-script) "[MILLIS]"))
+                        (as-str (str (:command-millis replies)))))))
 
 (defn prepare-status-repo (root scenario)
   (let-try (fixtures (absolute (scenario-fixtures scenario))
