@@ -9,6 +9,7 @@
 
 (use support/fixtures/controller-fixture absolute-path
                                          exit-code make-dir
+                                         process-output
                                          read-text reset-dir
                                          run-controller
                                          write-script
@@ -19,9 +20,10 @@
 (export ->listed-session ->world cap-state final-state
         fixture-error keep-clock listed-state main-state
         pass-end prepare-world pull-request-state
-        read-commands read-final-state read-violations
-        review-roles run-pass set-stop-after stage
-        stall-clock unknown-state world)
+        read-changes read-final-state read-violations
+        review-roles run-fake run-pass set-stop-point stage
+        stall-clock stop-point stop-point->text
+        unknown-state world)
 
 (def fixtures-dir (str "tests/fixtures/convergence"))
 
@@ -58,6 +60,19 @@
   }}"
     (fn ((ref str))
       (result (vec string) string))))
+
+(def run-from-shell
+  (rust "{{
+    let program = std::fs::canonicalize({0}).map_err(|error| error.to_string())?;
+    std::process::Command::new(\"sh\")
+      .args([\"-c\", \"\\\"$@\\\"; exit 0\", \"sh\"])
+      .arg(program)
+      .args({1})
+      .output()
+      .map_err(|error| error.to_string())
+  }}"
+    (fn ((ref str) (vec string))
+      (result process-output string))))
 
 (defstruct world
   :stage stage
@@ -163,6 +178,11 @@
   stopped
   (exited int))
 
+(defenum stop-point
+  never
+  before-first-change
+  (after-change int))
+
 (defenum fixture-error
   (io string)
   (unknown-state unknown-state))
@@ -185,13 +205,21 @@
                 (fn (name) (copy-program root name))))
     (write-state root (ref world))))
 
-(type set-stop-after
-  (fn ((ref string) int)
+(type set-stop-point
+  (fn ((ref string) stop-point)
     (result unit fixture-error)))
 
-(defn set-stop-after (root count)
-  (ok (try (write-text (as-str (state-path root "stop-after"))
-                       (as-str (str count))))))
+(defn set-stop-point (root stop-point)
+  (write-state-text root "stop-point"
+                    (stop-point->text stop-point)))
+
+(type run-fake
+  (fn ((ref string) (ref str) (vec string))
+    (result pass-end fixture-error)))
+
+(defn run-fake (root program args)
+  (let-try (output (run-from-shell (as-str (str root "/bin/" program)) args))
+    (ok (code->pass-end (exit-code output)))))
 
 (type run-pass
   (fn ((ref string))
@@ -205,12 +233,11 @@
                                    (pass-args keep-seconds stall-seconds)))
     (ok (code->pass-end (exit-code output)))))
 
-(type read-commands
+(type read-changes
   (fn ((ref string))
     (result (vec string) fixture-error)))
 
-(defn read-commands (root)
-  (read-state-lines root "commands"))
+(defn read-changes (root) (read-state-lines root "changes"))
 
 (type read-violations
   (fn ((ref string))
@@ -370,9 +397,9 @@
                                 (keep-clock->seconds (:keep-clock world)))
             _ (write-state-text root "stall-seconds"
                                 (stall-clock->seconds (:stall-clock world)))
-            _ (write-state-text root "commands" (str))
+            _ (write-state-text root "changes" (str))
             _ (write-state-text root "violations" (str))
-            _ (set-stop-after root 0))
+            _ (set-stop-point root stop-point/never))
     (write-runner root (ref (:runner world)) 0)))
 
 (type write-runner
@@ -395,6 +422,12 @@
   (write-state-text root
                     (as-str (str "runner/" (:name session)))
                     (listed-state->text (:state session))))
+
+(defn stop-point->text (stop-point)
+  (match stop-point
+    (never (str "never"))
+    (before-first-change (str "before-first"))
+    ((after-change change-number) (str "after-" change-number))))
 
 (defn main->text (main)
   (match main

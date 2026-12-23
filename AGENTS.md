@@ -70,7 +70,9 @@ KOGWORKS_SKIP_CONVERGENCE=1 knave test
 
 ## Controller actions
 
-**When you add a controller action, add one entry for the action to the `actions` table in `tests/controller-convergence-test.knv`.** The test stops the controller after each command of the action. It then checks that the next start converges.
+**When you add a controller action, add one entry for the action to the `actions` table in `tests/e2e/controller/convergence-tests.knv`.** The test stops the controller before the first command that changes state. It also stops the controller after each command that changes state. After each stop, it checks that the next start converges.
+
+**If an action runs a new command that only reads, add the command to the reads of its fake in `tests/fixtures/convergence/bin/`.** The fakes count every other command as a change of state.
 
 ## Tests
 
