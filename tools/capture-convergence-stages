@@ -6,8 +6,10 @@ out=$repo/tests/fixtures/convergence
 scratch=$repo/target/scratch/convergence
 head_sha=abcdef0123456789abcdef0123456789abcdef01
 updated_sha=fedcba9876543210fedcba9876543210fedcba98
+second_head_sha=0123456789abcdef0123456789abcdef01234567
 db=
 item=
+second_item=
 roadmap_id=
 
 ledger_rmap() {
@@ -15,11 +17,14 @@ ledger_rmap() {
 }
 
 normalized() {
+  local rules=(-e "s/$roadmap_id/rm-0000/g")
   if [ -n "$item" ]; then
-    sed -e "s/$item/rm-0001/g" -e "s/$roadmap_id/rm-0000/g"
-  else
-    sed -e "s/$roadmap_id/rm-0000/g"
+    rules+=(-e "s/$item/rm-0001/g")
   fi
+  if [ -n "$second_item" ]; then
+    rules+=(-e "s/$second_item/rm-0002/g")
+  fi
+  sed "${rules[@]}"
 }
 
 capture_stage() {
@@ -34,6 +39,9 @@ capture_stage() {
     ledger_rmap --json item show "$item" | normalized > "$dir/item.json"
     ledger_rmap --json log --item "$item" | normalized > "$dir/item-log.json"
   fi
+  if [ -n "$second_item" ]; then
+    ledger_rmap --json item show "$second_item" | normalized > "$dir/item-rm-0002.json"
+  fi
 }
 
 capture_refusal() {
@@ -45,6 +53,7 @@ capture_refusal() {
 new_ledger() {
   db=$scratch/$1.db
   item=
+  second_item=
   rm -f "$db"
   rmap init --db "$db" > /dev/null
   ledger_rmap --actor user new fake-roadmap --manager fake-manager > /dev/null
@@ -56,13 +65,51 @@ set_cap() {
 }
 
 add_item() {
-  item=$(ledger_rmap --actor user item add --roadmap fake-roadmap --title "Fake $1 item" \
+  local title=${2:-Fake $1 item}
+  item=$(ledger_rmap --actor user item add --roadmap fake-roadmap --title "$title" \
     --description "Fake item for the convergence test." \
     --criterion "The fake criterion holds." --kind "$1" | awk '{print $2}')
 }
 
 claim_item() {
   ledger_rmap --actor controller item claim "$item" --session "$1-$item" --branch "$1-$item" > /dev/null
+}
+
+report_done() {
+  echo "Done." | ledger_rmap --actor "build-$item" report add "$item" --session "build-$item" \
+    --kind done --pr "$1" --head "$2" --file - > /dev/null
+}
+
+start_review() {
+  ledger_rmap --actor controller review start "$item" --session "$1" --kind "$2" > /dev/null
+}
+
+verify_criterion() {
+  ledger_rmap --actor "$1" item verify "$item" "$2" --met --reviewer "$1" --head "$3" > /dev/null
+}
+
+approve_review() {
+  ledger_rmap --actor "$1" pr review "$item" --verdict approve --kind "$2" \
+    --head "$3" --reviewer "$1" > /dev/null
+}
+
+start_merging() {
+  ledger_rmap --actor controller item advance "$item" merging > /dev/null
+}
+
+add_merging_build() {
+  local title=$1 criterion=$2 pull_request=$3 head=$4 reviewer designer
+  add_item build "$title"
+  claim_item build
+  report_done "$pull_request" "$head"
+  reviewer=review-$item-${head:0:7}
+  start_review "$reviewer" behavior
+  verify_criterion "$reviewer" "$criterion" "$head"
+  approve_review "$reviewer" behavior "$head"
+  designer=design-$item-${head:0:7}
+  start_review "$designer" design
+  approve_review "$designer" design "$head"
+  start_merging
 }
 
 capture_start() {
@@ -92,28 +139,26 @@ capture_build() {
   claim_item build
   capture_stage dispatched-build
   capture_refusal claim item claim "$item" --session "build-$item" --branch "build-$item"
-  echo "Done." | ledger_rmap --actor "build-$item" report add "$item" --session "build-$item" \
-    --kind done --pr 7 --head "$head_sha" --file - > /dev/null
+  report_done 7 "$head_sha"
   capture_stage in-review
   reviewer=review-$item-abcdef0
-  ledger_rmap --actor controller review start "$item" --session "$reviewer" --kind behavior > /dev/null
+  start_review "$reviewer" behavior
   capture_stage review-live
   capture_refusal review review start "$item" --session "$reviewer" --kind behavior
-  ledger_rmap --actor "$reviewer" item verify "$item" 1 --met --reviewer "$reviewer" --head "$head_sha" > /dev/null
-  ledger_rmap --actor "$reviewer" pr review "$item" --verdict approve --kind behavior \
-    --head "$head_sha" --reviewer "$reviewer" > /dev/null
+  verify_criterion "$reviewer" 1 "$head_sha"
+  approve_review "$reviewer" behavior "$head_sha"
   capture_stage behavior-approved
   designer=design-$item-abcdef0
-  ledger_rmap --actor controller review start "$item" --session "$designer" --kind design > /dev/null
+  start_review "$designer" design
   capture_stage design-live
-  ledger_rmap --actor "$designer" pr review "$item" --verdict approve --kind design \
-    --head "$head_sha" --reviewer "$designer" > /dev/null
+  approve_review "$designer" design "$head_sha"
   capture_stage approved
-  ledger_rmap --actor controller item advance "$item" merging > /dev/null
+  start_merging
   capture_stage merging
   cp "$db" "$scratch/merging.db"
   cp "$db" "$scratch/merging-update.db"
   cp "$db" "$scratch/merging-no-checks.db"
+  cp "$db" "$scratch/merging-blocked.db"
   ledger_rmap --actor controller item close "$item" > /dev/null
   capture_stage merged
   capture_refusal advance item advance "$item" merging
@@ -158,7 +203,7 @@ capture_update() {
   capture_stage carried
   capture_refusal carry pr carry "$item" --from "$head_sha" --to "$updated_sha" \
     --reason "the head only merges main cleanly into the approved head"
-  ledger_rmap --actor controller item advance "$item" merging > /dev/null
+  start_merging
   capture_stage merging-updated
 }
 
@@ -169,6 +214,28 @@ capture_no_checks() {
   capture_stage no-checks-notified
 }
 
+capture_blocked() {
+  db=$scratch/merging-blocked.db
+  ledger_rmap --actor controller item notify "$item" --session fake-manager \
+    --notice merge-blocked > /dev/null
+  capture_stage merge-blocked-notified
+}
+
+capture_external_status() {
+  local first_item
+  new_ledger two-merging
+  set_cap
+  add_merging_build "Fake build item" 1 7 "$head_sha"
+  first_item=$item
+  add_merging_build "Fake build item two" 2 8 "$second_head_sha"
+  second_item=$item
+  item=$first_item
+  capture_stage two-merging
+  ledger_rmap --actor controller item notify "$item" --session fake-manager \
+    --notice external-status > /dev/null
+  capture_stage external-status-notified
+}
+
 mkdir -p "$scratch"
 capture_start
 capture_dispatch research
@@ -176,4 +243,6 @@ capture_dispatch design
 capture_build
 capture_update
 capture_no_checks
+capture_blocked
+capture_external_status
 capture_sent_back

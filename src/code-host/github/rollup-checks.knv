@@ -1,13 +1,18 @@
 (module
   "Reads the checks in the status check rollup that gh reports on a pull request's head.")
 
-(use json/fields field-error->message required-array
-                 required-text)
+(use json/fields field-error field-error->message
+                 required-array required-text)
 
 (use json json json-field json-text)
 (use code-host/check-run ->check-run)
 (use code-host/check-start check-start)
-(use code-host/pr-check ->pr-check check-result pr-check)
+
+(use code-host/pr-check ->check-finish ->pr-check
+                        check-outcome check-progress
+                        pr-check)
+
+(use timestamp timestamp-seconds)
 
 (export rollup-checks)
 
@@ -60,45 +65,70 @@
 
 (defn check-run (entry)
   (let-try (name (entry-text entry "name")
-            status (entry-text entry "status"))
+            status (entry-text entry "status")
+            progress (check-run-progress entry (as-str status)))
     (ok (->pr-check :run (->check-run :name name :start (start-of entry))
-                    :result (check-run-result entry (as-str status))))))
+                    :progress progress))))
 
-(defn check-run-result (entry status)
+(defn check-run-progress (entry status)
   (if (= status "COMPLETED")
-    (conclusion-result (optional-text entry "conclusion"))
-    check-result/running))
+    (finished-progress entry "completedAt"
+                       (conclusion-outcome (optional-text entry "conclusion")))
+    (ok check-progress/running)))
+
+(defn finished-progress (entry finish-key outcome)
+  (let-try (finished-at (finish-time entry finish-key))
+    (ok (check-progress/finished (->check-finish :outcome outcome
+                                                 :finished-at finished-at)))))
+
+(defn finish-time (entry key)
+  (match (set-time entry key)
+    ((some text)
+     (ok-or (timestamp-seconds (as-str text))
+            (field-error->message (field-error/non-timestamp-field (entry-path
+                                                                     key)))))
+    (none (err (field-error->message (field-error/missing-field (entry-path
+                                                                  key)))))))
 
 (defn start-of (entry)
-  (let (text (optional-text entry "startedAt"))
+  (match (set-time entry "startedAt")
+    ((some text) (check-start/started text))
+    (none check-start/not-started)))
+
+(defn set-time (entry key)
+  (let (text (optional-text entry key))
     (if (or (empty? text) (= text unset-time))
-      check-start/not-started
-      (check-start/started text))))
+      none
+      (some text))))
 
 (defn optional-text (entry key)
   (match (json-field entry key)
     ((some found) (unwrap-or (json-text found) (str)))
     (none (str))))
 
-(defn conclusion-result (conclusion)
+(defn conclusion-outcome (conclusion)
   (if (contains? failed-run-conclusions (str conclusion))
-    check-result/failed check-result/passed))
+    check-outcome/failed check-outcome/passed))
 
 (defn status-context (entry)
   (let-try (name (entry-text entry "context")
-            state (entry-text entry "state"))
+            state (entry-text entry "state")
+            progress (context-progress entry (as-str state)))
     (ok (->pr-check :run (->check-run :name name :start (start-of entry))
-                    :result (context-result state)))))
+                    :progress progress))))
 
-(defn context-result (state)
-  (cond
-    ((contains? failed-context-states (str state))
-     check-result/failed)
-    ((contains? running-context-states (str state))
-     check-result/running)
-    (else check-result/passed)))
+(defn context-progress (entry state)
+  (if (contains? running-context-states (str state))
+    (ok check-progress/running)
+    (finished-progress entry "startedAt"
+                       (context-outcome state))))
+
+(defn context-outcome (state)
+  (if (contains? failed-context-states (str state))
+    check-outcome/failed check-outcome/passed))
 
 (defn entry-text (entry key)
-  (map-err (required-text entry key
-                          (as-str (str rollup-key "[]." key)))
+  (map-err (required-text entry key (as-str (entry-path key)))
            field-error->message))
+
+(defn entry-path (key) (str rollup-key "[]." key))

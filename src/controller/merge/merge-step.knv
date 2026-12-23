@@ -15,6 +15,7 @@
 (use controller/merge/hold/merge-hold merge-hold
                                       own-failures)
 
+(use controller/merge/stalled/merge-stall merge-stall)
 (use controller/outage/outage-failure outage-before-change?)
 
 (export budget-after-failure merge-budget merge-step
@@ -33,8 +34,8 @@
   merge
   update-branch
   (update-when-next recovery)
-  (rerun-checks (vec string))
-  warn-no-checks
+  (warn-stalled merge-stall)
+  (rerun-checks recovery (vec string))
   wait)
 
 (type merge-step-of
@@ -64,7 +65,7 @@
     (conflicting merge-step/resolve-conflict)
     ((checks-failed names)
      (failed-step hold (own-failures hold (ref names))))
-    (readiness (mergeable-step view budget hold readiness))))
+    (readiness (mergeable-step budget hold readiness))))
 
 (type failed-step
   (fn ((ref merge-hold) (vec string))
@@ -82,37 +83,48 @@
   (match hold
     ((update-due recovery)
      (merge-step/update-when-next (clone recovery)))
-    ((rerun-due outdated)
-     (merge-step/rerun-checks (clone outdated)))
+    ((rerun-due recovery outdated)
+     (merge-step/rerun-checks (clone recovery) (clone outdated)))
     ((main-red _ _) merge-step/wait)
     (main-unread merge-step/wait)
     (free merge-step/wait)))
 
-(defn mergeable-step (view budget hold readiness)
+(defn mergeable-step (budget hold readiness)
   (match hold
-    (free (free-step view budget readiness))
-    ((rerun-due _) merge-step/wait)
+    (free (free-step budget readiness))
+    ((rerun-due _ _) merge-step/wait)
     (main-unread merge-step/wait)
-    ((main-red _ found) (red-step view budget readiness found))
+    ((main-red _ found) (red-step budget readiness found))
     ((update-due recovery)
      (merge-step/update-when-next (clone recovery)))))
 
-(defn free-step (view budget readiness)
+(defn free-step (budget readiness)
   (match readiness
     (behind merge-step/update-branch)
     (ready (budget-step budget))
-    (_ (held-step view))))
+    (_ (held-step readiness))))
 
-(defn red-step (view budget readiness found)
-  (match (pair readiness found)
-    ((pair ready contained) (budget-step budget))
-    ((pair ready missing) merge-step/wait)
-    ((pair behind _) merge-step/wait)
-    (_ (held-step view))))
+(defn red-step (budget readiness found)
+  (match found
+    (contained (fix-step budget readiness))
+    (missing (unchecked-step readiness))))
 
-(defn held-step (view)
-  (if (empty? (:checks view))
-    merge-step/warn-no-checks merge-step/wait))
+(defn fix-step (budget readiness)
+  (match readiness
+    (behind merge-step/wait)
+    (ready (budget-step budget))
+    (_ (held-step readiness))))
+
+(defn held-step (readiness)
+  (match readiness
+    ((checks-finished finished-at)
+     (merge-step/warn-stalled (merge-stall/checks-done finished-at)))
+    (_ (unchecked-step readiness))))
+
+(defn unchecked-step (readiness)
+  (match readiness
+    (merge-readiness/no-checks (merge-step/warn-stalled merge-stall/no-checks))
+    (_ merge-step/wait)))
 
 (defn budget-step (budget)
   (match budget
