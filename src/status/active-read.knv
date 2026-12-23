@@ -1,30 +1,34 @@
 (module
-  "Reads the progress of each active item through rmap, one item at a time.")
+  "Reads the progress of each active item through rmap, several items at once, and reports the first failure in the order of the items.")
 
 (use controller/item/item-kind item-kind)
 (use controller/item/list/active-items active-item?)
 (use controller/rmap/rmap-commands show-command)
+(use parallel-map parallel-map)
 (use status/active-table ->active-item build-progress)
 (use status/rmap-output parse-pull-request)
 (use status/rmap-read read-rmap)
 
 (export read-active-items)
 
+(def parallel-read-limit 24)
+
+(def all-ok
+  (rust "{0}.into_iter().collect::<Result<Vec<_>, _>>()"
+    (where (item failure)
+      (fn ((vec (result item failure)))
+        (result (vec item) failure)))))
+
 (defn read-active-items (rmap dir items)
-  (read-active rmap dir items 0 (vec)))
+  (all-ok (parallel-map (active-items items) parallel-read-limit
+            (fn (item) (read-active-item rmap dir item)))))
 
-(defn read-active (rmap dir items index active)
-  (if (>= index (len items))
-    (ok active)
-    (let-try (known (with-active! rmap dir (at items index) active))
-      (recur rmap dir items (inc index) known))))
+(defn active-items (items)
+  (collect (map (filter (iter items) active-item?) clone)))
 
-(defn with-active! (rmap dir item active)
-  (if (active-item? item)
-    (let-try (progress (read-progress rmap dir item))
-      (ok (push-value! active
-                       (->active-item :item (clone item) :progress progress))))
-    (ok active)))
+(defn read-active-item (rmap dir item)
+  (let-try (progress (read-progress rmap dir item))
+    (ok (->active-item :item (clone item) :progress progress))))
 
 (defn read-progress (rmap dir item)
   (match (:kind item)
@@ -41,6 +45,3 @@
   (match number
     ((some found) (build-progress/pull-request found))
     (none build-progress/no-pull-request)))
-
-(defn push-value! (values value)
-  (do (push! values value) values))
