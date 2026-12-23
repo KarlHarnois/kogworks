@@ -4,8 +4,10 @@
 (use json/value ->field json)
 (use json/cursor character-at expect-character skip-space)
 (use json/error json-error)
+(use json/token token)
 (use json/number parse-number)
 (use json/string-literal parse-string)
+(use json/word expect-word)
 
 (export parse-json)
 
@@ -26,11 +28,12 @@
     (result json json-error)))
 
 (defn parse-json (text)
-  (let (characters (collect (chars text))
-        found (try (parse-value (ref characters) 0))
-        end (skip-space (ref characters) (:position found)))
+  (let-match (characters (collect (chars text))
+              (parsed :value value :position value-end) (try (parse-value (ref characters)
+                                                                          0))
+              end (skip-space (ref characters) value-end))
     (if (= end (len characters))
-      (ok (clone (:value found)))
+      (ok value)
       (err (json-error/trailing-input end)))))
 
 (type parse-value
@@ -45,42 +48,26 @@
         ((= character (char "[")) (parse-array characters start))
         ((= character (char "\"")) (parse-text characters start))
         ((= character (char "t"))
-         (parse-word characters start
-                     (str "true")
-                     (json/boolean true)))
+         (parse-word characters start "true" (json/boolean true)))
         ((= character (char "f"))
-         (parse-word characters start
-                     (str "false")
-                     (json/boolean false)))
+         (parse-word characters start "false" (json/boolean false)))
         ((= character (char "n"))
-         (parse-word characters start (str "null") json/null))
+         (parse-word characters start "null" json/null))
         (else (parse-number-value characters start))))))
 
 (defn parse-text (characters position)
-  (let-try (token (parse-string characters (inc position)))
-    (ok (->parsed :value (json/text (clone (:text token)))
-                  :position (:end token)))))
+  (let-match ((token :text text :end end) (try (parse-string characters
+                                                             (inc position))))
+    (ok (->parsed :value (json/text text) :position end))))
 
 (defn parse-number-value (characters position)
-  (let-try (token (parse-number characters position))
-    (ok (->parsed :value (json/number (clone (:text token)))
-                  :position (:end token)))))
+  (let-match ((token :text text :end end) (try (parse-number characters
+                                                             position)))
+    (ok (->parsed :value (json/number text) :position end))))
 
 (defn parse-word (characters position word value)
-  (if (word-at? characters position word)
-    (ok (->parsed :value value
-                  :position (+ position
-                               (count (chars (as-str word))))))
-    (err (json-error/invalid-token position word))))
-
-(defn word-at? (characters position word)
-  (let (expected (collect (chars (as-str word))))
-    (and (<= (+ position (len expected))
-             (len characters))
-         (every? (range 0 (len expected))
-           (fn (offset)
-             (= (deref (at characters (+ position offset)))
-                (deref (at expected offset))))))))
+  (let-try (end (expect-word characters position word))
+    (ok (->parsed :value value :position end))))
 
 (defn parse-object (characters position)
   (let (start (skip-space characters (inc position)))
@@ -93,25 +80,30 @@
 (defn parse-fields (characters start)
   (loop (position start
          fields (vec))
-    (let-try (key (parse-key characters position)
-              value (parse-value characters (:value-start key))
-              next (read-after-entry characters (:position value) (char "}")))
-      (push! fields
-             (->field :key (clone (:name key))
-                      :value (clone (:value value))))
+    (let-match ((parsed-key :name name :value-start value-start) (try (parse-key
+                                                                        characters
+                                                                        position))
+                (parsed :value value :position value-end) (try (parse-value
+                                                                 characters
+                                                                 value-start))
+                next (try (read-after-entry characters value-end (char "}"))))
+      (push! fields (->field :key name :value value))
       (match next
         ((another entry) (recur entry fields))
         ((closed end)
          (ok (->parsed :value (json/object fields) :position end)))))))
 
 (defn parse-key (characters position)
-  (let-try (key-start (expect-character characters position (char "\""))
-            key (parse-string characters key-start)
-            value-start (expect-character characters
-                                          (skip-space characters (:end key))
-                                          (char ":")))
-    (ok (->parsed-key :name (clone (:text key))
-                      :value-start value-start))))
+  (let-match ((token :text name :end end) (try (parse-string characters
+                                                             (try (expect-character
+                                                                    characters
+                                                                    position
+                                                                    (char
+                                                                      "\""))))))
+    (let-try (value-start (expect-character characters
+                                            (skip-space characters end)
+                                            (char ":")))
+      (ok (->parsed-key :name name :value-start value-start)))))
 
 (defn parse-array (characters position)
   (let (start (skip-space characters (inc position)))
@@ -124,9 +116,11 @@
 (defn parse-items (characters start)
   (loop (position start
          items (vec))
-    (let-try (item (parse-value characters position)
-              next (read-after-entry characters (:position item) (char "]")))
-      (push! items (clone (:value item)))
+    (let-match ((parsed :value item :position item-end) (try (parse-value
+                                                               characters
+                                                               position))
+                next (try (read-after-entry characters item-end (char "]"))))
+      (push! items item)
       (match next
         ((another entry) (recur entry items))
         ((closed end)

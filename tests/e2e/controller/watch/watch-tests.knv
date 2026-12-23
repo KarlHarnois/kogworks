@@ -1,0 +1,169 @@
+(use support/factories/rmap-items ready-list->json)
+
+(use support/factories/rmap-next item-entry next-action-of
+                                 next-list->json)
+
+(use support/fixtures/controller-fixture absolute-path
+                                         default-settings
+                                         exit-code make-dir
+                                         prepare-repo
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(use support/watch/watched-run read-notifications
+                               run-with-ignored-children
+                               run-with-only-path
+                               signal-target
+                               signal-watched-run
+                               status-text)
+
+(def elapsed-seconds
+  (rust "{0}.elapsed().as_secs() as i64"
+    (fn ((ref instant)) int)))
+
+(def sigint 2)
+
+(def sigkill 9)
+
+(def sigterm 15)
+
+(defn setup (name) (setup-with name ""))
+
+(defn setup-with (name next-signal)
+  (let (root (str "target/knave/watch-tests/" name))
+    (let-try (_ (prepare-repo (as-str root))
+              _ (write-fakes (as-str root)
+                             (assoc (default-settings (wait-next)
+                                                      (ready-list->json (vec)))
+                                    :next-signal (str next-signal))))
+      (ok root))))
+
+(defn wait-next ()
+  (next-list->json (vec (item-entry "rm-9999" "build"
+                                    (next-action-of "wait" "controller")))))
+
+(defn run-once (root repo)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root repo))
+                  (vec (str "--once"))))
+
+(defn notice-of (root end)
+  (str
+    "--app-name=kogworks --urgency=critical -- The kogworks controller died in "
+    (unwrap-ok (absolute-path (as-str (str root "/repo"))))
+    " " end))
+
+(deftest an-abort-sends-one-notification-that-names-the-signal
+  (let (root (unwrap-ok (setup-with "abort" "ABRT"))
+        output (unwrap-ok (run-once root "/repo")))
+    (assert (starts-with? (as-str (status-text output)) "signal: 6"))
+    (assert (= (read-notifications (as-str root))
+               (vec (notice-of root "It was killed by SIGABRT (signal 6)."))))))
+
+(deftest a-sigkill-sends-one-notification-that-names-the-signal
+  (let (root (unwrap-ok (setup-with "sigkill" "KILL"))
+        output (unwrap-ok (run-once root "/repo")))
+    (assert (starts-with? (as-str (status-text output)) "signal: 9"))
+    (assert (= (read-notifications (as-str root))
+               (vec (notice-of root "It was killed by SIGKILL (signal 9)."))))))
+
+(deftest an-error-exit-sends-one-notification-that-names-the-exit-code
+  (let (root (unwrap-ok (setup "error-exit"))
+        _ (unwrap-ok (write-text (as-str (str root
+                                              "/repo/.kogworks/factory.json"))
+                                 "not json"))
+        output (unwrap-ok (run-once root "/repo")))
+    (assert (= (exit-code output) 1))
+    (assert (= (read-notifications (as-str root))
+               (vec (notice-of root "It exited with code 1."))))))
+
+(deftest an-error-exit-with-sigchld-ignored-runs-the-controller-once-and-sends-one-notification
+  (let (root (unwrap-ok (setup "ignored-children"))
+        _ (unwrap-ok (write-text (as-str (str root
+                                              "/repo/.kogworks/factory.json"))
+                                 "not json"))
+        output (unwrap-ok (run-with-ignored-children (as-str root)))
+        printed (stderr-text output)
+        stop-count (dec (len (collect (split (as-str printed)
+                                             "controller stopped")))))
+    (assert (= (exit-code output) 1))
+    (assert (= stop-count 1))
+    (assert (= (read-notifications (as-str root))
+               (vec (notice-of root "It exited with code 1."))))))
+
+(deftest a-repository-that-cannot-be-read-is-named-as-the-owner-typed-it
+  (let (root (unwrap-ok (setup "missing-repository"))
+        output (unwrap-ok (run-once root "/missing"))
+        notifications (read-notifications (as-str root)))
+    (assert (= (exit-code output) 1))
+    (assert (= (len notifications) 1))
+    (assert (contains? (as-str (at notifications 0))
+                       (as-str (str "died in " root "/missing It exited"))))))
+
+(deftest a-run-that-ends-normally-sends-no-notification
+  (let (root (unwrap-ok (setup "normal-end"))
+        output (unwrap-ok (run-once root "/repo")))
+    (assert (= (exit-code output) 0))
+    (assert (= (read-notifications (as-str root))
+               (vec)))))
+
+(deftest ctrl-c-stops-the-controller-and-sends-no-notification
+  (let (root (unwrap-ok (setup "ctrl-c"))
+        output (unwrap-ok (signal-watched-run (as-str root)
+                                              sigint
+                                              signal-target/terminal-group)))
+    (assert (= (exit-code output) 130))
+    (assert (contains? (as-str (stderr-text output))
+                       "controller stopped by SIGINT"))
+    (assert (= (read-notifications (as-str root))
+               (vec)))))
+
+(deftest a-sigterm-to-the-watcher-stops-the-controller-and-sends-a-notification
+  (let (root (unwrap-ok (setup "sigterm"))
+        output (unwrap-ok (signal-watched-run (as-str root)
+                                              sigterm
+                                              signal-target/watcher)))
+    (assert (= (exit-code output) 143))
+    (assert (contains? (as-str (stderr-text output))
+                       "controller stopped by SIGTERM"))
+    (assert (= (read-notifications (as-str root))
+               (vec (notice-of root "It exited with code 143."))))))
+
+(deftest a-killed-watcher-leaves-no-controller-behind
+  (let (root (unwrap-ok (setup "killed-watcher"))
+        output (unwrap-ok (signal-watched-run (as-str root)
+                                              sigkill
+                                              signal-target/watcher)))
+    (assert (contains? (as-str (stderr-text output))
+                       "controller stopped by SIGTERM"))))
+
+(deftest a-failed-notification-command-prints-one-line-and-keeps-the-end
+  (let (root (unwrap-ok (setup-with "failed-notification" "KILL"))
+        _ (unwrap-ok (write-text (as-str (str root "/notify-error"))
+                                 "no notification\ndaemon runs\n"))
+        output (unwrap-ok (run-once root "/repo")))
+    (assert (starts-with? (as-str (status-text output)) "signal: 9"))
+    (assert (contains? (as-str (stderr-text output))
+                       "\nkogworks could not send the desktop notification: `notify-send` failed: no notification daemon runs\n"))))
+
+(deftest a-missing-notification-command-prints-one-line-and-keeps-the-exit-code
+  (let (empty-path "target/knave/watch-tests/empty-path"
+        _ (unwrap-ok (make-dir empty-path))
+        output (unwrap-ok (run-with-only-path
+                            empty-path
+                            "target/knave/watch-tests/no-repository")))
+    (assert (= (exit-code output) 1))
+    (assert (contains? (as-str (stderr-text output))
+                       "\nkogworks could not send the desktop notification: `notify-send` failed: No such file or directory (os error 2)\n"))))
+
+(deftest a-notification-command-that-hangs-in-a-child-is-stopped-after-ten-seconds
+  (let (root (unwrap-ok (setup-with "hanging-notification" "KILL"))
+        _ (unwrap-ok (write-text (as-str (str root "/notify-hang")) ""))
+        started (now)
+        output (unwrap-ok (run-once root "/repo")))
+    (assert (< (elapsed-seconds started) 50))
+    (assert (starts-with? (as-str (status-text output)) "signal: 9"))
+    (assert (contains? (as-str (stderr-text output))
+                       "\nkogworks could not send the desktop notification: `notify-send` failed: it did not finish in 10 seconds\n"))))
