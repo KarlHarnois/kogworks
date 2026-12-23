@@ -4,6 +4,7 @@
                         pr-check)
 
 (use code-host/pull-request-view base-sync host-gate
+                                 pull-request-state
                                  pull-request-view)
 
 (use controller/merge/hold/merge-hold merge-hold)
@@ -44,6 +45,12 @@
 
 (defn red-main (failed found)
   (merge-hold/main-red (vec (str failed)) found))
+
+(defn conflicting-view ()
+  (view-of base-sync/conflicting host-gate/held (vec)))
+
+(defn fix-behind (failed)
+  (merge-hold/fix-behind (vec (str failed))))
 
 (defn update-due ()
   (merge-hold/update-due (assoc (a-recovery)
@@ -97,7 +104,52 @@
                                              (vec (str "check"))))
              merge-start/move-to-merging)))
 
-(deftest resolves-a-conflict-under-every-hold
-  (assert (= (start-of (view-of base-sync/conflicting host-gate/held (vec))
+(deftest queues-the-fix-of-a-red-main-that-lacks-main
+  (for-each (vec (ready-view)
+                 (failing-view)
+                 (view-of base-sync/behind host-gate/held (vec))
+                 (view-of base-sync/current host-gate/held
+                          (vec (check-of check-progress/running))))
+            (fn (view)
+              (assert (= (start-of (clone view) (fix-behind "check"))
+                         merge-start/move-to-merging)))))
+
+(deftest queues-a-merged-or-closed-pull-request-instead-of-updating-it
+  (for-each (vec pull-request-state/merged pull-request-state/closed)
+    (fn (state)
+      (for-each (vec (ready-view)
+                     (failing-view)
+                     (conflicting-view))
+                (fn (view)
+                  (for-each (vec (fix-behind "factory")
+                                 (red-main "factory" containment/contained)
+                                 merge-hold/free)
+                            (fn (hold)
+                              (assert (= (start-of (assoc (clone view)
+                                                          :state (clone state))
+                                                   (clone hold))
+                                         merge-start/move-to-merging)))))))))
+
+(deftest holds-a-merged-pull-request-of-another-build-while-main-is-red
+  (assert (= (start-of (assoc (ready-view) :state pull-request-state/merged)
                        (red-main "check" containment/missing))
+             merge-start/hold)))
+
+(deftest sends-back-the-fix-with-a-failure-of-its-own
+  (assert (= (start-of (failing-view) (fix-behind "factory"))
+             (merge-start/send-checks-back (vec (str "check"))))))
+
+(deftest resolves-a-conflict-of-the-fix-while-main-is-red
+  (assert (= (start-of (conflicting-view) (fix-behind "check"))
              merge-start/resolve-conflict)))
+
+(deftest resolves-a-conflict-once-main-recovered
+  (assert (= (start-of (conflicting-view) (update-due))
+             merge-start/resolve-conflict)))
+
+(deftest holds-a-conflicting-build-while-main-is-red-or-unread
+  (assert (= (start-of (conflicting-view)
+                       (red-main "check" containment/missing))
+             merge-start/hold))
+  (assert (= (start-of (conflicting-view) merge-hold/main-unread)
+             merge-start/hold)))

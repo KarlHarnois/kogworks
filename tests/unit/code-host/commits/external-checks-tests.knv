@@ -1,3 +1,5 @@
+(use code-host/check-start check-start)
+(use code-host/commit-check commit-check commit-outcome)
 (use code-host/commits/external-checks external-check-names)
 (use code-host/github/commits/check-runs text->commit-checks)
 (use code-host/github/commits/workflow-runs text->ci-runs)
@@ -9,10 +11,23 @@
 (defn fixture (name)
   (unwrap-ok (read-text (as-str (str "tests/fixtures/gh/failed-head/" name)))))
 
-(defn check-in (suite name)
+(type check-in
+  (fn ((ref str) (ref str) commit-outcome)
+    commit-check))
+
+(defn check-in (suite name outcome)
   (assoc (a-commit-check)
          :run (assoc (a-check-run) :name (str name))
+         :outcome outcome
          :suite (str suite)))
+
+(type external-beside
+  (fn ((vec commit-check)) (vec string)))
+
+(defn external-beside (checks)
+  (external-check-names (ref (vec (str "check")))
+                        (ref checks)
+                        (ref (vec (assoc (a-ci-run) :suite (str "workflow"))))))
 
 (deftest names-only-the-status-that-no-run-of-a-real-head-reports
   (let (checks (unwrap-ok (text->commit-checks (as-str (fixture
@@ -25,9 +40,34 @@
                (vec (str "ci/external"))))))
 
 (deftest names-a-check-whose-suite-belongs-to-no-run
-  (let (checks (vec (check-in "workflow" "check") (check-in "app" "scan"))
+  (let (checks (vec (check-in "workflow" "check" commit-outcome/failed)
+                    (check-in "app" "scan" commit-outcome/failed))
         runs (vec (assoc (a-ci-run) :suite (str "workflow"))))
     (assert (= (external-check-names (ref (vec (str "check") (str "scan")))
                                      (ref checks)
                                      (ref runs))
                (vec (str "scan"))))))
+
+(deftest names-a-status-that-shares-its-name-with-a-passed-or-skipped-check
+  (for-each (iter (vec commit-outcome/passed commit-outcome/skipped))
+    (fn (outcome)
+      (assert (= (external-beside (vec (check-in "workflow" "check" outcome)))
+                 (vec (str "check")))))))
+
+(deftest names-no-check-that-a-run-holds-as-broken-or-unfinished
+  (for-each (iter (vec commit-outcome/failed
+                       commit-outcome/undecided
+                       commit-outcome/running))
+            (fn (outcome)
+              (assert (empty? (external-beside (vec (check-in "workflow"
+                                                              "check"
+                                                              outcome))))))))
+
+(deftest names-a-status-whose-check-passed-on-a-later-attempt-of-the-run
+  (let (failed (check-in "workflow" "check" commit-outcome/failed)
+        passed (assoc (check-in "workflow" "check" commit-outcome/passed)
+                      :run (assoc (a-check-run)
+                                  :name (str "check")
+                                  :start (check-start/started (str "2026-12-20T18:00:00Z")))))
+    (assert (= (external-beside (vec failed passed))
+               (vec (str "check"))))))
