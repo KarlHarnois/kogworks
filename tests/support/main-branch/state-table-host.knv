@@ -1,0 +1,154 @@
+(module
+  "Builds a code host whose repository name lists the commits of main, newest first, each named by the states of its two required checks, such as passed+unreported, and by a label after # that keeps equal commits apart.")
+
+(use code-host/check-start check-start)
+(use code-host/ci-run ci-run ci-run-progress)
+(use code-host/commit-check commit-check commit-outcome)
+(use code-host/required-checks required-checks)
+(use controller/outage/host-failure host-failure)
+(use support/factories/check-runs a-check-run)
+(use support/factories/ci-runs a-ci-run)
+(use support/factories/code-hosts a-code-host)
+(use support/factories/commit-checks a-commit-check)
+(use support/factories/failed-commands a-failed-command)
+(use support/factories/required-checks a-required-checks)
+
+(export check-in-state guarded-host table-host)
+
+(defn guarded-host ()
+  (assoc (table-host) :commit-checks refuse-old-commits))
+
+(defn table-host ()
+  (assoc (a-code-host)
+         :required-checks require-two-checks
+         :recent-commits split-commits
+         :commit-checks check-in-state
+         :commit-runs run-in-state))
+
+(type check-in-state
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn check-in-state (_repo commit)
+  (let (parts (states-in commit)
+        all (checks-of "check" (as-str (at parts 0))))
+    (for-each (iter (checks-of "factory" (as-str (at parts 1))))
+      (fn (check) (push! all (clone check))))
+    (ok all)))
+
+(type refuse-old-commits
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn refuse-old-commits (repo commit)
+  (if (contains? commit "#old")
+    (err (host-failure/lasting (a-failed-command)))
+    (check-in-state repo commit)))
+
+(type require-two-checks
+  (fn ((ref str) (ref string))
+    (result required-checks host-failure)))
+
+(defn require-two-checks (_repo _branch)
+  (ok (assoc (a-required-checks)
+             :names (vec (str "check") (str "factory")))))
+
+(type split-commits
+  (fn ((ref str) (ref string))
+    (result (vec string) host-failure)))
+
+(defn split-commits (repo _branch)
+  (ok (-> (split repo " ")
+          (filter (fn (commit) (not (empty? commit))))
+          (map (fn (commit) (str commit)))
+          collect)))
+
+(type checks-of
+  (fn ((ref str) (ref str))
+    (vec commit-check)))
+
+(defn checks-of (name state)
+  (let (outcomes (outcomes-in state))
+    (collect (map (range 0 (len outcomes))
+               (fn (hour)
+                 (assoc (a-commit-check)
+                        :run (assoc
+                               (a-check-run)
+                               :name (str name)
+                               :start (check-start/started
+                                        (str "2026-12-20T1" hour ":00:00Z")))
+                        :outcome (clone (at outcomes hour))
+                        :suite (str name)))))))
+
+(type run-in-state
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn run-in-state (_repo commit)
+  (let (parts (states-in commit))
+    (ok (vec (run-of "check" (as-str (at parts 0)))
+             (run-of "factory" (as-str (at parts 1)))))))
+
+(type run-of
+  (fn ((ref str) (ref str)) ci-run))
+
+(defn run-of (name state)
+  (assoc (a-ci-run)
+         :id (str name)
+         :suite (str name)
+         :progress (progress-in (ref (outcomes-in state)))))
+
+(type progress-in
+  (fn ((ref (vec commit-outcome)))
+    ci-run-progress))
+
+(defn progress-in (outcomes)
+  (if (contains? outcomes commit-outcome/running)
+    (ci-run-progress/unfinished-attempt (len outcomes))
+    (ci-run-progress/finished-attempt (len outcomes))))
+
+(type outcomes-in
+  (fn ((ref str)) (vec commit-outcome)))
+
+(defn outcomes-in (state)
+  (match state
+    ("passed" (vec commit-outcome/passed))
+    ("passed-again-running"
+     (vec commit-outcome/passed commit-outcome/running))
+    ("failed-once" (vec commit-outcome/failed))
+    ("flaked" (vec commit-outcome/failed commit-outcome/passed))
+    ("flaked-again-running"
+     (vec commit-outcome/failed commit-outcome/passed
+          commit-outcome/running))
+    ("failed-for-good"
+     (vec commit-outcome/failed commit-outcome/failed))
+    ("failed-for-good-again-running"
+     (vec commit-outcome/failed commit-outcome/failed
+          commit-outcome/running))
+    ("failed-for-good-then-cancelled"
+     (vec commit-outcome/failed commit-outcome/failed
+          commit-outcome/undecided))
+    ("recovered"
+     (vec commit-outcome/failed commit-outcome/failed
+          commit-outcome/passed))
+    ("recovered-again-running"
+     (vec commit-outcome/failed commit-outcome/failed
+          commit-outcome/passed commit-outcome/running))
+    ("recovered-then-cancelled"
+     (vec commit-outcome/failed commit-outcome/failed
+          commit-outcome/passed commit-outcome/undecided))
+    ("pending" (vec commit-outcome/running))
+    ("unreported" (vec))
+    ("skipped" (vec commit-outcome/skipped))
+    ("rerunning"
+     (vec commit-outcome/failed commit-outcome/running))
+    (_ (vec commit-outcome/undecided))))
+
+(type states-in
+  (fn ((ref string)) (vec string)))
+
+(defn states-in (commit)
+  (let (unlabeled (str (at (collect (split (as-str commit) "#"))
+                           0)))
+    (collect (map (split (as-str unlabeled) "+")
+               (fn (state) (str state))))))
