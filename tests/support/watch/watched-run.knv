@@ -1,8 +1,14 @@
 (module
   "Runs a controller in its own process group, sends a signal to the group or to the watcher once the controller prints, and reads how both ended.")
 
-(use support/fixtures/controller-fixture process-output
-                                         write-fake-notify-send)
+(use support/fixtures/controller-fixture write-fake-notify-send)
+
+(use support/watch/controller-command controller-command
+                                      output-of
+                                      process-command
+                                      process-output
+                                      with-env
+                                      with-ignored-children)
 
 (export read-notifications run-with-ignored-children
         run-with-only-path signal-target signal-watched-run
@@ -12,15 +18,8 @@
   (rust "(|| -> Result<std::process::Output, String> {{
     use std::io::{{BufRead, Read}};
     use std::os::unix::process::CommandExt;
-    let root = std::fs::canonicalize({0}).map_err(|error| error.to_string())?;
-    let path = format!(\"{{}}:{{}}\",
-                       root.join(\"bin\").display(),
-                       std::env::var(\"PATH\").unwrap_or_default());
-    let mut watcher = std::process::Command::new(\"./target/knave/kogworks/kogworks\")
-      .args([\"controller\", \"--repo\"])
-      .arg(root.join(\"repo\"))
-      .env(\"PATH\", path)
-      .env(\"XDG_CACHE_HOME\", root.join(\"cache\"))
+    let mut command = {0};
+    let mut watcher = command
       .stdout(std::process::Stdio::null())
       .stderr(std::process::Stdio::piped())
       .process_group(0)
@@ -38,40 +37,7 @@
     let status = watcher.wait().map_err(|error| error.to_string())?;
     Ok(std::process::Output {{ status, stdout: Vec::new(), stderr: text.into_bytes() }})
   }})()"
-    (fn ((ref str) i32 i32)
-      (result process-output string))))
-
-(def run-with-only-path
-  (rust "std::process::Command::new(\"./target/knave/kogworks/kogworks\")
-    .args([\"controller\", \"--repo\", {1}])
-    .env(\"PATH\", {0})
-    .output()
-    .map_err(|error| error.to_string())"
-    (fn ((ref str) (ref str))
-      (result process-output string))))
-
-(def spawn-with-ignored-children
-  (rust "(|| -> Result<std::process::Output, String> {{
-    use std::os::unix::process::CommandExt;
-    let root = std::fs::canonicalize({0}).map_err(|error| error.to_string())?;
-    let path = format!(\"{{}}:{{}}\",
-                       root.join(\"bin\").display(),
-                       std::env::var(\"PATH\").unwrap_or_default());
-    let mut watcher = std::process::Command::new(\"./target/knave/kogworks/kogworks\");
-    watcher
-      .args([\"controller\", \"--once\", \"--repo\"])
-      .arg(root.join(\"repo\"))
-      .env(\"PATH\", path)
-      .env(\"XDG_CACHE_HOME\", root.join(\"cache\"));
-    unsafe {{
-      watcher.pre_exec(|| {{
-        libc::signal(libc::SIGCHLD, libc::SIG_IGN);
-        Ok(())
-      }});
-    }}
-    watcher.output().map_err(|error| error.to_string())
-  }})()"
-    (fn ((ref str))
+    (fn (process-command i32 i32)
       (result process-output string))))
 
 (def status-text
@@ -87,15 +53,26 @@
   watcher)
 
 (defn signal-watched-run (root signal target)
-  (let-try (_ (write-fake-notify-send (as-str (str root "/bin"))))
-    (signal-after-first-line root signal (pid-sign target))))
+  (let-try (command (watched-command root (vec)))
+    (signal-after-first-line command signal (pid-sign target))))
 
 (defn run-with-ignored-children (root)
-  (let-try (_ (write-fake-notify-send (as-str (str root "/bin"))))
-    (spawn-with-ignored-children root)))
+  (let-try (command (watched-command root (vec (str "--once"))))
+    (output-of (with-ignored-children command))))
+
+(defn run-with-only-path (path repo)
+  (let-try (command (controller-command path repo (vec)))
+    (output-of (with-env command "PATH" path))))
 
 (defn read-notifications (root)
   (read-lines (as-str (str root "/notifications"))))
+
+(defn watched-command (root args)
+  (let (bin (str root "/bin"))
+    (let-try (_ (write-fake-notify-send (as-str bin)))
+      (controller-command (as-str bin)
+                          (as-str (str root "/repo"))
+                          args))))
 
 (defn pid-sign (target)
   (match target (terminal-group -1) (watcher 1)))
