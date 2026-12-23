@@ -4,6 +4,8 @@
 (use controller/rmap/program/rmap-failure rmap-failure)
 (use status/active-read read-active-items)
 (use status/active-table ->active-item build-progress)
+(use status/status-error status-error->message)
+(use support/factories/rmap-failures an-rmap-failure)
 (use support/factories/listed-items a-listed-item)
 (use support/factories/rmap-accesses an-rmap-access)
 
@@ -15,6 +17,10 @@
 
 (def long-list-length 2000)
 
+(def slow-item-id "rm-slow")
+
+(def slow-read-millis 50)
+
 (defn active-items-of (items)
   (unwrap-ok (read-active-items (assoc (an-rmap-access)
                                        :run-rmap show-pull-request)
@@ -25,9 +31,40 @@
     (result string rmap-failure)))
 
 (defn show-pull-request (_repo _command)
-  (ok (item-show->json (assoc (an-item-show-document)
-                              :pull-request (some (assoc (a-pull-request-document)
-                                                         :number 91))))))
+  (ok (show-with-pull-request 91)))
+
+(defn show-with-pull-request (number)
+  (item-show->json (assoc (an-item-show-document)
+                          :pull-request (some (assoc (a-pull-request-document)
+                                                     :number number)))))
+
+(type show-slow-item-last
+  (fn ((ref str) (ref rmap-command))
+    (result string rmap-failure)))
+
+(defn show-slow-item-last (_repo command)
+  (if (slow-item-read? command)
+    (do
+      (sleep (millis slow-read-millis))
+      (ok (show-with-pull-request 1)))
+    (ok (show-with-pull-request 2))))
+
+(type fail-slow-item-last
+  (fn ((ref str) (ref rmap-command))
+    (result string rmap-failure)))
+
+(defn fail-slow-item-last (_repo command)
+  (if (slow-item-read? command)
+    (do
+      (sleep (millis slow-read-millis))
+      (err (assoc (an-rmap-failure) :detail (str "slow item"))))
+    (err (assoc (an-rmap-failure) :detail (str "fast item")))))
+
+(type slow-item-read?
+  (fn ((ref rmap-command)) bool))
+
+(defn slow-item-read? (command)
+  (contains? (:args command) (str slow-item-id)))
 
 (defn an-active-build ()
   (assoc (a-listed-item)
@@ -49,3 +86,27 @@
                          (fn (_) (an-active-build))))
         active (on-small-stack (fn () (active-items-of (ref items)))))
     (assert (= (len active) long-list-length))))
+
+(deftest keeps-the-item-order-when-the-first-read-ends-last
+  (let (slow-build (assoc (an-active-build) :id (str slow-item-id))
+        items (vec (clone slow-build) (an-active-build))
+        active (read-active-items (assoc (an-rmap-access)
+                                         :run-rmap show-slow-item-last)
+                                  "repo"
+                                  (ref items)))
+    (assert (= (unwrap-ok active)
+               (vec (->active-item :item slow-build
+                                   :progress (build-progress/pull-request 1))
+                    (->active-item :item (an-active-build)
+                                   :progress (build-progress/pull-request
+                                               2)))))))
+
+(deftest reports-the-first-failed-item-when-a-later-item-fails-sooner
+  (let (slow-build (assoc (an-active-build) :id (str slow-item-id))
+        items (vec slow-build (an-active-build))
+        active (read-active-items (assoc (an-rmap-access)
+                                         :run-rmap fail-slow-item-last)
+                                  "repo"
+                                  (ref items)))
+    (assert (= (status-error->message (unwrap-err active))
+               "`rmap list --json` failed: slow item"))))

@@ -1,0 +1,120 @@
+(module
+  "Reads the next actions of the roadmap, with a behavior review in place of the fix list of each build whose fixed report answers a failed verdict on an unchanged head.")
+
+(use controller/failure/failure controller-error)
+
+(use controller/item/item-document ->item-read invalid-json
+                                   read-json)
+
+(use controller/item/item-show read-item)
+
+(use controller/item/report/item-reports item-report
+                                         latest-report
+                                         parse-item-reports
+                                         report-kind
+                                         reports-error->message)
+
+(use controller/item/report/report-list-command report-list-command)
+(use controller/review/repeat/answered-verdict verdict-answered?)
+
+(use controller/review/repeat/repeat-lines awaiting-fix-list
+                                           with-repeat-review)
+
+(use controller/review/review-evidence evidence-error->message
+                                       parse-review-evidence)
+
+(use controller/rmap/next-line next-line)
+(use controller/rmap/program/rmap-access rmap-access)
+(use controller/rmap/rmap-poll poll-next)
+(use factory/factory-config factory-config)
+
+(export read-next-lines)
+
+(def read-action (str "next"))
+
+(type read-next-lines
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref factory-config))
+    (result (vec next-line) controller-error)))
+
+(defn read-next-lines (rmap repo config)
+  (let-try (lines (poll-next rmap repo config))
+    (repeated-from rmap repo (ref lines) 0 (vec))))
+
+(type repeated-from
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref (vec next-line))
+       int
+       (vec next-line))
+    (result (vec next-line) controller-error)))
+
+(defn repeated-from (rmap repo lines index found)
+  (if (>= index (len lines))
+    (ok found)
+    (let-try (line (repeated-line rmap repo (at lines index)))
+      (push! found line)
+      (repeated-from rmap repo lines (inc index) found))))
+
+(type repeated-line
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref next-line))
+    (result next-line controller-error)))
+
+(defn repeated-line (rmap repo line)
+  (match (awaiting-fix-list line)
+    (none (ok (clone line)))
+    ((some item)
+     (map-ok (head-answered? rmap repo (ref item))
+       (fn (answered)
+         (if answered (with-repeat-review line) (clone line)))))))
+
+(type head-answered?
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref string))
+    (result bool controller-error)))
+
+(defn head-answered? (rmap repo item)
+  (let-try (reports (read-reports rmap repo item))
+    (match (latest-report (ref reports)
+                          (ref (vec report-kind/fixed)))
+      (none (ok false))
+      ((some report) (answered-by rmap repo item report)))))
+
+(type read-reports
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref string))
+    (result (vec item-report) controller-error)))
+
+(defn read-reports (rmap repo item)
+  (let (request (->item-read :action (clone read-action) :item (clone item))
+        command (report-list-command item))
+    (let-try (document (read-json rmap repo
+                                  (ref request)
+                                  (ref command)
+                                  "report"))
+      (map-err (parse-item-reports (ref document))
+        (fn (failure)
+          (invalid-json (ref request)
+                        (ref command)
+                        "report"
+                        (reports-error->message failure)))))))
+
+(type answered-by
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref string)
+       (ref item-report))
+    (result bool controller-error)))
+
+(defn answered-by (rmap repo item fixed-report)
+  (read-item rmap repo (as-str read-action) item
+    (fn (document)
+      (map-ok (map-err (parse-review-evidence document)
+                       evidence-error->message)
+              (fn (evidence)
+                (verdict-answered? (ref evidence) fixed-report))))))

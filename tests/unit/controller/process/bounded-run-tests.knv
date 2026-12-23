@@ -1,0 +1,43 @@
+(use controller/process/bounded-run execute-within)
+(use controller/process/outcome ending)
+(use support/factories/commands a-command)
+
+(def ample-limit-seconds 60)
+
+(def elapsed-seconds
+  (rust "{0}.elapsed().as_secs() as i64"
+    (fn ((ref instant)) int)))
+
+(defn shell-command (script)
+  (assoc (a-command)
+         :program (str "sh")
+         :args (vec (str "-c") (str script))))
+
+(deftest a-bounded-run-gives-the-exit-code-and-both-outputs
+  (let (outcome (execute-within (shell-command
+                                  "echo told; echo refused >&2; exit 3")
+                                ample-limit-seconds))
+    (assert (= (:ending outcome) (ending/exited 3)))
+    (assert (= (:stdout outcome) "told\n"))
+    (assert (= (:stderr outcome) "refused\n"))))
+
+(deftest a-bounded-run-reads-more-output-than-a-pipe-holds
+  (let (outcome (execute-within (shell-command
+                                  "head -c 300000 /dev/zero | tr '\\0' x")
+                                ample-limit-seconds))
+    (assert (= (:ending outcome) (ending/exited 0)))
+    (assert (= (len (:stdout outcome)) 300000))))
+
+(deftest a-bounded-run-that-hangs-in-a-child-ends-at-the-limit
+  (let (started (now)
+        outcome (execute-within (shell-command "sleep 60; true") 1))
+    (assert (= (:ending outcome) (ending/timed-out 1)))
+    (assert (< (elapsed-seconds started) 50))))
+
+(deftest a-bounded-run-of-a-missing-program-is-not-launched
+  (let (outcome (execute-within (assoc (a-command)
+                                       :program (str "no-such-program"))
+                                ample-limit-seconds))
+    (assert (= (:ending outcome) ending/not-launched))
+    (assert (= (:stderr outcome)
+               "No such file or directory (os error 2)"))))

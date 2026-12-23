@@ -1,5 +1,5 @@
 #!/bin/sh
-. "$(dirname "$0")/stop-point"
+. "${0%/*}/stop-point"
 
 session_name() {
   while [ $# -gt 0 ]; do
@@ -15,23 +15,39 @@ missing_session() {
   printf "$(cat "$fixtures/ringleader-missing-session.txt")\n" "$1" "$1" >&2
 }
 
+is_working() {
+  [ -f "$state/runner/$1" ] || return 1
+  read -r session_state < "$state/runner/$1"
+  [ "$session_state" = "working" ]
+}
+
 list_sessions() {
   separator=
   printf '{"schema_version":1,"build_version":"0.16.0-g762a31d","result":{"sessions":['
-  for session in $(ls "$state/runner"); do
+  for path in "$state/runner"/*; do
+    [ -f "$path" ] || continue
+    session=${path##*/}
+    read -r session_state < "$path"
     printf '%s{"agent":"claude-personal","branch":"%s","diff":{"deletions":0,"files":0,"insertions":0,"untracked":0},"name":"%s","repo":"kogworks","state":"%s","worktree":"/home/user/.local/share/ringleader/worktrees/kogworks/%s"}' \
-      "$separator" "$session" "$session" "$(cat "$state/runner/$session")" "$session"
+      "$separator" "$session" "$session" "$session_state" "$session"
     separator=,
   done
   printf ']}}\n'
 }
 
 case "$1 $2" in
-  "agent list") cat "$fixtures/ringleader/agent-list.json" ;;
+  "agent list") exec cat "$fixtures/ringleader/agent-list.json" ;;
   "repo list")
     printf '{"schema_version":1,"build_version":"0.16.0-g762a31d","result":{"repos":[{"name":"kogworks","path":"%s","source":"scan","base_branch":null}],"notices":[]}}\n' \
-      "$(cd "$root/repo" && pwd -P)" ;;
-  "list --json") list_sessions ;;
+      "$root/repo"
+    exit ;;
+  "list --json")
+    list_sessions
+    exit ;;
+esac
+
+begin_change
+case "$1 $2" in
   "new "*)
     name=$(session_name "$@")
     if [ -f "$state/runner/$name" ]; then
@@ -40,7 +56,11 @@ case "$1 $2" in
       exit 1
     fi
     printf 'working' > "$state/runner/$name" ;;
-  "send "*) printf '%s\n' "$2" >> "$state/sends" ;;
+  "send "*)
+    if ! is_working "$2"; then
+      violate "ringleader send to session $2 that is not working"
+    fi
+    printf '%s\n' "$2" >> "$state/sends" ;;
   "delete "*)
     if [ ! -f "$state/runner/$2" ]; then
       violate "repeated ringleader delete $2"
@@ -54,7 +74,7 @@ case "$1 $2" in
       missing_session "$2"
       exit 2
     fi
-    if [ "$(cat "$state/runner/$2")" = "working" ]; then
+    if is_working "$2"; then
       violate "repeated ringleader restart of working session $2"
     fi
     printf 'working' > "$state/runner/$2" ;;
