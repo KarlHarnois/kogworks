@@ -19,11 +19,11 @@
 
 (export ->listed-session ->world caller-end cap-state
         final-state fixture-error keep-clock listed-state
-        main-state prepare-world pull-request-state
-        read-changes read-final-state read-violations
-        review-roles run-fake run-pass set-stop-point stage
-        stall-clock stop-point stop-setting
-        stop-setting->text unknown-state world)
+        main-state pass-mode prepare-world
+        pull-request-state read-changes read-final-state
+        read-violations review-roles run-fake run-pass
+        set-stop-point stage stall-clock stop-point
+        stop-setting stop-setting->text unknown-state world)
 
 (def fixtures-dir (str "tests/fixtures/convergence"))
 
@@ -45,6 +45,10 @@
 (def past-keep-seconds (str "1"))
 
 (def past-stall-seconds (str "1"))
+
+(def polled-passes 6)
+
+(def terminated-code 143)
 
 (def agent (str "claude-personal"))
 
@@ -82,15 +86,22 @@
   :main main-state
   :roles review-roles
   :keep-clock keep-clock
-  :stall-clock stall-clock)
+  :stall-clock stall-clock
+  :pass-mode pass-mode)
 
 (defstruct listed-session
   :name string
   :state listed-state)
 
+(defenum pass-mode
+  one-pass
+  polled)
+
 (defenum listed-state
   working
-  exited)
+  exited
+  stopped
+  refusing)
 
 (defenum keep-clock
   within-keep
@@ -98,7 +109,8 @@
 
 (defenum stall-clock
   within-stall
-  past-stall)
+  past-stall
+  no-stall)
 
 (defenum stage
   empty
@@ -247,10 +259,13 @@
 (defn run-pass (root)
   (let-try (keep-seconds (read-state-text root "keep-seconds")
             stall-seconds (read-state-text root "stall-seconds")
+            mode (text->pass-mode (try (read-state-text root "pass-mode")))
+            _ (write-state-text root "passes-left"
+                                (str (passes-until-terminated mode)))
             output (run-controller (as-str (str root "/bin"))
                                    (as-str (str root "/repo"))
-                                   (pass-args keep-seconds stall-seconds)))
-    (ok (code->caller-end (exit-code output)))))
+                                   (pass-args mode keep-seconds stall-seconds)))
+    (ok (run-code->caller-end mode (exit-code output)))))
 
 (type read-changes
   (fn ((ref string))
@@ -313,17 +328,37 @@
             state (text->listed-state text))
     (ok (->listed-session :name name :state state))))
 
+(defn passes-until-terminated (mode)
+  (match mode (one-pass 0) (polled polled-passes)))
+
+(defn run-code->caller-end (mode code)
+  (if (and (= mode pass-mode/polled) (= code terminated-code))
+    (caller-end/exited 0)
+    (code->caller-end code)))
+
 (defn code->caller-end (code)
   (if (= code stopped-code)
     caller-end/stopped
     (caller-end/exited code)))
 
-(defn pass-args (keep-seconds stall-seconds)
-  (vec (str "--once")
-       (str "--keep-sessions")
-       keep-seconds
-       (str "--stall")
-       stall-seconds))
+(defn pass-args (mode keep-seconds stall-seconds)
+  (let (args (vec (str "--keep-sessions")
+                  keep-seconds
+                  (str "--stall")
+                  stall-seconds))
+    (for-each (mode-args mode)
+      (fn (arg) (push! args (clone arg))))
+    args))
+
+(defn mode-args (mode)
+  (match mode
+    (one-pass (vec (str "--once")))
+    (polled (vec (str "--poll")
+                 (str "0")
+                 (str "--session-check")
+                 (str "0")
+                 (str "--stuck")
+                 (str "0")))))
 
 (type read-state-lines
   (fn ((ref string) (ref str))
@@ -416,6 +451,8 @@
                                 (keep-clock->seconds (:keep-clock world)))
             _ (write-state-text root "stall-seconds"
                                 (stall-clock->seconds (:stall-clock world)))
+            _ (write-state-text root "pass-mode"
+                                (pass-mode->text (:pass-mode world)))
             _ (write-state-text root "changes" (str))
             _ (write-state-text root "violations" (str))
             _ (set-stop-point root stop-setting/never))
@@ -466,15 +503,30 @@
     ("recovered-on-rerun" (ok main-state/recovered-on-rerun))
     (_ (err (unknown-state-error "main" text)))))
 
+(defn pass-mode->text (mode)
+  (match mode
+    (one-pass (str "one-pass"))
+    (polled (str "polled"))))
+
+(defn text->pass-mode (text)
+  (match (as-str text)
+    ("one-pass" (ok pass-mode/one-pass))
+    ("polled" (ok pass-mode/polled))
+    (_ (err (unknown-state-error "pass-mode" text)))))
+
 (defn listed-state->text (state)
   (match state
     (working (str "working"))
-    (exited (str "exited"))))
+    (exited (str "exited"))
+    (stopped (str "stopped"))
+    (refusing (str "refusing"))))
 
 (defn text->listed-state (text)
   (match (as-str text)
     ("working" (ok listed-state/working))
     ("exited" (ok listed-state/exited))
+    ("stopped" (ok listed-state/stopped))
+    ("refusing" (ok listed-state/refusing))
     (_ (err (unknown-state-error "runner" text)))))
 
 (defn keep-clock->seconds (clock)
@@ -485,7 +537,8 @@
 (defn stall-clock->seconds (clock)
   (match clock
     (within-stall (clone far-seconds))
-    (past-stall (clone past-stall-seconds))))
+    (past-stall (clone past-stall-seconds))
+    (no-stall (str "0"))))
 
 (defn write-each (items write)
   (write-each-from items write 0))
