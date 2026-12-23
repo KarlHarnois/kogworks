@@ -84,10 +84,18 @@
             mkdir -p "$XDG_CACHE_HOME/knave/git"
             cp -r "${knaveCommandantSource}" "$XDG_CACHE_HOME/knave/git/${knaveCommandantRevision}"
             cp -r "${ledelintSource}" "$XDG_CACHE_HOME/knave/git/${ledelintRevision}"
-            knave build
+            export CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
+            knave build --release
           '';
           installPhase = ''
             install -Dm755 target/knave/kogworks/kogworks $out/bin/kog
+          '';
+          doInstallCheck = true;
+          installCheckPhase = ''
+            if ! grep --text --quiet "attempt to add with overflow" $out/bin/kog; then
+              echo "kog was built without integer overflow checks"
+              exit 1
+            fi
           '';
           meta.mainProgram = "kog";
         };
