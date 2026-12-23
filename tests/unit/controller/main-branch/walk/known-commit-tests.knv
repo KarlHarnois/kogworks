@@ -1,0 +1,92 @@
+(use code-host/ci-run ci-run ci-run-progress)
+
+(use controller/main-branch/walk/known-commit known-at
+                                              known-commit
+                                              known-in
+                                              newly-settled
+                                              still-known
+                                              with-finished-runs)
+
+(use support/factories/ci-runs a-ci-run)
+(use support/factories/settled-commits a-settled-commit)
+
+(type known-among?
+  (fn ((ref str) (ref str)) bool))
+
+(defn known-among? (commit required)
+  (some? (known-in (ref (known-old))
+                   (ref (vec (str "new") (str commit)))
+                   (ref (vec (str required))))))
+
+(type known-old
+  (fn () (option known-commit)))
+
+(defn known-old ()
+  (with-finished-runs (settled-old)
+                      (vec (first-attempt))))
+
+(defn settled-old ()
+  (assoc (a-settled-commit)
+         :commit (str "old")
+         :passed (vec (str "check"))))
+
+(defn first-attempt ()
+  (run-in (ci-run-progress/finished-attempt 1)))
+
+(type run-in (fn (ci-run-progress) ci-run))
+
+(defn run-in (progress)
+  (assoc (a-ci-run) :progress progress))
+
+(type known-with?
+  (fn ((vec ci-run)) bool))
+
+(defn known-with? (runs)
+  (some? (still-known (unwrap (known-old))
+                      (ref runs))))
+
+(deftest finds-only-the-commit-that-is-known
+  (assert (some? (known-at (ref (known-old))
+                           (ref (str "old")))))
+  (assert (none? (known-at (ref (known-old))
+                           (ref (str "new")))))
+  (assert (none? (known-at (ref none) (ref (str "old"))))))
+
+(deftest forgets-a-commit-that-is-not-recent-or-was-known-for-other-checks
+  (assert (known-among? "old" "check"))
+  (assert (not (known-among? "older" "check")))
+  (assert (not (known-among? "old" "factory"))))
+
+(deftest a-commit-is-known-only-once-each-of-its-runs-finished
+  (let (rerunning (run-in (ci-run-progress/unfinished-attempt 2)))
+    (assert (some? (with-finished-runs (settled-old)
+                                       (vec (first-attempt)))))
+    (assert (some? (with-finished-runs (settled-old) (vec))))
+    (assert (none? (with-finished-runs (settled-old)
+                                       (vec (first-attempt) rerunning))))))
+
+(deftest a-commit-stays-known-while-its-runs-stay-the-same
+  (assert (known-with? (vec (first-attempt)))))
+
+(deftest a-new-run-makes-a-known-commit-unknown
+  (let (nightly (assoc (first-attempt) :id (str "nightly")))
+    (assert (not (known-with? (vec (first-attempt) nightly))))))
+
+(deftest a-new-attempt-makes-a-known-commit-unknown
+  (assert (not (known-with? (vec (run-in (ci-run-progress/unfinished-attempt
+                                           2))))))
+  (assert (not (known-with? (vec (run-in (ci-run-progress/finished-attempt
+                                           2)))))))
+
+(deftest a-commit-is-newly-settled-unless-it-is-known-as-it-stands
+  (let (changed (assoc (settled-old)
+                       :older-broken (vec (str "factory"))))
+    (assert (none? (newly-settled (some (settled-old))
+                                  (ref (known-old)))))
+    (assert (none? (newly-settled none (ref (known-old)))))
+    (assert (= (newly-settled (some (settled-old))
+                              (ref none))
+               (some (settled-old))))
+    (assert (= (newly-settled (some (clone changed))
+                              (ref (known-old)))
+               (some changed)))))
