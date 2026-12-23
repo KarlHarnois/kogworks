@@ -10,6 +10,7 @@ second_head_sha=0123456789abcdef0123456789abcdef01234567
 db=
 item=
 second_item=
+fixed_build=
 roadmap_id=
 
 ledger_rmap() {
@@ -18,7 +19,9 @@ ledger_rmap() {
 
 normalized() {
   local rules=(-e "s/$roadmap_id/rm-0000/g")
-  if [ -n "$item" ]; then
+  if [ -n "$fixed_build" ]; then
+    rules+=(-e "s/$fixed_build/rm-0001/g" -e "s/$item/rm-0002/g")
+  elif [ -n "$item" ]; then
     rules+=(-e "s/$item/rm-0001/g")
   fi
   if [ -n "$second_item" ]; then
@@ -42,6 +45,9 @@ capture_stage() {
   if [ -n "$second_item" ]; then
     ledger_rmap --json item show "$second_item" | normalized > "$dir/item-rm-0002.json"
   fi
+  if [ -n "$fixed_build" ]; then
+    ledger_rmap --json item show "$fixed_build" | normalized > "$dir/item-rm-0001.json"
+  fi
 }
 
 capture_refusal() {
@@ -54,6 +60,7 @@ new_ledger() {
   db=$scratch/$1.db
   item=
   second_item=
+  fixed_build=
   rm -f "$db"
   rmap init --db "$db" > /dev/null
   ledger_rmap --actor user new fake-roadmap --manager fake-manager > /dev/null
@@ -97,10 +104,8 @@ start_merging() {
   ledger_rmap --actor controller item advance "$item" merging > /dev/null
 }
 
-add_merging_build() {
-  local title=$1 criterion=$2 pull_request=$3 head=$4 reviewer designer
-  add_item build "$title"
-  claim_item build
+approve_build() {
+  local criterion=$1 pull_request=$2 head=$3 reviewer designer
   report_done "$pull_request" "$head"
   reviewer=review-$item-${head:0:7}
   start_review "$reviewer" behavior
@@ -109,6 +114,13 @@ add_merging_build() {
   designer=design-$item-${head:0:7}
   start_review "$designer" design
   approve_review "$designer" design "$head"
+}
+
+add_merging_build() {
+  local title=$1 criterion=$2 pull_request=$3 head=$4
+  add_item build "$title"
+  claim_item build
+  approve_build "$criterion" "$pull_request" "$head"
   start_merging
 }
 
@@ -236,6 +248,48 @@ capture_external_status() {
   capture_stage external-status-notified
 }
 
+file_fix() {
+  local red_sha=3fe8dc6a0d719c39b503649bb243190a7e527d45
+  item=$(ledger_rmap --json --actor controller item add --roadmap fake-roadmap --title "Fix main, red at 3fe8dc6" \
+    --description "Main is red at $red_sha." \
+    --criterion "WHEN CI runs on main with the fix THEN \`fake-check-1\` SHALL pass." \
+    --kind build --priority 0 --origin user-bug --from "$1" | jq -r .item.id)
+}
+
+capture_main_fix() {
+  local source
+  new_ledger main-fix
+  set_cap
+  add_item build
+  claim_item build
+  approve_build 1 7 "$head_sha"
+  start_merging
+  ledger_rmap --actor controller item close "$item" > /dev/null
+  source=$item
+  file_fix "$source"
+  fixed_build=$source
+  ledger_rmap --actor controller item notify "$item" --session fake-manager --notice main-red > /dev/null
+  claim_item build
+  approve_build 2 8 "$head_sha"
+  capture_stage fix-approved
+  start_merging
+  capture_stage fix-merging
+  cp "$db" "$scratch/fix-merging-refused.db"
+  ledger_rmap --actor controller pr head "$item" "$updated_sha" > /dev/null
+  capture_stage fix-updated
+  ledger_rmap --actor controller pr carry "$item" --from "$head_sha" --to "$updated_sha" \
+    --reason "the head only merges main cleanly into the approved head" > /dev/null
+  capture_stage fix-carried
+  start_merging
+  capture_stage fix-merging-updated
+  ledger_rmap --actor controller item close "$item" > /dev/null
+  capture_stage fix-merged
+  db=$scratch/fix-merging-refused.db
+  ledger_rmap --actor controller item notify "$item" --session fake-manager \
+    --notice update-refused > /dev/null
+  capture_stage fix-merging-notified
+}
+
 mkdir -p "$scratch"
 capture_start
 capture_dispatch research
@@ -246,3 +300,4 @@ capture_no_checks
 capture_blocked
 capture_external_status
 capture_sent_back
+capture_main_fix

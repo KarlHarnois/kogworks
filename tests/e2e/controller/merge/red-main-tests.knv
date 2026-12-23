@@ -1,7 +1,8 @@
 (use support/recorded-commands count-command
                                records-command?)
 
-(use support/factories/rmap-items ready-item
+(use support/factories/rmap-items an-item-document
+                                  item-list->json ready-item
                                   ready-list->json)
 
 (use support/factories/rmap-next next-list->json)
@@ -33,6 +34,16 @@
 (def moved-head "1234567890abcdef1234567890abcdef12345678")
 
 (def behind-head "e8f583cd6cabae3a3d2c87843f933d199dd89f28")
+
+(def conflicting-head
+  "fbc7f527e6cba131a12a8c08130c207eaea06c68")
+
+(def approved-fix-head
+  "abcdef0123456789abcdef0123456789abcdef01")
+
+(def merged-head "5392e7049b50d2d7b11d40d41cdd2d3b202669c5")
+
+(def closed-head "98cfdc270da2f1cd4a779b649f11a5f5975163af")
 
 (def merging-items
   (vec (str "rm-b156")
@@ -257,6 +268,71 @@
                     (commit-entry red-commit "")
                     "]"))))
 
+(type write-fix-item
+  (fn ((ref string)) unit))
+
+(defn write-fix-item (root)
+  (write-red-suspect root "build-rm-8089")
+  (write root "items.json"
+         (item-list->json (vec (merging-document "rm-b156")
+                               (merging-document "rm-c0cd")
+                               (assoc (an-item-document)
+                                      :id (str "rm-8089")
+                                      :status (str "merged")
+                                      :closed-at (some (str "2026-12-14T05:00:00.000Z"))))))
+  (write root "item-rm-8089.json"
+         (fixture "rmap/main-red/merged-build.json"))
+  (write root "log-rm-b156.json"
+         (fixture "rmap/main-red/told-fix-log.json"))
+  (write root "item-rm-b156.json"
+         (-> (fixture "rmap/refresh/refresh-item-rm-b156.json")
+             (replaced "\"origin\":\"planned\""
+                       "\"origin\":\"user-bug\"")
+             (replaced "\"deps\":[]"
+                       "\"deps\":[{\"item\":\"rm-b156\",\"on\":\"rm-8089\",\"type\":\"discovered_from\"}]"))))
+
+(type approved-fix-root
+  (fn ((ref str)) string))
+
+(defn approved-fix-root (name)
+  (let (root (setup (as-str (str "approved-fix-" name))
+                    main-history/red
+                    (assoc (default-settings (fix-stage "next.json")
+                                             (ready-list->json (vec)))
+                           :items-json (fix-stage "items.json"))))
+    (write-red-suspect (ref root) "build-rm-0001")
+    (write (ref root)
+           "item-rm-0002.json"
+           (fix-stage "item.json"))
+    (write (ref root)
+           "item-rm-0001.json"
+           (fix-stage "item-rm-0001.json"))
+    (write (ref root)
+           "log-rm-0002.json"
+           (fix-stage "item-log.json"))
+    root))
+
+(defn fix-stage (file)
+  (fixture (as-str (str "convergence/stages/fix-approved/" file))))
+
+(type write-red-suspect
+  (fn ((ref string) (ref str)) unit))
+
+(defn write-red-suspect (root branch)
+  (write root "commits-1.json" (red-above-green))
+  (write root "commits-2.json" (red-above-green))
+  (write root "commits-3.json" (red-above-green))
+  (write root
+         (as-str (str "pulls-" red-commit ".json"))
+         (str "[{\"branch\":\"" branch
+              "\",\"merge_commit_sha\":\"" red-commit
+              "\",\"number\":300}]\n")))
+
+(defn merging-document (id)
+  (assoc (an-item-document)
+         :id (str id)
+         :status (str "merging")))
+
 (defn red-above-green ()
   (str "["
        (commit-entry red-commit
@@ -412,6 +488,81 @@
       (assert (records-command? (ref sequence) "gh pr merge 103"))
       (assert (not (records-command? (ref sequence) "gh pr merge 101")))
       (assert (not (records-command? (ref sequence) "gh pr update-branch"))))))
+
+(deftest updates-only-the-fix-of-main-while-main-is-red
+  (let (root (merging-root "fix" main-history/red))
+    (write-fix-item (ref root))
+    (write-view (ref root)
+                "101"
+                (failed-view first-head "cargo (ubuntu-latest)"))
+    (write (ref root)
+           "view-101-after-update.json"
+           (passed-view moved-head))
+    (write-view (ref root)
+                "103"
+                (replaced (fixture "gh/pr-view-133-behind.json")
+                          behind-head second-head))
+    (write-comparison (ref root) "main" first-head "missing")
+    (write-comparison (ref root) "main" second-head "missing")
+    (let (sequence (run-once (ref root)))
+      (assert (records-command? (ref sequence) "gh pr update-branch 101"))
+      (assert (records-command? (ref sequence)
+                                (as-str (str "rmap pr head rm-b156 "
+                                             moved-head))))
+      (assert (= (count-command (ref sequence) "gh pr update-branch") 1))
+      (assert (not (records-command? (ref sequence) "gh pr merge"))))))
+
+(deftest queues-the-approved-fix-whose-pull-request-a-person-ended
+  (for-each
+    (vec (pair "merged"
+               (replaced (fixture "gh/pr-view-251-merged.json")
+                         merged-head approved-fix-head))
+         (pair "closed"
+               (replaced (fixture "gh/pr-view-68-closed.json")
+                         closed-head approved-fix-head)))
+    (fn (ended)
+      (let (root (approved-fix-root (first ended)))
+        (write-view (ref root)
+                    "8"
+                    (clone (second ended)))
+        (write-comparison (ref root)
+                          "main" approved-fix-head
+                          "missing")
+        (let (sequence (run-once (ref root)))
+          (assert (records-command? (ref sequence)
+                                    "rmap item advance rm-0002 merging"))
+          (assert (not (records-command? (ref sequence)
+                                         "gh pr update-branch"))))))))
+
+(deftest holds-a-conflicting-build-while-main-is-red
+  (let (root (merging-root "conflict" main-history/red))
+    (write-view (ref root) "101" (passed-view first-head))
+    (write-view (ref root)
+                "103"
+                (replaced (fixture "gh/pr-view-114-conflicting.json")
+                          conflicting-head second-head))
+    (write-comparison (ref root) "main" first-head "missing")
+    (write-comparison (ref root) "main" second-head "missing")
+    (assert (holds-every-build? (ref (run-once (ref root)))))))
+
+(deftest updates-no-conflicting-build-before-its-review-while-main-is-red
+  (let (root (setup "review-conflict" main-history/red
+                    (assoc (default-settings (fixture "rmap/review/review-gate-next.json")
+                                             (ready-list->json (vec)))
+                           :items-json (fixture "rmap/review/review-gate-items.json"))))
+    (write (ref root)
+           "item-rm-63bd.json"
+           (fixture "rmap/review/review-gate-item.json"))
+    (write (ref root) "item-log-from-events" (str))
+    (write-view (ref root)
+                "7"
+                (fixture "gh/pr-view-114-conflicting.json"))
+    (write-comparison (ref root)
+                      "main" conflicting-head "missing")
+    (let (sequence (run-once (ref root)))
+      (assert (records-command? (ref sequence) "gh pr view 7"))
+      (assert (holds-every-build? (ref sequence)))
+      (assert (not (records-command? (ref sequence) "rmap review start"))))))
 
 (deftest keeps-a-build-that-fails-only-with-the-red-main
   (let (root (merging-root "send-back" main-history/red))
