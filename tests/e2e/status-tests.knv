@@ -1,11 +1,22 @@
-(use support/fixtures/status-fixture exit-code logged-calls
+(use support/fixtures/status-fixture ->slow-replies
+                                     exit-code logged-calls
+                                     prepare-slow-status-repo
                                      prepare-status-repo
                                      run-status
                                      status-scenario
                                      stderr-text
                                      stdout-text)
 
+(use support/factories/rmap-items an-item-document
+                                  an-item-show-document
+                                  item-list->json
+                                  item-show->json)
+
 (use text/text-width repeated)
+
+(def active-item-count 20)
+
+(def command-millis 300)
 
 (def chart-row-count 7)
 
@@ -70,6 +81,31 @@
 (defn todays-bar (rows)
   (let (today (at rows (dec chart-row-count)))
     (str (subs (as-str today) day-label-end (len today)))))
+
+(defn active-item-ids ()
+  (collect (map (range 0 active-item-count)
+             (fn (index) (str "rm-a" index)))))
+
+(defn slow-replies-for (ids)
+  (->slow-replies :command-millis command-millis
+                  :item-list (item-list->json (collect (map (iter ids)
+                                                            an-active-item-document)))
+                  :item-show (item-show->json (an-item-show-document))))
+
+(defn an-active-item-document (id)
+  (assoc (an-item-document)
+         :id (clone id)
+         :kind (str "build")
+         :status (str "dispatched")))
+
+(type printed-ids
+  (fn ((ref str)) (vec string)))
+
+(defn printed-ids (text)
+  (collect (map (filter (lines text)
+                  (fn (line) (starts-with? line "  rm-a")))
+                (fn (line)
+                  (str (at (collect (split (trim line) " ")) 0))))))
 
 (deftest status-prints-the-screen-with-the-target-waits
   (let (root (str "target/knave/status-tests/target"))
@@ -142,3 +178,18 @@
                       "`items[].closed_at` is not an RFC 3339 timestamp\n")))
       (assert (starts-with? (as-str (stdout-text outcome))
                             "Roadmap rm1: 1 of 5 items done (20%)\n")))))
+
+(deftest status-reads-twenty-active-items-faster-than-one-after-the-other
+  (let (root (str "target/knave/status-tests/slow-reads")
+        ids (active-item-ids))
+    (unwrap-ok (prepare-slow-status-repo (as-str root)
+                                         (slow-replies-for (ref ids))))
+    (let (start (now)
+          outcome (unwrap-ok (run-status (as-str root)
+                                         (vec (str "--repo")
+                                              (str root "/repo"))))
+          taken (elapsed start))
+      (assert (= (exit-code outcome) 0))
+      (assert (= (printed-ids (as-str (stdout-text outcome)))
+                 ids))
+      (assert (< taken (millis (* active-item-count command-millis)))))))
