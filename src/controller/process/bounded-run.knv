@@ -1,0 +1,79 @@
+(module
+  "Runs a program for a limited time, and kills its process group when the time is up.")
+
+(use controller/process/command command)
+(use controller/process/outcome ending outcome)
+
+(use controller/process/process-output outcome-without-output
+                                       output->outcome
+                                       process-output)
+
+(export execute-within)
+
+(def run-within
+  (rust "{{
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{{Child, Command, ExitStatus, Output, Stdio}};
+    use std::time::{{Duration, Instant}};
+
+    fn start(program: &str, arguments: &[String]) -> std::io::Result<Child> {{
+      Command::new(program)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+    }}
+
+    fn read_without_waiting(pipe: &impl AsRawFd) {{
+      unsafe {{ libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) }};
+    }}
+
+    fn kill_group(child: &mut Child) {{
+      unsafe {{ libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) }};
+      let _ = child.wait();
+    }}
+
+    fn run(program: &str, arguments: &[String], limit: i64) -> std::io::Result<Option<Output>> {{
+      let deadline = Instant::now() + Duration::from_secs(limit as u64);
+      let mut child = start(program, arguments)?;
+      let mut out = child.stdout.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+      let mut err = child.stderr.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+      read_without_waiting(&out);
+      read_without_waiting(&err);
+      let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+      loop {{
+        let ended: Option<ExitStatus> = child.try_wait()?;
+        let _ = out.read_to_end(&mut stdout);
+        let _ = err.read_to_end(&mut stderr);
+        if let Some(status) = ended {{
+          return Ok(Some(Output {{ status, stdout, stderr }}));
+        }}
+        if Instant::now() >= deadline {{
+          kill_group(&mut child);
+          return Ok(None);
+        }}
+        std::thread::sleep(Duration::from_millis(20));
+      }}
+    }}
+    run({0}, {1}, {2}).map_err(|error| error.to_string())
+  }}"
+    (fn ((ref str) (ref (vec string)) int)
+      (result (option process-output) string))))
+
+(type execute-within
+  (fn ((ref command) int) outcome))
+
+(defn execute-within (command limit-seconds)
+  (match (run-within (as-str (:program command))
+                     (:args command)
+                     limit-seconds)
+    ((ok (some output)) (output->outcome output))
+    ((ok none)
+     (outcome-without-output (ending/timed-out limit-seconds)
+                             (str)))
+    ((err reason)
+     (outcome-without-output ending/not-launched reason))))

@@ -1,0 +1,78 @@
+(use code-host/code-host code-host)
+(use controller/main-branch/fix/break-reads read-red-range)
+(use controller/main-branch/fix/red-range red-range)
+(use controller/main-branch/main-read read-main-finding)
+
+(use controller/main-branch/walk/known-commit known-at
+                                              known-commit)
+
+(use support/main-branch/state-table-host guarded-host
+                                          table-host)
+
+(def red-states
+  (vec "failed-for-good+passed" "failed-for-good+unreported"
+       "unreported+failed-for-good" "recovered+unreported"))
+
+(def older-states
+  (vec "passed" "unreported" "flaked" "recovered"
+       "failed-for-good"))
+
+(type range-in
+  (fn (code-host (ref str)
+                 (ref (option known-commit)))
+    (option red-range)))
+
+(defn range-in (host commits known)
+  (unwrap-ok (read-red-range (ref host) commits known)))
+
+(type commits-with-known
+  (fn () (vec string)))
+
+(defn commits-with-known ()
+  (let (found (vec))
+    (for-each (iter (older-commits "old"))
+      (fn (candidate)
+        (for-each (iter (older-commits "oldest"))
+          (fn (oldest)
+            (let (commits (str candidate " " oldest))
+              (if (some? (known-at (ref (known-from (as-str commits)))
+                                   candidate))
+                (push! found commits)
+                (do)))))))
+    found))
+
+(defn older-commits (label)
+  (let (commits (vec))
+    (for-each (iter older-states)
+      (fn (check)
+        (for-each (iter older-states)
+          (fn (factory)
+            (push! commits (str check "+" factory "#" label))))))
+    commits))
+
+(type known-from
+  (fn ((ref str)) (option known-commit)))
+
+(defn known-from (commits)
+  (clone (:known (unwrap-ok (read-main-finding (ref (table-host))
+                                               commits
+                                               (ref none))))))
+
+(deftest a-range-read-down-to-the-known-commit-is-the-range-of-a-full-walk
+  (let (histories (commits-with-known))
+    (assert (not (empty? histories)))
+    (for-each (iter histories)
+      (fn (older)
+        (let (known (known-from (as-str older)))
+          (for-each (iter red-states)
+            (fn (red)
+              (let (commits (str "failed-for-good+passed#newest " red " " older)
+                    range (range-in (guarded-host)
+                                    (as-str commits)
+                                    (ref known)))
+                (assert (some? (clone range)) commits)
+                (assert (= range
+                           (range-in (table-host)
+                                     (as-str commits)
+                                     (ref none)))
+                        commits)))))))))
