@@ -1,146 +1,199 @@
-(use support/parallel parallel-map)
+(use parallel-map parallel-map)
+(use support/core-count core-count)
+(use support/factories/worlds a-listed-session a-world)
 
-(use support/fixtures/convergence-fixture ->listed-session
-                                          ->world cap-state
+(use support/fixtures/convergence-fixture caller-end
+                                          cap-state
                                           final-state
                                           fixture-error
                                           keep-clock
                                           listed-state
                                           main-state
-                                          pass-end
                                           prepare-world
                                           pull-request-state
-                                          read-commands
+                                          read-changes
                                           read-final-state
                                           read-violations
                                           review-roles
                                           run-pass
-                                          set-stop-after
+                                          set-stop-point
                                           stage stall-clock
+                                          stop-point
+                                          stop-setting
+                                          stop-setting->text
                                           world)
 
 (def actions
   (vec
     (->convergence-case :action (str "the start steps")
-                        :world (->world :stage stage/empty
-                                        :cap cap-state/uncapped
-                                        :runner (vec)
-                                        :pull-request pull-request-state/clean
-                                        :main main-state/without-commits
-                                        :roles review-roles/behavior-only
-                                        :keep-clock keep-clock/within-keep
-                                        :stall-clock stall-clock/within-stall))
+                        :expected-command (str "ringleader new --name")
+                        :world (assoc (a-world) :cap cap-state/uncapped))
     (->convergence-case :action (str "dispatching a build")
+                        :expected-command (str "rmap item claim")
                         :world (started-world stage/open-build
                                               (vec (working manager))))
     (->convergence-case :action (str "dispatching a research item")
+                        :expected-command (str "rmap item claim")
                         :world (started-world stage/open-research
                                               (vec (working manager))))
     (->convergence-case :action (str "dispatching a design item")
+                        :expected-command (str "rmap item claim")
                         :world (started-world stage/open-design
                                               (vec (working manager))))
     (->convergence-case :action (str "starting a reviewer")
+                        :expected-command (str "rmap review start")
                         :world (started-world stage/in-review
                                               (vec (working manager)
                                                    (working build-session))))
     (->convergence-case :action (str "starting a reviewer on a merged pull request")
+                        :expected-command (str "rmap review start")
                         :world (assoc (started-world stage/in-review
                                                      (vec (working manager)
                                                           (working
                                                             build-session)))
                                       :pull-request pull-request-state/merged))
     (->convergence-case :action (str "telling the manager about a closed pull request")
+                        :expected-command (str "rmap item notify")
                         :world (assoc (started-world stage/in-review
                                                      (vec (working manager)
                                                           (working
                                                             build-session)))
                                       :pull-request pull-request-state/closed))
+    (->convergence-case :action (str "starting a fresh reviewer on a head whose fixed report answers a failed verdict")
+                        :expected-command (str "rmap review start")
+                        :world (started-world stage/verdict-answered
+                                              (vec (working manager)
+                                                   (working build-session)
+                                                   (working review-session))))
     (->convergence-case :action (str "starting a design reviewer")
+                        :expected-command (str "rmap review start")
                         :world (design-world stage/behavior-approved
                                              pull-request-state/clean))
     (->convergence-case :action (str "merging")
+                        :expected-command (str "gh pr merge")
                         :world (design-world stage/approved
                                              pull-request-state/clean))
     (->convergence-case :action (str "sending a build back for fixes")
+                        :expected-command (str "ringleader send " build-session)
                         :world (design-world stage/merging
                                              pull-request-state/conflicting))
     (->convergence-case
       :action (str "restarting an exited worker before sending its build back")
+      :expected-command (str "ringleader restart " build-session)
       :world (assoc (design-world stage/merging pull-request-state/conflicting)
                     :runner (vec (working manager) (exited build-session))))
     (->convergence-case :action (str "updating a branch behind its base")
+                        :expected-command (str "gh pr update-branch")
                         :world (design-world stage/merging
                                              pull-request-state/behind))
     (->convergence-case :action (str "updating the branch of a held build after main recovered")
+                        :expected-command (str "gh pr update-branch")
                         :world (assoc (design-world
                                         stage/merging
                                         pull-request-state/failed-with-main)
                                       :main main-state/recovered))
     (->convergence-case :action (str "rerunning the failed checks of a build after main recovered on a rerun")
+                        :expected-command (str "gh run rerun")
                         :world (assoc (design-world
                                         stage/merging
                                         pull-request-state/failed-before-rerun)
                                       :main main-state/recovered-on-rerun))
     (->convergence-case :action (str "merging a pull request that contains a red main")
+                        :expected-command (str "gh pr merge")
                         :world (assoc (design-world stage/approved
                                                     pull-request-state/clean)
                                       :main main-state/red))
     (->convergence-case :action (str "telling the manager about a refused branch update")
+                        :expected-command (str "rmap item notify")
                         :world (design-world stage/merging
                                              pull-request-state/refused))
     (->convergence-case
       :action (str "telling the manager about a pull request without checks")
+      :expected-command (str "rmap item notify")
       :world (assoc (design-world stage/merging pull-request-state/no-checks)
                     :stall-clock stall-clock/past-stall))
     (->convergence-case :action (str "telling the manager about a blocked pull request whose checks finished")
+                        :expected-command (str "rmap item notify")
                         :world (assoc (design-world stage/merging
                                                     pull-request-state/blocked)
                                       :stall-clock stall-clock/past-stall))
+    (->convergence-case :action (str "telling the manager about an external status that holds back another build")
+                        :expected-command (str "rmap item notify")
+                        :world (assoc (design-world stage/two-merging
+                                                    pull-request-state/external-status-failed)
+                                      :runner (vec (working manager)
+                                                   (working build-session)
+                                                   (working
+                                                     second-build-session))
+                                      :main main-state/recovered-on-rerun))
     (->convergence-case :action (str "telling the manager about an unknown controller action")
+                        :expected-command (str "rmap item notify")
                         :world (started-world stage/unknown-action
                                               (vec (working manager)
                                                    (working build-session))))
     (->convergence-case
       :action (str "sending a resume prompt to a blocked worker")
+      :expected-command (str "ringleader send " build-session)
       :world (started-world stage/resumable
                             (vec (working manager) (working build-session))))
     (->convergence-case :action (str "closing a merged build")
+                        :expected-command (str "rmap item close")
                         :world (design-world stage/merging
                                              pull-request-state/merged))
-    (->convergence-case :action (str "deleting the ended sessions of a merged build")
-                        :world (assoc (design-world stage/merged
-                                                    pull-request-state/merged)
-                                      :runner (vec (working manager)
-                                                   (working build-session)
-                                                   (working review-session)
-                                                   (working design-session))
-                                      :keep-clock keep-clock/past-keep))
+    (->convergence-case
+      :action (str "deleting the ended sessions of a merged build")
+      :expected-command (str "ringleader delete " build-session)
+      :world (assoc (design-world stage/merged pull-request-state/merged)
+                    :runner (vec (working manager)
+                                 (working build-session)
+                                 (working review-session)
+                                 (working design-session))
+                    :keep-clock keep-clock/past-keep))
     (->convergence-case :action (str "replacing a worker session the runner no longer lists")
+                        :expected-command (str "rmap session end")
                         :world (started-world stage/dispatched-build
                                               (vec (working manager))))
     (->convergence-case :action (str "restarting an exited manager")
+                        :expected-command (str "ringleader restart " manager)
                         :world (started-world stage/open-build
                                               (vec (exited manager))))
     (->convergence-case :action (str "rerunning the failed checks of main")
+                        :expected-command (str "gh run rerun")
                         :world (assoc (started-world stage/empty
                                                      (vec (working manager)))
                                       :main main-state/failed))
     (->convergence-case :action (str "filing the fix of a red main")
+                        :expected-command (str "rmap item add")
                         :world (assoc (started-world stage/merged
                                                      (vec (working manager)))
                                       :main main-state/red))
-    (->convergence-case :action (str "restarting an exited worker")
-                        :world (started-world stage/dispatched-build
-                                              (vec (working manager)
-                                                   (exited build-session))))
+    (->convergence-case :action (str "updating the branch of a merging fix while main is red")
+                        :expected-command (str "gh pr update-branch")
+                        :world (red-fix-world stage/fix-merging))
+    (->convergence-case :action (str "updating the branch of an approved fix while main is red")
+                        :expected-command (str "gh pr update-branch")
+                        :world (red-fix-world stage/fix-approved))
+    (->convergence-case :action (str "telling the manager about a refused update of an approved fix")
+                        :expected-command (str "rmap item notify")
+                        :world (assoc (red-fix-world stage/fix-approved)
+                                      :pull-request pull-request-state/refused))
+    (->convergence-case
+      :action (str "restarting an exited worker")
+      :expected-command (str "ringleader restart " build-session)
+      :world (started-world stage/dispatched-build
+                            (vec (working manager) (exited build-session))))
     (->convergence-case
       :action (str "starting a fix round with a fresh context")
+      :expected-command (str "rmap item notify")
       :world (started-world stage/sent-back
                             (vec (working manager) (exited build-session))))
     (->convergence-case
       :action (str "claiming an item whose worker session ended")
+      :expected-command (str "rmap item claim")
       :world (started-world stage/ended-build (vec (working manager))))
     (->convergence-case :action (str "restarting an exited reviewer")
+                        :expected-command (str "ringleader restart "
+                                               review-session)
                         :world (started-world stage/review-live
                                               (vec (working manager)
                                                    (working build-session)
@@ -150,21 +203,17 @@
 
 (def build-session (str "build-rm-0001"))
 
+(def second-build-session (str "build-rm-0002"))
+
 (def review-session (str "review-rm-0001-abcdef0"))
 
 (def design-session (str "design-rm-0001-abcdef0"))
 
 (def max-passes 8)
 
-(def skip-variable "KOGWORKS_SKIP_CONVERGENCE")
+(def min-cases 2)
 
-(def environment-value
-  (rust "std::env::var_os({0}).and_then(|value| value.into_string().ok())"
-    (fn ((ref str)) (option string))))
-
-(defenum convergence-mode
-  run
-  skip)
+(def cores-per-case 4)
 
 (defstruct case-job
   :index int
@@ -174,10 +223,11 @@
   :index int
   :case convergence-case
   :baseline baseline
-  :stop-point int)
+  :stop-point stop-point)
 
 (defstruct convergence-case
   :action string
+  :expected-command string
   :world world)
 
 (defenum convergence-failure
@@ -190,12 +240,13 @@
 
 (defstruct stop-failure
   :action string
-  :stop-point int
+  :stop-point stop-point
   :command string
   :error harness-error)
 
 (defenum harness-error
   (fixture-failed fixture-error)
+  (expected-command-not-run string)
   not-stopped
   (pass-exited int)
   stopped-without-stop-point
@@ -208,26 +259,19 @@
   pending)
 
 (defstruct baseline
-  :commands (vec string)
+  :state-changes (vec string)
   :final final-state)
 
-(defn read-convergence-mode ()
-  (if (= (environment-value skip-variable)
-         (some (str "1")))
-    convergence-mode/skip convergence-mode/run))
-
-(defn convergence-failures (mode)
-  (match mode
-    (run (all-failures))
-    (skip (println (str "skipped the convergence test because "
-                        skip-variable "=1"))
-          (vec))))
-
-(defn all-failures ()
-  (let (plans (parallel-map (case-jobs) plan-stop-jobs))
+(defn convergence-failures ()
+  (let (limit (case-limit (core-count))
+        plans (parallel-map (case-jobs) limit plan-stop-jobs))
     (joined (vec (joined (collect (map (iter plans) plan-failures)))
                  (joined (parallel-map (planned-stop-jobs (ref plans))
+                                       limit
                                        stop-job-failures))))))
+
+(defn case-limit (cores)
+  (max min-cases (/ cores cores-per-case)))
 
 (defn case-jobs ()
   (collect (map (range 0 (len actions))
@@ -235,7 +279,7 @@
                (->case-job :index index :case (clone (at actions index)))))))
 
 (defn plan-stop-jobs (job)
-  (match (run-baseline (case-root (:index job) 0)
+  (match (run-baseline (case-root (:index job) stop-setting/never)
                        (:case job))
     ((err error)
      (err (convergence-failure/baseline-failed (->baseline-failure
@@ -244,13 +288,18 @@
     ((ok baseline) (ok (stop-jobs job baseline)))))
 
 (defn stop-jobs (job baseline)
-  (collect (map (range 1
-                       (inc (len (:commands baseline))))
-                (fn (stop-point)
-                  (->stop-job :index (:index job)
-                              :case (clone (:case job))
-                              :baseline (clone baseline)
-                              :stop-point stop-point)))))
+  (collect (map (stop-points (len (:state-changes baseline)))
+             (fn (stop-point)
+               (->stop-job :index (:index job)
+                           :case (clone (:case job))
+                           :baseline (clone baseline)
+                           :stop-point (deref stop-point))))))
+
+(defn stop-points (change-count)
+  (joined (vec (vec stop-point/before-first-change)
+               (collect (map (range 1 (inc change-count))
+                          (fn (change-number)
+                            (stop-point/after-change change-number)))))))
 
 (defn plan-failures (plan)
   (match plan
@@ -273,10 +322,12 @@
   (let-try (_ (prepare-world (ref root)
                              (clone (:world case)))
             final (settle (ref root) max-passes)
-            commands (read-commands (ref root))
+            state-changes (read-changes (ref root))
             violations (read-violations (ref root))
-            _ (no-violations violations))
-    (ok (->baseline :commands commands :final final))))
+            _ (no-violations violations)
+            _ (expected-command-run (ref state-changes)
+                                    (clone (:expected-command case))))
+    (ok (->baseline :state-changes state-changes :final final))))
 
 (defn no-violations (violations)
   (match (first violations)
@@ -284,11 +335,17 @@
      (err (harness-error/violation (clone violation))))
     (none (ok (do)))))
 
+(defn expected-command-run (state-changes expected-command)
+  (if (contains? state-changes expected-command)
+    (ok (do))
+    (err (harness-error/expected-command-not-run expected-command))))
+
 (defn stop-job-failures (job)
   (let (stop-point (:stop-point job)
-        command (at (:commands (:baseline job))
-                    (dec stop-point))
-        errors (stopped-run-errors (case-root (:index job) stop-point)
+        command (at (:state-changes (:baseline job))
+                    (stopped-change-index stop-point))
+        errors (stopped-run-errors (case-root (:index job)
+                                              (stop-setting/stop-at stop-point))
                                    (ref (:case job))
                                    (ref (:baseline job))
                                    stop-point))
@@ -300,20 +357,25 @@
                                    :command (clone command)
                                    :error (clone error))))))))
 
+(defn stopped-change-index (stop-point)
+  (match stop-point
+    ((after-change change-number) (dec change-number))
+    (before-first-change 0)))
+
 (defn stopped-run-errors (root case baseline stop-point)
   (match (run-stopped (ref root) case stop-point)
     ((err error) (vec error))
     ((ok _) (converged-errors (ref root) baseline))))
 
 (type run-stopped
-  (fn ((ref string) (ref convergence-case) int)
+  (fn ((ref string) (ref convergence-case) stop-point)
     (result unit harness-error)))
 
 (defn run-stopped (root case stop-point)
   (let-try (_ (prepare-world root (clone (:world case)))
-            _ (set-stop-after root stop-point)
+            _ (set-stop-point root (stop-setting/stop-at stop-point))
             _ (run-until-stopped root max-passes))
-    (ok (try (set-stop-after root 0)))))
+    (ok (try (set-stop-point root stop-setting/never)))))
 
 (type run-until-stopped
   (fn ((ref string) int)
@@ -424,37 +486,50 @@
           (fn (item) (push! all (clone item))))))
     all))
 
-(defn case-root (index stop-point)
-  (str "target/knave/convergence-tests/" index "-" stop-point))
+(defn case-root (index setting)
+  (str "target/knave/convergence-tests/" index "-"
+       (stop-setting->text setting)))
 
-(defn started-world (stage runner)
-  (->world :stage stage
-           :cap cap-state/capped
-           :runner runner
-           :pull-request pull-request-state/clean
-           :main main-state/without-commits
-           :roles review-roles/behavior-only
-           :keep-clock keep-clock/within-keep
-           :stall-clock stall-clock/within-stall))
+(defn red-fix-world (stage)
+  (assoc (design-world stage pull-request-state/failed-with-main)
+         :runner (vec (working manager) (working second-build-session))
+         :main main-state/red))
 
 (defn design-world (stage pull-request)
-  (->world :stage stage
-           :cap cap-state/capped
-           :runner (vec (working manager) (working build-session))
-           :pull-request pull-request
-           :main main-state/without-commits
-           :roles review-roles/with-design
-           :keep-clock keep-clock/within-keep
-           :stall-clock stall-clock/within-stall))
+  (assoc (started-world stage
+                        (vec (working manager) (working build-session)))
+         :pull-request pull-request
+         :roles review-roles/with-design))
+
+(defn started-world (stage runner)
+  (assoc (a-world) :stage stage :runner runner))
 
 (defn working (name)
-  (->listed-session :name (clone name)
-                    :state listed-state/working))
+  (assoc (a-listed-session)
+         :name (clone name)
+         :state listed-state/working))
 
 (defn exited (name)
-  (->listed-session :name (clone name)
-                    :state listed-state/exited))
+  (assoc (a-listed-session)
+         :name (clone name)
+         :state listed-state/exited))
 
 (deftest every-stop-point-of-every-action-converges
-  (assert (= (convergence-failures (read-convergence-mode))
-             (vec))))
+  (assert (= (convergence-failures) (vec))))
+
+(deftest a-baseline-without-the-expected-command-fails
+  (assert (= (unwrap-err (run-baseline (str "target/knave/convergence-tests/unexpected-baseline")
+                                       (->convergence-case
+                                         :action (str "merging with nothing to merge")
+                                         :expected-command (str "gh pr merge")
+                                         :world (started-world stage/empty
+                                                               (vec (working manager))))))
+             (harness-error/expected-command-not-run (str "gh pr merge")))))
+
+(deftest cases-run-on-a-quarter-of-the-cores
+  (assert (= (case-limit 24) 6))
+  (assert (= (case-limit 15) 3)))
+
+(deftest at-least-two-cases-run-at-once
+  (assert (= (case-limit 1) 2))
+  (assert (= (case-limit 4) 2)))

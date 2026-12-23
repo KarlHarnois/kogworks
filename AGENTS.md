@@ -25,12 +25,8 @@ knave task check-file-lengths
 knave task check-folder-sizes
 knave task check-imports
 ./target/knave/kogworks/kogworks check .kogworks
-KOGWORKS_SKIP_CONVERGENCE=1 knave test
+knave test
 ```
-
-**`KOGWORKS_SKIP_CONVERGENCE=1` skips the convergence test in `tests/e2e/controller/convergence-tests.knv`.** The `Knave` workflow runs `knave test` without the variable, so CI runs the convergence test on every pull request.
-
-**If your change alters how the controller passes, merges, stops or restarts, run `knave test` without the variable.**
 
 `knave check`, `knave fmt` and `knave lint` do not reach `.kogworks` on their own. `kog check .kogworks` runs `knave check`, `knave lint` and `knave fmt --check` on `.kogworks/factory.knv`. `kog check .kogworks` then evaluates the factory and fails when the committed `.kogworks/factory.json` is stale. It changes no file in `.kogworks`.
 
@@ -70,7 +66,9 @@ KOGWORKS_SKIP_CONVERGENCE=1 knave test
 
 ## Controller actions
 
-**When you add a controller action, add one entry for the action to the `actions` table in `tests/controller-convergence-test.knv`.** The test stops the controller after each command of the action. It then checks that the next start converges.
+**When you add a controller action, add one entry for the action to the `actions` table in `tests/e2e/controller/convergence-tests.knv`.** The test stops the controller before the first command that changes state. It also stops the controller after each command that changes state. After each stop, it checks that the next start converges.
+
+**If an action runs a new command that only reads, add the command to the reads of its fake in `tests/fixtures/convergence/bin/`.** The fakes count every other command as a change of state.
 
 ## Tests
 

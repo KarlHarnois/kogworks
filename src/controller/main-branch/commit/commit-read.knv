@@ -1,0 +1,68 @@
+(module
+  "Reads one commit of main through the code host: its checks, and its CI runs when a check failed or has no result although no check runs.")
+
+(use code-host/ci-run ci-run)
+(use code-host/code-host code-host)
+(use code-host/commit-check commit-check)
+
+(use code-host/commits/commit-reads read-commit-checks
+                                    read-commit-runs)
+
+(use controller/main-branch/commit/check-results any-failure?)
+(use controller/main-branch/commit/commit-standing commit-report-of)
+
+(use controller/main-branch/commit/runs-check ->checked-report
+                                              checked-report
+                                              needs-runs?
+                                              with-runs)
+
+(use controller/outage/host-failure host-failure)
+
+(export read-commit)
+
+(type read-commit
+  (fn ((ref code-host)
+       (ref str)
+       (ref (vec string))
+       (ref string))
+    (result checked-report host-failure)))
+
+(defn read-commit (host repo required commit)
+  (let-try (checks (read-commit-checks host repo commit)
+            failure-runs (read-failure-runs host repo
+                                            required
+                                            (ref checks)
+                                            commit))
+    (let (report (commit-report-of required
+                                   (ref checks)
+                                   (ref (unwrap-or (clone failure-runs) (vec)))
+                                   commit))
+      (ok (if (needs-runs? (ref report))
+            (with-runs report (runs-once host repo failure-runs commit))
+            (->checked-report :report report :runs-failure none))))))
+
+(type read-failure-runs
+  (fn ((ref code-host)
+       (ref str)
+       (ref (vec string))
+       (ref (vec commit-check))
+       (ref string))
+    (result (option (vec ci-run)) host-failure)))
+
+(defn read-failure-runs (host repo required checks commit)
+  (if (any-failure? required checks)
+    (map-ok (read-commit-runs host repo commit)
+      (fn (runs) (some runs)))
+    (ok none)))
+
+(type runs-once
+  (fn ((ref code-host)
+       (ref str)
+       (option (vec ci-run))
+       (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn runs-once (host repo already-read commit)
+  (match already-read
+    ((some runs) (ok runs))
+    (none (read-commit-runs host repo commit))))
