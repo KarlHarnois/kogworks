@@ -1,31 +1,20 @@
 (module
   "Starts the merge of an approved pull request: checks that the code host requires a check on main and moves the item to merging, unless main holds it.")
 
-(use controller/main-branch/base-branch base-branch)
 (use controller/item/item-status item-status)
 (use controller/rmap/rmap-commands advance-command)
 (use controller/merge/check/merge-checks send-checks-back)
 (use controller/merge/check/merge-conflict resolve-conflict)
-(use controller/merge/check/merge-preflight refuse-without-checks)
 (use controller/merge/check/merge-target-check check-merge-target)
-
-(use code-host/code-host code-host read-required-checks
-                         view-pull-request)
-
 (use controller/main-branch/main-guard main-guard)
-(use controller/merge/hold/hold-read read-merge-hold)
-
-(use controller/merge/hold/merge-start merge-start
-                                       merge-start-of)
-
-(use code-host/pull-request-view pull-request-view)
-(use controller/outage/host-failure item-failure)
-(use controller/outage/outage-failure before-change)
+(use controller/merge/hold/merge-start merge-start)
+(use controller/merge/preflight-read read-preflight)
 (use controller/merge/merge-outcome merge-outcome)
+(use controller/merge/check/viewed-build viewed-build)
 (use controller/merge/check/merge-target-record merge-target)
 (use controller/merge/check/merge-target read-merge-target)
 (use controller/merge/merge-command-run run-rmap-merge-step)
-(use controller/rmap/program/rmap-access rmap-access)
+(use controller/session/session-route session-route)
 (use controller/failure/failure controller-error)
 (use controller/worker/hand-back-route hand-back-route)
 
@@ -38,103 +27,91 @@
   :outcome merge-outcome
   :target merge-target)
 
-(defstruct merge-preflight
-  :view pull-request-view
-  :start merge-start)
-
 (type start-merge
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref code-host)
+  (fn ((ref hand-back-route)
        (ref main-guard)
        (ref string))
     (revived (result started-merge controller-error))))
 
-(defn start-merge (rmap repo route host guard item)
-  (match (read-checked-target rmap repo item)
+(defn start-merge (route guard item)
+  (match (read-checked-target (:session route) item)
     ((ok target)
-     (revived-map
-       (start-checked-merge rmap repo route host guard item
-                            (ref target))
+     (revived-map (start-checked-merge route guard (ref target))
        (fn (started)
          (map-ok started
            (fn (outcome)
              (->started-merge :outcome outcome :target (clone target)))))))
     ((err failure) (unrevived (err failure)))))
 
-(defn read-checked-target (rmap repo item)
-  (let-try (target (read-merge-target rmap repo item)
+(type read-checked-target
+  (fn ((ref session-route) (ref string))
+    (result merge-target controller-error)))
+
+(defn read-checked-target (session item)
+  (let-try (target (read-merge-target (:rmap session)
+                                      (as-str (:repo session))
+                                      item)
             _ (check-merge-target item target))
     (ok target)))
 
 (type start-checked-merge
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref code-host)
+  (fn ((ref hand-back-route)
        (ref main-guard)
-       (ref string)
        (ref merge-target))
     (revived (result merge-outcome controller-error))))
 
-(defn start-checked-merge (rmap repo route host guard item target)
+(defn start-checked-merge (route guard target)
   (match (:item-status target)
     (merging (unrevived (ok merge-outcome/waiting)))
-    (_ (first-merge rmap repo route host guard item target))))
+    (_ (first-merge route guard target))))
 
-(defn first-merge (rmap repo route host guard item target)
-  (match (read-preflight repo host guard item target)
-    ((ok preflight)
-     (start-by-preflight rmap repo route host item target
-                         (ref (:view preflight))
-                         (:start preflight)))
-    ((err failure) (unrevived (err failure)))))
+(type first-merge
+  (fn ((ref hand-back-route)
+       (ref main-guard)
+       (ref merge-target))
+    (revived (result merge-outcome controller-error))))
 
-(defn read-preflight (repo host guard item target)
-  (let-try (required (before-change "merge"
-                                    (read-merge-requirements host repo item))
-            _ (refuse-without-checks item (ref required))
-            view (before-change "merge"
-                                (view-pull-request
-                                  host repo item
-                                  (ref (:pull-request target))))
-            hold (read-merge-hold host repo item guard (ref view)))
-    (let (start (merge-start-of (ref view) (ref hold)))
-      (ok (->merge-preflight :view view :start start)))))
+(defn first-merge (route guard target)
+  (let (session (:session route))
+    (match (read-preflight (:code-host session)
+                           (as-str (:repo session))
+                           guard target)
+      ((ok preflight)
+       (start-by-preflight route
+                           (ref (:build preflight))
+                           (clone (:start preflight))))
+      ((err failure) (unrevived (err failure))))))
 
-(defn read-merge-requirements (host repo item)
-  (map-err (read-required-checks host repo (ref (str base-branch)))
-    (fn (failure) (item-failure item failure))))
+(type start-by-preflight
+  (fn ((ref hand-back-route) (ref viewed-build) merge-start)
+    (revived (result merge-outcome controller-error))))
 
-(defn start-by-preflight (rmap repo route host item target view start)
+(defn start-by-preflight (route build start)
   (match start
-    (resolve-conflict (resolve-before-merging
-                        rmap repo route host item target
-                        view))
+    (resolve-conflict (resolve-before-merging route build))
     ((send-checks-back names)
-     (send-checks-before-merging rmap repo route item target
-                                 view names))
-    (move-to-merging (unrevived (move-to-merging rmap repo item)))
+     (send-checks-before-merging route build names))
+    (move-to-merging (unrevived (move-to-merging (:session route)
+                                                 (:id (:target build)))))
     (hold (unrevived (ok merge-outcome/held-by-main)))))
 
-(defn resolve-before-merging (rmap repo route host item target view)
-  (revived-map (resolve-conflict rmap repo route host item target view)
+(defn resolve-before-merging (route build)
+  (revived-map (resolve-conflict route build)
     (fn (resolved)
       (map-ok resolved
         (fn (back) (merge-outcome/conflicted back))))))
 
-(defn send-checks-before-merging (rmap repo route item target view names)
-  (revived-map (send-checks-back rmap repo route item target
-                                 view
-                                 (ref names))
-               (fn (sent)
-                 (map-ok sent
-                   (fn (back) (merge-outcome/checks-failed back))))))
+(defn send-checks-before-merging (route build names)
+  (revived-map (send-checks-back route build (ref names))
+    (fn (sent)
+      (map-ok sent
+        (fn (back) (merge-outcome/checks-failed back))))))
 
-(defn move-to-merging (rmap repo item)
-  (map-ok (advance-item rmap repo item)
-    (fn (_) merge-outcome/started)))
+(defn move-to-merging (session item)
+  (map-ok (advance-item (:rmap session)
+                        (as-str (:repo session))
+                        item)
+          (fn (_) merge-outcome/started)))
 
 (defn advance-item (rmap repo item)
   (run-rmap-merge-step rmap repo item (advance-command item)))
