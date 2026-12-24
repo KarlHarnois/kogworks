@@ -1,0 +1,114 @@
+(module
+  "Plans the step for a session on its turn in the state the runner lists: ask the user about its permission prompt, handle its refused messages, start its fix round fresh, remind it of an unread fix request, nudge it, restart it or keep it.")
+
+(use controller/runner/runner session-state)
+(use controller/session/refusal/refusal-check refusals-in-state)
+(use controller/session/refusal/refusal-step refusal-step)
+(use controller/session/fix-request/fix-round-step fix-round-step)
+(use controller/session/session-notice session-notice)
+(use controller/session/step/prompt-wait prompt-step)
+
+(use controller/session/step/restart-limit restart-step
+                                           restartable?)
+
+(use controller/session/step/restart-reset record-in-state)
+(use controller/session/step/restart-tally restart-tally)
+(use controller/session/step/session-step session-step)
+(use controller/session/clock/idle-clock idle-clock)
+(use controller/session/step/stall-nudge waiting-step)
+(use controller/session/step/start-limit with-starts-cleared)
+
+(use controller/session/step/watched-session record-or-fresh
+                                             watched-session
+                                             with-prompt-cleared
+                                             with-refusals)
+
+(use controller/session/turn/session-turn session-turn)
+
+(export listed-step)
+
+(type listed-step
+  (fn ((option watched-session)
+       (ref session-turn)
+       session-state
+       (ref idle-clock)
+       (ref restart-tally)
+       (ref (vec session-notice)))
+    (option session-step)))
+
+(defn listed-step (record turn state clock delivered notices)
+  (let (listed (map-some record
+                 (fn (found)
+                   (listed-record found (ref state) (:now clock)))))
+    (match (ref state)
+      ((prompt question)
+       (some (prompt-step (record-or-fresh listed turn)
+                          (clone question)
+                          notices clock)))
+      (_ (unprompted-step (record-in-state (map-some listed with-prompt-cleared)
+                                           (ref state))
+                          turn state clock delivered
+                          notices)))))
+
+(type listed-record
+  (fn (watched-session (ref session-state) int)
+    watched-session))
+
+(defn listed-record (record state now)
+  (let (refusals (refusals-in-state (:refusals record) state now))
+    (with-refusals (with-starts-cleared record) refusals)))
+
+(type unprompted-step
+  (fn ((option watched-session)
+       (ref session-turn)
+       session-state
+       (ref idle-clock)
+       (ref restart-tally)
+       (ref (vec session-notice)))
+    (option session-step)))
+
+(defn unprompted-step (record turn state clock delivered notices)
+  (match (earlier-refusal-step (ref record) (ref state) clock)
+    ((some step) (some step))
+    (none (step-in-state record turn state clock delivered notices))))
+
+(type earlier-refusal-step
+  (fn ((ref (option watched-session))
+       (ref session-state)
+       (ref idle-clock))
+    (option session-step)))
+
+(defn earlier-refusal-step (record state clock)
+  (match record
+    ((some found) (refusal-step found state clock))
+    (none none)))
+
+(type step-in-state
+  (fn ((option watched-session)
+       (ref session-turn)
+       session-state
+       (ref idle-clock)
+       (ref restart-tally)
+       (ref (vec session-notice)))
+    (option session-step)))
+
+(defn step-in-state (record turn state clock delivered notices)
+  (match (fix-round-step (ref record)
+                         turn
+                         (ref state)
+                         clock delivered notices)
+    ((some step) (some step))
+    (none (step-in-known-state record turn state clock delivered))))
+
+(defn step-in-known-state (record turn state clock delivered)
+  (match state
+    (waiting (some (waiting-step (record-or-fresh record turn) clock)))
+    (_ (unwaiting-step record turn state delivered))))
+
+(defn unwaiting-step (record turn state delivered)
+  (if (restartable? (ref state))
+    (some (restart-step (record-or-fresh record turn) state delivered))
+    (map-some record busy-step)))
+
+(defn busy-step (record)
+  (session-step/keep (assoc record :idle-since none)))

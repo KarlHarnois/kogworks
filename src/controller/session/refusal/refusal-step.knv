@@ -1,0 +1,78 @@
+(module
+  "Plans the step for a session on its turn that refused an earlier message: message it again, restart it once it ended, note that it works again, or leave it to the reminder of its unread fix request until its first restart.")
+
+(use controller/runner/runner session-state)
+(use controller/session/fix-request/fix-request-prompt owes-request-read?)
+(use controller/session/refusal/message-step message-again-step)
+
+(use controller/session/refusal/refusal-check refusal-check
+                                              refusal-check-of)
+
+(use controller/session/refusal/refusal-schedule refusal-clock
+                                                 try-due?)
+
+(use controller/session/refusal/refusal-standing after-restart
+                                                 stuck?)
+
+(use controller/session/step/session-step ->stuck-turn
+                                          session-step)
+
+(use controller/session/clock/idle-clock idle-clock
+                                         refusal-clock-of)
+
+(use controller/session/step/watched-session watched-session
+                                             with-refusals
+                                             with-refusals-cleared)
+
+(export refusal-step)
+
+(type refusal-step
+  (fn ((ref watched-session)
+       (ref session-state)
+       (ref idle-clock))
+    (option session-step)))
+
+(defn refusal-step (record state clock)
+  (let (refusals (refusal-clock-of clock)
+        now (:now clock))
+    (match (refusal-check-of (:refusals record) state (ref refusals))
+      (unaffected none)
+      (recovered (some (session-step/recovered (with-refusals-cleared
+                                                 (idle-from record none)))))
+      (refusing (refusing-step record (ref refusals)))
+      (hold-ended (some (session-step/keep (idle-from record none))))
+      (restart-ended (some (session-step/restart-ended
+                             (->stuck-turn :record (restarted-record record now)
+                                           :state (clone state))))))))
+
+(type refusing-step
+  (fn ((ref watched-session) (ref refusal-clock))
+    (option session-step)))
+
+(defn refusing-step (record clock)
+  (cond
+    ((try-due? (:refusals record) clock)
+     (some (message-again-step record clock)))
+    ((left-to-reminder? record) none)
+    (else (some (session-step/keep (clone record))))))
+
+(type left-to-reminder?
+  (fn ((ref watched-session)) bool))
+
+(defn left-to-reminder? (record)
+  (and (owes-request-read? (:turn record))
+       (not (stuck? (:refusals record)))))
+
+(type restarted-record
+  (fn ((ref watched-session) int) watched-session))
+
+(defn restarted-record (record now)
+  (with-refusals (idle-from record none)
+                 (after-restart (:refusals record) now)))
+
+(type idle-from
+  (fn ((ref watched-session) (option int))
+    watched-session))
+
+(defn idle-from (record since)
+  (assoc (clone record) :idle-since since))

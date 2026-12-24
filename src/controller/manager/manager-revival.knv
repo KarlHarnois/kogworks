@@ -1,74 +1,106 @@
 (module
-  "Restarts the manager session that the runner lists as stopped or exited, prompts it to continue, and prints one controller log line for the outcome.")
+  "Restarts the manager session that the runner lists as stopped or exited or that refused every message for too long, prompts it to continue, messages it again after a restart for refused messages, and prints one controller log line for the outcome.")
 
 (use controller/log/log-mark last-line)
-(use controller/manager/manager-prompt manager-restart-prompt)
+
+(use controller/manager/manager-prompt manager-restart-prompt
+                                       refused-manager-prompt)
 
 (use controller/manager/manager-restart-line give-up-status
+                                             refused-restart-status
                                              restart-status)
 
 (use controller/manager/manager-revival-plan manager-revival
                                              manager-step
                                              plan-manager-revival)
 
+(use controller/manager/reach/manager-message message-manager-again)
+
+(use controller/manager/reach/manager-standing manager-standing
+                                               with-refusals)
+
 (use controller/run/run-printer print-status)
 (use controller/run/signal stop-pending?)
 (use controller/runner/runner session-state session-view)
 (use controller/session/revival/session-outcome session-fault)
 (use controller/session/revival/session-success session-success)
-(use controller/session/revival/session-revival restart-and-prompt)
+
+(use controller/session/revival/restart-commands restart-and-prompt
+                                                 stop-and-restart)
 
 (use controller/session/session-route manager-of
                                       session-route)
 
-(use controller/session/step/watched-session restart-standing)
+(use controller/session/refusal/refusal-schedule refusal-clock)
+(use controller/session/refusal/stuck-text works-again-text)
 
 (export revive-manager revived-manager)
 
 (defstruct revived-manager
-  :standing restart-standing
+  :standing manager-standing
   :last-line last-line)
 
 (type revive-manager
-  (fn ((ref session-route) (ref session-view) restart-standing)
+  (fn ((ref session-route)
+       (ref session-view)
+       manager-standing
+       (ref refusal-clock))
     revived-manager))
 
-(defn revive-manager (route view standing)
+(defn revive-manager (route view standing clock)
   (if (stop-pending?)
     (->revived-manager :standing standing
                        :last-line last-line/silent)
-    (take-revival route
-                  (plan-manager-revival view (manager-of route) standing))))
-
-(type take-revival
-  (fn ((ref session-route) manager-revival) revived-manager))
-
-(defn take-revival (route revival)
-  (->revived-manager :standing (clone (:standing revival))
-                     :last-line (take-manager-step route (:step revival))))
+    (take-manager-step route
+                       (plan-manager-revival view
+                                             (manager-of route)
+                                             standing clock)
+                       (:now clock))))
 
 (type take-manager-step
-  (fn ((ref session-route) (ref manager-step))
-    last-line))
+  (fn ((ref session-route) manager-revival int)
+    revived-manager))
 
-(defn take-manager-step (route step)
-  (match step
-    ((restart state)
-     (print-manager-status route
-                           (restart-status (manager-of route)
-                                           state
-                                           (ref (restart-manager route
-                                                                 state)))))
-    ((give-up state)
-     (print-manager-status route
-                           (give-up-status (manager-of route) state)))
-    (keep last-line/silent)))
+(defn take-manager-step (route revival now)
+  (let (standing (clone (:standing revival)))
+    (match (:step revival)
+      ((restart state)
+       (logged-manager route standing
+                       (restart-status (manager-of route)
+                                       state
+                                       (ref (restart-manager route state)))))
+      ((restart-refusing restart)
+       (logged-manager route standing
+                       (refused-restart-status (manager-of route)
+                                               restart
+                                               (ref (restart-refusing-manager
+                                                      route)))))
+      (message-again (messaged-manager route standing now))
+      (recovered (logged-manager route standing
+                                 (works-again-text (manager-of route))))
+      ((give-up state)
+       (logged-manager route standing
+                       (give-up-status (manager-of route) state)))
+      (keep (->revived-manager :standing standing
+                               :last-line last-line/silent)))))
 
-(type print-manager-status
-  (fn ((ref session-route) string) last-line))
+(type logged-manager
+  (fn ((ref session-route) manager-standing string)
+    revived-manager))
 
-(defn print-manager-status (route status)
-  (print-status (:remote route) (as-str status)))
+(defn logged-manager (route standing status)
+  (->revived-manager :standing standing
+                     :last-line (print-status (:remote route) (as-str status))))
+
+(type messaged-manager
+  (fn ((ref session-route) manager-standing int)
+    revived-manager))
+
+(defn messaged-manager (route standing now)
+  (let (told (message-manager-again route (:refusals standing) now))
+    (->revived-manager :standing (with-refusals standing
+                                                (clone (:refusals told)))
+                       :last-line (clone (:last-line told)))))
 
 (type restart-manager
   (fn ((ref session-route) (ref session-state))
@@ -79,3 +111,12 @@
                       (manager-of route)
                       (manager-restart-prompt state
                                               (:roadmap (:config route)))))
+
+(type restart-refusing-manager
+  (fn ((ref session-route))
+    (result session-success session-fault)))
+
+(defn restart-refusing-manager (route)
+  (stop-and-restart route
+                    (manager-of route)
+                    (refused-manager-prompt (:roadmap (:config route)))))

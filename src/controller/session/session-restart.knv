@@ -1,8 +1,11 @@
 (module
-  "Takes the planned step of each worker or reviewer session on its turn: restarts, nudges, reminds or starts it, asks the user to answer its permission prompt, or tells the manager the controller leaves it, after it retells the messages the manager did not get.")
+  "Takes the planned step of each worker or reviewer session on its turn: restarts, nudges, reminds or starts it, asks the user to answer its permission prompt, or tells the manager the controller leaves it, after it retells the messages the manager did not get. Prints that a restarted session works again when its turn ended.")
 
 (use controller/log/log-mark last-line later-line)
 (use controller/manager/manager-notice retry-unsent)
+(use controller/session/fresh-fix/prompted-turn refusals-on-prompted-turns)
+(use controller/session/refusal/ended-turns ended-stuck-turns)
+(use controller/session/refusal/stuck-lines print-works-again)
 (use controller/session/session-step-report carry-out-step)
 (use controller/session/session-route session-route)
 (use controller/runner/runner session-view)
@@ -10,7 +13,7 @@
 (use controller/session/step/start-limit successor-record)
 (use controller/session/step/session-step session-step)
 (use controller/session/step/restart-tally restart-tally)
-(use controller/session/step/stall-nudge idle-clock)
+(use controller/session/clock/idle-clock idle-clock)
 (use controller/session/session-notice session-notice)
 (use controller/session/step/watched-session watched-session)
 (use controller/session/turn/session-turn session-turn)
@@ -37,17 +40,34 @@
     restarted-sessions))
 
 (defn restart-stuck (route previous turns view clock delivered notices)
-  (let (steps (plan-session-steps previous turns view clock
-                                  delivered notices)
+  (let (records (refusals-on-prompted-turns previous turns)
+        ended (print-ended-turns route
+                                 (ref (ended-stuck-turns (ref records) turns)))
+        steps (plan-session-steps (ref records)
+                                  turns view clock delivered
+                                  notices)
         taken (collect (map steps
-                         (fn (step) (take-step route step)))))
+                         (fn (step)
+                           (take-step route step (:now clock))))))
     (->restarted-sessions
       :watched (with-successors (collect (map taken
                                            (fn (step) (clone (:record step)))))
                                 (ref steps))
-      :last-line (reduce taken last-line/silent
+      :last-line (reduce taken ended
                    (fn (mark step)
                      (later-line mark (clone (:last-line step))))))))
+
+(type print-ended-turns
+  (fn ((ref session-route)
+       (ref (vec session-turn)))
+    last-line))
+
+(defn print-ended-turns (route turns)
+  (if (stop-pending?)
+    last-line/silent
+    (reduce turns last-line/silent
+      (fn (mark turn)
+        (later-line mark (print-works-again route turn))))))
 
 (type with-successors
   (fn ((vec watched-session)
@@ -62,23 +82,24 @@
         (none kept)))))
 
 (type take-step
-  (fn ((ref session-route) (ref session-step))
+  (fn ((ref session-route) (ref session-step) int)
     taken-session))
 
-(defn take-step (route step)
+(defn take-step (route step now)
   (if (stop-pending?)
     (->taken-session :record (step-record step)
                      :last-line last-line/silent)
-    (take-planned-step route step)))
+    (take-planned-step route step now)))
 
 (type take-planned-step
-  (fn ((ref session-route) (ref session-step))
+  (fn ((ref session-route) (ref session-step) int)
     taken-session))
 
-(defn take-planned-step (route step)
+(defn take-planned-step (route step now)
   (let (record (step-record step)
         retried (retry-unsent route (:turn record) (:unsent record))
-        taken (carry-out-step route step record (clone (:unsent retried))))
+        taken (carry-out-step route step record now
+                              (clone (:unsent retried))))
     (->taken-session :record (assoc (clone (:record taken))
                                     :unsent (clone (:unsent (:report taken))))
                      :last-line (later-line (clone (:last-line retried))
@@ -94,6 +115,9 @@
     ((restart stuck) (clone (:record stuck)))
     ((nudge stuck _) (clone (:record stuck)))
     ((remind stuck _) (clone (:record stuck)))
+    ((message-again stuck _) (clone (:record stuck)))
+    ((restart-ended stuck) (clone (:record stuck)))
+    ((recovered record) (clone record))
     ((start missing) (clone (:record missing)))
     ((give-up stuck _) (clone (:record stuck)))
     ((give-up-start missing) (clone (:record missing)))
