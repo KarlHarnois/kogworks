@@ -2,6 +2,7 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
+main_checkout=$(dirname "$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)")
 out=$repo/tests/fixtures/convergence
 scratch=$repo/target/scratch/convergence
 head_sha=abcdef0123456789abcdef0123456789abcdef01
@@ -12,13 +13,14 @@ item=
 second_item=
 fixed_build=
 roadmap_id=
+rmap_program=rmap
 
 ledger_rmap() {
-  rmap --db "$db" "$@"
+  "$rmap_program" --db "$db" "$@"
 }
 
 normalized() {
-  local rules=(-e "s/$roadmap_id/rm-0000/g")
+  local rules=(-e "s/$roadmap_id/rm-0000/g" -e "s#$main_checkout#/home/user/fake-repo#g")
   if [ -n "$fixed_build" ]; then
     rules+=(-e "s/$fixed_build/rm-0001/g" -e "s/$item/rm-0002/g")
   elif [ -n "$item" ]; then
@@ -62,7 +64,7 @@ new_ledger() {
   second_item=
   fixed_build=
   rm -f "$db"
-  rmap init --db "$db" > /dev/null
+  "$rmap_program" init --db "$db" > /dev/null
   ledger_rmap --actor user new fake-roadmap --manager fake-manager > /dev/null
   roadmap_id=$(ledger_rmap --json list | jq -r '.roadmaps[0].id')
 }
@@ -180,9 +182,8 @@ capture_build() {
   capture_stage fixing
 }
 
-capture_sent_back() {
+add_changes_review() {
   local reviewer
-  new_ledger sent-back
   set_cap
   add_item build
   claim_item build
@@ -194,6 +195,11 @@ capture_sent_back() {
     --head "$head_sha" --note "The fake criterion fails." > /dev/null
   ledger_rmap --actor "$reviewer" pr review "$item" --verdict changes --kind behavior \
     --head "$head_sha" --reviewer "$reviewer" > /dev/null
+}
+
+capture_sent_back() {
+  new_ledger sent-back
+  add_changes_review
   ledger_rmap --actor fake-manager item advance "$item" fixing > /dev/null
   capture_stage sent-back
   local dir=$out/stages/sent-back
@@ -203,6 +209,20 @@ capture_sent_back() {
   ledger_rmap --actor controller item notify "$item" --session "build-$item" \
     --notice fix-round-start > /dev/null
   capture_stage fix-round-started
+}
+
+capture_fix_request() {
+  rmap_program=$1
+  new_ledger fix-request
+  add_changes_review
+  ledger_rmap --actor fake-manager fix request "$item" --head "$head_sha" \
+    --text "Make the fake criterion hold." > /dev/null
+  capture_stage fix-requested
+  ledger_rmap --actor controller item notify "$item" --session "build-$item" \
+    --notice fix-round-start > /dev/null
+  capture_stage fix-request-delivered
+  ledger_rmap --actor "build-$item" fix read "$item" --session "build-$item" > /dev/null
+  capture_stage fix-request-read
 }
 
 capture_verdict_answered() {
@@ -313,3 +333,8 @@ capture_external_status
 capture_sent_back
 capture_verdict_answered
 capture_main_fix
+if [ -n "${FIX_REQUEST_RMAP:-}" ]; then
+  capture_fix_request "$FIX_REQUEST_RMAP"
+else
+  echo "Set FIX_REQUEST_RMAP to an rmap with the fix command to capture the fix request stages." >&2
+fi

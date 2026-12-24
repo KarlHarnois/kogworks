@@ -5,56 +5,68 @@
 (use code-host/pull-request-view pull-request-state)
 (use controller/failure/failure controller-error)
 (use controller/main-branch/main-recovery recovery)
+
+(use controller/merge/check/viewed-build ->viewed-build
+                                         viewed-build)
+
 (use controller/merge/check/merge-target read-merge-target)
 
 (use controller/merge/hold/build-standing build-standing
                                           open-standing)
 
-(use controller/merge/hold/hold-read read-item-containment)
+(use controller/merge/hold/hold-read read-build-containment)
 (use controller/merge/hold/recovery-standing recovery-standing-of)
 (use controller/outage/outage-failure before-change)
-(use controller/rmap/program/rmap-access rmap-access)
+(use controller/session/session-route session-route)
 
 (export other-standings read-build-standing)
 
-(defn other-standings (rmap repo host recovery item merging)
+(defn other-standings (route recovery item merging)
   (-> (iter merging)
       (filter (fn (other) (not= other item)))
-      (map (fn (other)
-             (read-build-standing rmap repo host recovery other)))))
+      (map (fn (other) (read-build-standing route recovery other)))))
 
 (type read-build-standing
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref code-host)
+  (fn ((ref session-route)
        (ref recovery)
        (ref string))
     build-standing))
 
-(defn read-build-standing (rmap repo host recovery item)
-  (match (compare-build rmap repo host recovery item)
+(defn read-build-standing (route recovery item)
+  (match (compare-build route recovery item)
     ((ok standing) standing)
     ((err _) build-standing/unreadable)))
 
 (type compare-build
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref code-host)
+  (fn ((ref session-route)
        (ref recovery)
        (ref string))
     (result build-standing controller-error)))
 
-(defn compare-build (rmap repo host recovery item)
-  (let-try (target (read-merge-target rmap repo item)
-            view (before-change "merge"
-                                (view-pull-request
-                                  host repo item
-                                  (ref (:pull-request target)))))
-    (if (= (:state view) pull-request-state/open)
-      (map-ok (read-item-containment host repo item
-                                     (:commit recovery)
-                                     (ref (:head view)))
-              (fn (found)
-                (open-standing
-                  (recovery-standing-of recovery (ref view) found))))
-      (ok build-standing/not-open))))
+(defn compare-build (route recovery item)
+  (let (host (:code-host route)
+        repo (as-str (:repo route)))
+    (let-try (target (read-merge-target (:rmap route) repo item)
+              view (before-change "merge"
+                                  (view-pull-request
+                                    host repo item
+                                    (ref (:pull-request target)))))
+      (standing-of host repo recovery
+                   (->viewed-build :target target :view view)))))
+
+(type standing-of
+  (fn ((ref code-host)
+       (ref str)
+       (ref recovery)
+       viewed-build)
+    (result build-standing controller-error)))
+
+(defn standing-of (host repo recovery build)
+  (if (= (:state (:view build)) pull-request-state/open)
+    (map-ok (read-build-containment host repo
+                                    (:commit recovery)
+                                    (ref build))
+            (fn (found)
+              (open-standing
+                (recovery-standing-of recovery (ref (:view build)) found))))
+    (ok build-standing/not-open)))

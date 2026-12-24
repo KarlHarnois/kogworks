@@ -12,7 +12,11 @@
                                       item-check merge-turn)
 
 (use controller/merge/check/merge-target-check check-merge-target)
-(use code-host/code-host code-host view-pull-request)
+(use code-host/code-host view-pull-request)
+
+(use controller/merge/check/viewed-build ->viewed-build
+                                         viewed-build)
+
 (use controller/merge/check/merge-target read-merge-target)
 (use controller/merge/merging-build check-merging-build)
 
@@ -30,62 +34,49 @@
 
 (use controller/outage/outage-failure before-change)
 (use controller/merge/merge-stop merge-stop)
-(use controller/rmap/program/rmap-access rmap-access)
+(use controller/session/session-route session-route)
 (use controller/worker/revived revived unrevived)
 
 (export check-merges)
 
 (type check-merges
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref code-host)
+  (fn ((ref hand-back-route)
        (ref (vec listed-item))
        int
        (ref main-guard))
     (result merge-pass merge-stop)))
 
-(defn check-merges (rmap repo route host items stall guard)
-  (let (tally (check-merging-ids rmap repo route host
-                                 (merging-ids items)
-                                 stall guard))
-    (finished-pass
-      (skip-ids items)
-      (ref tally)
-      (refresh-after-merge rmap repo route host items tally guard))))
+(defn check-merges (route items stall guard)
+  (let (tally (check-merging-ids route (merging-ids items) stall guard))
+    (finished-pass (skip-ids items)
+                   (ref tally)
+                   (refresh-after-merge route items tally guard))))
 
 (type refresh-after-merge
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref code-host)
+  (fn ((ref hand-back-route)
        (ref (vec listed-item))
        (ref merge-tally)
        (ref main-guard))
     (vec (revived refresh-outcome))))
 
-(defn refresh-after-merge (rmap repo route host items tally guard)
+(defn refresh-after-merge (route items tally guard)
   (if (or (empty? (:merged tally))
           (not= guard main-guard/clear))
     (vec)
-    (refresh-builds rmap repo route host
+    (refresh-builds route
                     (refresh-candidate-ids items (settled-ids tally)))))
 
 (type check-merging-ids
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref code-host)
+  (fn ((ref hand-back-route)
        (ref (vec string))
        int
        (ref main-guard))
     merge-tally))
 
-(defn check-merging-ids (rmap repo route host ids stall guard)
+(defn check-merging-ids (route ids stall guard)
   (reduce ids (empty-tally)
     (fn (tally item)
-      (let (checked (check-merging-item rmap repo route host
-                                        item
+      (let (checked (check-merging-item route item
                                         (->merge-turn
                                           :budget (:budget tally)
                                           :update-budget (update-budget-of (ref tally))
@@ -102,28 +93,27 @@
     merge-budget/available merge-budget/spent))
 
 (type check-merging-item
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref code-host)
-       (ref string)
-       merge-turn)
+  (fn ((ref hand-back-route) (ref string) merge-turn)
     (revived (result item-check controller-error))))
 
-(defn check-merging-item (rmap repo route host item turn)
-  (match (read-merging-build rmap repo host item)
-    ((ok read)
-     (check-merging-build rmap repo route host item
-                          (ref (first read))
-                          (ref (second read))
-                          turn))
+(defn check-merging-item (route item turn)
+  (match (read-merging-build (:session route) item)
+    ((ok build) (check-merging-build route build turn))
     ((err failure) (unrevived (err failure)))))
 
-(defn read-merging-build (rmap repo host item)
-  (let-try (target (read-merge-target rmap repo item)
+(type read-merging-build
+  (fn ((ref session-route) (ref string))
+    (result viewed-build controller-error)))
+
+(defn read-merging-build (session item)
+  (let-try (target (read-merge-target (:rmap session)
+                                      (as-str (:repo session))
+                                      item)
             _ (check-merge-target item target)
             view (before-change "merge"
-                                (view-pull-request
-                                  host repo item
-                                  (ref (:pull-request target)))))
-    (ok (pair target view))))
+                                (view-pull-request (:code-host session)
+                                                   (as-str (:repo session))
+                                                   item
+                                                   (ref (:pull-request
+                                                          target)))))
+    (ok (->viewed-build :target target :view view))))
