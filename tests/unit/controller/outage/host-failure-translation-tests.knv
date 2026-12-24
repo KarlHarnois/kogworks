@@ -1,0 +1,92 @@
+(use code-host/host-failure host-failure)
+(use controller/failure/action-failure command-effect)
+(use controller/failure/failure controller-error)
+(use controller/failure/merge-error merge-error)
+(use controller/outage/host-outage action-stage)
+
+(use controller/outage/host-failure-translation after-change
+                                                after-change-failure
+                                                before-change)
+
+(use support/factories/failed-commands a-failed-command)
+
+(use support/factories/failures a-host-outage
+                                an-action-failure
+                                an-action-outage)
+
+(defn failed ()
+  (assoc (a-failed-command)
+         :command (str "gh api commits")
+         :code 1
+         :detail (str "HTTP 502")))
+
+(defn outage-at (action stage)
+  (controller-error/outage (assoc (an-action-outage)
+                                  :action (str action)
+                                  :stage stage
+                                  :outage (assoc (a-host-outage)
+                                                 :host-name (str "FakeHost")
+                                                 :item (str "rm-0001")
+                                                 :command (str "gh api commits")
+                                                 :code 1
+                                                 :detail (str "HTTP 502")))))
+
+(defn command-failure-of (action)
+  (controller-error/command-failed (assoc
+                                     (an-action-failure)
+                                     :effect command-effect/no-ledger-change
+                                     :action (str action)
+                                     :item (some (str "rm-0001"))
+                                     :command (str "gh api commits")
+                                     :code 1
+                                     :detail (str "HTTP 502")
+                                     :rmap-error none)))
+
+(type translated-in-a-review
+  (fn (host-failure) controller-error))
+
+(defn translated-in-a-review (failure)
+  (unwrap-err (before-change "review"
+                             (ref (str "rm-0001"))
+                             (failed-with failure))))
+
+(type failed-with
+  (fn (host-failure) (result int host-failure)))
+
+(defn failed-with (failure) (err failure))
+
+(deftest keeps-the-answer-of-the-host
+  (assert (= (before-change "merge"
+                            (ref (str "rm-0001"))
+                            (the (result int host-failure) (ok 7)))
+             (ok 7))))
+
+(deftest a-retryable-failure-is-an-outage-before-the-change
+  (assert (= (translated-in-a-review (host-failure/retryable (str "FakeHost")
+                                                             (failed)))
+             (outage-at "review" action-stage/before-change))))
+
+(deftest a-retryable-failure-is-an-outage-after-the-change
+  (assert (= (after-change "merge"
+                           (ref (str "rm-0001"))
+                           (failed-with (host-failure/retryable (str "FakeHost")
+                                                                (failed))))
+             (err (outage-at "merge" action-stage/after-change))))
+  (assert (= (after-change-failure "merge"
+                                   (ref (str "rm-0001"))
+                                   (host-failure/retryable (str "FakeHost")
+                                                           (failed)))
+             (outage-at "merge" action-stage/after-change))))
+
+(deftest a-lasting-failure-is-a-failed-merge-command-in-every-action
+  (assert (= (translated-in-a-review (host-failure/lasting (failed)))
+             (command-failure-of "merge"))))
+
+(deftest a-failed-fetch-is-a-failed-review-command
+  (assert (= (translated-in-a-review (host-failure/fetch-failed (failed)))
+             (command-failure-of "review"))))
+
+(deftest refused-settings-are-a-merge-error-of-the-item
+  (assert (= (translated-in-a-review (host-failure/settings-refused (str "no slug")))
+             (controller-error/merge-failed (merge-error/settings-refused (str "rm-0001")
+                                                                          (str "no slug"))))))
