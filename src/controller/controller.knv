@@ -1,13 +1,13 @@
 (module
   "Runs the controller loop.")
 
-(use controller/active-count-read read-active-count)
 (use controller/controller-loop run-controller-loop)
 (use controller/controller-pass run-pass)
 (use controller/pass/context/run-context ->run-context)
 
 (use controller/controller-settings ->run-start
-                                    build-controller-settings)
+                                    build-controller-settings
+                                    controller-settings)
 
 (use controller/run/start-retry controller-start
                                 start-controller)
@@ -18,34 +18,31 @@
 (use controller/failure/kept-failure manager-session
                                      send-to-manager)
 
-(use controller/log/item/log-progress empty-progress)
-
-(use controller/log/line/stop-line ->stop-load
-                                   active-reading)
-
+(use controller/log/failure/told-failure ->told-failure)
 (use controller/log/item/item-printer print-failure)
-
-(use controller/run/run-printer print-signal-stop
-                                print-stop)
-
+(use controller/run/run-printer print-stop)
 (use controller/failure/logged-failure logged-failure)
 (use files/file-access canonical-path)
 (use controller/log/remote read-remote)
 
-(use controller/run/run-end outage-waiting-exit-code
-                            roadmap-scope-of run-end)
+(use controller/run/end/run-end failed-run
+                                outage-waiting-exit-code
+                                run-end)
+
+(use controller/run/end/run-stop failed-stop signalled-stop
+                                 unopened-stop)
+
+(use controller/run/end/stop-load-read read-stop-load
+                                       unread-load)
 
 (use controller/run/signal install-stop-handlers
                            restore-stop-handlers)
 
-(use controller/run/stop-signal stop-signal->exit-code)
+(use controller/run/end/stop-signal stop-signal->exit-code)
 (use controller/log/time/clock-time local-time->minute-text)
 (use controller/log/time/local-time local-time)
 
 (export controller-and-exit)
-
-(def unread-load
-  (->stop-load :active active-reading/unread :max-active none))
 
 (defn controller-and-exit (files rmap host repo flags rerun)
   (match (canonical-repo files repo)
@@ -70,9 +67,12 @@
 
 (defn stop-before-start (rmap repo failure rerun)
   (do
-    (print-failure rmap repo none none
-                   (logged-failure/stopped failure))
-    (print-stop none (empty-progress) 1 rerun unread-load)
+    (print-failure rmap repo none
+                   (ref (->told-failure :failure (logged-failure/stopped
+                                                   failure)
+                                        :manager none)))
+    (print-stop none
+                (ref (unopened-stop (clone unread-load) rerun)))
     (exit 1)))
 
 (defn canonical-repo (files repo)
@@ -106,13 +106,19 @@
 
 (defn signal-stop (repo run rerun settings)
   (let (code (stop-signal->exit-code (:signal run)))
-    (print-signal-stop (:remote (:merge settings))
-                       (:signal run)
-                       (:progress run)
-                       (:counted-failures run)
-                       rerun
-                       (stop-load (:rmap settings) repo (:roadmap run)))
+    (print-stop (:remote (:merge settings))
+                (ref (signalled-stop
+                       run
+                       (read-stop-load (:rmap settings) repo (:roadmap run))
+                       rerun)))
     (exit code)))
+
+(type fail-stop
+  (fn ((ref str)
+       (ref failed-run)
+       (ref string)
+       (ref controller-settings))
+    unit))
 
 (defn fail-stop (repo failed rerun settings)
   (let (report (:report failed))
@@ -122,18 +128,13 @@
     (print-failure (:rmap settings)
                    repo
                    (:remote (:merge settings))
-                   (manager-session (:manager report))
-                   (logged-failure/stopped (clone (:error report))))
+                   (ref (->told-failure :failure (logged-failure/stopped
+                                                   (clone (:error report)))
+                                        :manager (manager-session (:manager
+                                                                    report)))))
     (print-stop (:remote (:merge settings))
-                (:progress failed)
-                (inc (:counted-failures failed))
-                rerun
-                (stop-load (:rmap settings) repo (:roadmap failed)))
+                (ref (failed-stop
+                       failed
+                       (read-stop-load (:rmap settings) repo (:roadmap failed))
+                       rerun)))
     (exit 1)))
-
-(defn stop-load (rmap repo roadmap)
-  (match (roadmap-scope-of roadmap)
-    (none (clone unread-load))
-    ((some scope)
-     (->stop-load :active (read-active-count rmap repo (:roadmap scope))
-                  :max-active (:max-active scope)))))
