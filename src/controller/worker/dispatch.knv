@@ -1,6 +1,16 @@
 (module
   "Claims a ready build item and starts its worker session.")
 
+(use controller/worker/worker-start ->assigned-worker
+                                    assigned-worker
+                                    start-command
+                                    worker-prompt)
+
+(use factory/governed-repo governed-repo)
+(use rmap/program/rmap-access rmap-access run-rmap)
+(use controller/rmap/ready-item ready-item)
+(use files/file-access file-access)
+
 (use controller/failure/action-failure ->action-failure
                                        ->session-start-failure
                                        command-effect
@@ -11,67 +21,91 @@
 
 (use process/process execute)
 (use process/outcome outcome-code successful?)
-(use rmap/program/rmap-access run-rmap)
-
-(use controller/worker/worker-start start-command
-                                    worker-prompt)
 
 (use controller/session/session abandon-command
                                 failed-start-detail)
 
 (use controller/session/name/session-name worker-session-name)
-(use rmap/program/rmap-command ->rmap-command)
+(use rmap/program/rmap-command ->rmap-command rmap-command)
 
 (export dispatch)
 
-(defn dispatch (files rmap host repo config item)
+(type dispatch
+  (fn ((ref file-access)
+       (ref rmap-access)
+       (ref governed-repo)
+       (ref ready-item))
+    (result string controller-error)))
+
+(defn dispatch (files rmap governed item)
+  (let (worker (ref (new-worker item)))
+    (let-try (prompt (worker-prompt files governed worker))
+      (claim-and-start rmap governed worker prompt))))
+
+(type new-worker
+  (fn ((ref ready-item)) assigned-worker))
+
+(defn new-worker (item)
   (let (session (worker-session-name (:kind item) (:id item)))
-    (let (branch (clone session))
-      (let-try (prompt (worker-prompt files host repo config
-                                      item session branch))
-        (claim-and-start rmap repo config item session
-                         branch prompt)))))
+    (->assigned-worker :item (clone item)
+                       :session (clone session)
+                       :branch session)))
 
-(defn claim-and-start (rmap repo config item session branch prompt)
-  (let (claim (claim-command item session branch))
-    (match (run-rmap rmap repo (ref claim))
-      ((ok _)
-       (start-session rmap repo config item session prompt))
-      ((err failure)
-       (err (claim-failed (str "dispatch")
-                          (clone (:id item))
-                          (ref failure)))))))
+(type claim-and-start
+  (fn ((ref rmap-access)
+       (ref governed-repo)
+       (ref assigned-worker)
+       string)
+    (result string controller-error)))
 
-(defn claim-command (item session branch)
+(defn claim-and-start (rmap governed worker prompt)
+  (match (run-rmap rmap
+                   (as-str (:path governed))
+                   (ref (claim-command worker)))
+    ((ok _) (start-session rmap governed worker prompt))
+    ((err failure)
+     (err (claim-failed (str "dispatch")
+                        (clone (:id (:item worker)))
+                        (ref failure))))))
+
+(type claim-command
+  (fn ((ref assigned-worker)) rmap-command))
+
+(defn claim-command (worker)
   (->rmap-command :args (vec (str "item")
                              (str "claim")
-                             (clone (:id item))
+                             (clone (:id (:item worker)))
                              (str "--session")
-                             (clone session)
+                             (clone (:session worker))
                              (str "--branch")
-                             (clone branch))))
+                             (clone (:branch worker)))))
 
-(defn start-session (rmap repo config item session prompt)
-  (let-try (start (start-command repo config session session none prompt))
-    (let (outcome (execute repo start))
+(type start-session
+  (fn ((ref rmap-access)
+       (ref governed-repo)
+       (ref assigned-worker)
+       string)
+    (result string controller-error)))
+
+(defn start-session (rmap governed worker prompt)
+  (let-try (start (start-command governed worker none prompt))
+    (let (repo (as-str (:path governed))
+          outcome (execute repo (ref start)))
       (if (successful? outcome)
-        (ok (clone session))
-        (abandon-and-fail rmap repo
-                          (clone (:id item))
-                          session start outcome)))))
+        (ok (clone (:session worker)))
+        (let (abandoned (run-rmap rmap repo
+                                  (ref (abandon-command (:session worker)))))
+          (err (failed-start worker start outcome abandoned)))))))
 
-(defn abandon-and-fail (rmap repo item session start outcome)
-  (let (abandon (abandon-command session))
-    (let (ended (run-rmap rmap repo (ref abandon)))
-      (err (controller-error/start-failed
-             (->session-start-failure
-               :failure (->action-failure
-                          :effect command-effect/no-ledger-change
-                          :action (str "dispatch")
-                          :item (some (clone item))
-                          :command (clone (:label start))
-                          :code (outcome-code outcome)
-                          :detail (failed-start-detail outcome ended)
-                          :rmap-error none)
-               :session (clone session)
-               :cleanup session-cleanup/abandoned))))))
+(defn failed-start (worker start outcome abandoned)
+  (controller-error/start-failed
+    (->session-start-failure
+      :failure (->action-failure :effect command-effect/no-ledger-change
+                                 :action (str "dispatch")
+                                 :item (some (clone (:id (:item worker))))
+                                 :command (clone (:label start))
+                                 :code (outcome-code outcome)
+                                 :detail (failed-start-detail outcome abandoned)
+                                 :rmap-error none)
+      :session (clone (:session worker))
+      :cleanup session-cleanup/abandoned)))
