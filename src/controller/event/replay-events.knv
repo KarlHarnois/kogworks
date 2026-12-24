@@ -1,23 +1,20 @@
 (module
   "Builds the timed events that replay the active items at controller start, reading each logged active item once.")
 
-(use controller/event/entry-item-event document-or-failed-event
-                                       failed-item-event)
-
+(use controller/event/entry-item-event shown-or-failed-event)
 (use controller/event/event-hand-back entry-log-item)
 (use controller/event/log/event-entry event-entry)
 (use controller/event/item-events shown-item-event)
-(use json json)
 
 (use controller/event/item-event ->timed-event item-event
                                  timed-event)
 
-(use controller/log/item/log-item-document log-item-of-document)
-(use controller/log/item/log-item log-item)
+(use controller/log/item/shown-item shown-item)
 (use controller/item/item-read-error item-read-error)
 
 (use controller/event/event-reads event-clock-text
-                                  event-reads shown)
+                                  event-reads
+                                  read-shown-item)
 
 (use controller/item/show-request show-request)
 
@@ -25,7 +22,7 @@
 
 (defstruct item-read
   :item string
-  :document (result json item-read-error))
+  :shown (result shown-item item-read-error))
 
 (type replay-events
   (fn ((ref event-reads)
@@ -34,12 +31,12 @@
     (vec timed-event)))
 
 (defn replay-events (reads items entries)
-  (let (documents (read-items reads items))
+  (let (item-reads (read-items reads items))
     (collect (map entries
                (fn (entry)
                  (->timed-event
                    :time (event-clock-text reads (:time entry))
-                   :event (replayed-event reads documents entries entry)))))))
+                   :event (replayed-event reads item-reads entries entry)))))))
 
 (type read-items
   (fn ((ref event-reads) (ref (vec string)))
@@ -48,9 +45,10 @@
 (defn read-items (reads items)
   (collect (map items
              (fn (item)
-               (->item-read
-                 :item (str item)
-                 :document (shown reads (show-request/item (str item))))))))
+               (->item-read :item (str item)
+                            :shown (read-shown-item reads
+                                                    item
+                                                    (show-request/item (str item))))))))
 
 (type replayed-event
   (fn ((ref event-reads)
@@ -59,9 +57,9 @@
        (ref event-entry))
     item-event))
 
-(defn replayed-event (reads documents entries entry)
+(defn replayed-event (reads item-reads entries entry)
   (let (item (:item (:item-change entry)))
-    (match (find documents
+    (match (find item-reads
              (fn (read) (= (:item read) item)))
       ((some read) (read-item-event read entries entry))
       (none (shown-item-event reads item entry)))))
@@ -73,24 +71,17 @@
     item-event))
 
 (defn read-item-event (read entries entry)
-  (match (:document read)
-    ((ok document)
-     (document-or-failed-event
-       (:item read)
-       entry
-       (listed-document-item (:item read) entries entry document)
-       document))
-    ((err failure)
-     (failed-item-event (:item read) entry (clone failure)))))
+  (shown-or-failed-event (:item read)
+                         entry
+                         (map-ok (clone (:shown read))
+                           (fn (shown)
+                             (with-entry-hand-back shown entries entry)))))
 
-(type listed-document-item
-  (fn ((ref string)
-       (ref (vec event-entry))
-       (ref event-entry)
-       (ref json))
-    (result log-item item-read-error)))
+(type with-entry-hand-back
+  (fn (shown-item (ref (vec event-entry))
+                  (ref event-entry))
+    shown-item))
 
-(defn listed-document-item (item entries entry document)
-  (map-ok (log-item-of-document item document)
-    (fn (found)
-      (entry-log-item (ref found) entries entry))))
+(defn with-entry-hand-back (shown entries entry)
+  (let (log-item (entry-log-item (ref (:log-item shown)) entries entry))
+    (assoc shown :log-item log-item)))
