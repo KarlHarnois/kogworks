@@ -1,8 +1,9 @@
 (module
-  "Fails on an import cycle in src/.")
+  "Fails on an import cycle in src/ and on an import of a controller module from outside the controller.")
 
 (use files/knave-files knave-files-under)
 (use imports/collection appended)
+(use imports/controller-import controller-imports)
 (use imports/import-cycle import-cycle import-cycles)
 
 (use imports/module-import module-import
@@ -16,27 +17,35 @@
   :name string
   :text string)
 
+(defstruct import-faults
+  :cycles (vec import-cycle)
+  :controller-imports (vec module-import))
+
 (defenum check-error
   (unreadable string string)
   (unreadable-tree string string))
 
 (deftask check-imports ()
-  "Fails on an import cycle in src/."
-  (match (find-cycles)
-    ((ok cycles) (report (ref cycles)))
+  "Fails on an import cycle in src/ and on an import of a controller module from outside the controller."
+  (match (find-faults)
+    ((ok faults) (report (ref faults)))
     ((err failure)
      (eprintln (check-error->message failure))
      (exit 1))))
 
-(type find-cycles
-  (fn ()
-    (result (vec import-cycle) check-error)))
+(type find-faults
+  (fn () (result import-faults check-error)))
 
-(defn find-cycles ()
+(defn find-faults ()
   (let-try (paths (source-paths)
             sources (read-sources paths))
-    (ok (import-cycles (module-names (ref sources))
-                       (all-imports (ref sources))))))
+    (ok (faults-of (ref sources)))))
+
+(defn faults-of (sources)
+  (let (imports (all-imports sources))
+    (->import-faults :cycles (import-cycles (module-names sources)
+                                            (ref imports))
+                     :controller-imports (controller-imports (ref imports)))))
 
 (defn check-error->message (failure)
   (match failure
@@ -105,18 +114,37 @@
     (fn (cause)
       (check-error/unreadable (str path) (str cause)))))
 
-(defn report (cycles)
-  (if (empty? cycles)
+(defn report (faults)
+  (if (fault-free? faults)
     (println "No module in " source-directory
-             " imports itself through a cycle.")
-    (fail-with cycles)))
+             " imports itself through a cycle, and only main imports the controller from outside it.")
+    (fail-with faults)))
+
+(defn fault-free? (faults)
+  (and (empty? (:cycles faults))
+       (empty? (:controller-imports faults))))
 
 (type fail-with
-  (fn ((ref (vec import-cycle))) unit))
+  (fn ((ref import-faults)) unit))
 
-(defn fail-with (cycles)
-  (eprintln "These modules import one another in a cycle:")
+(defn fail-with (faults)
+  (print-cycles (ref (:cycles faults)))
+  (print-controller-imports (ref (:controller-imports faults)))
+  (exit 1))
+
+(defn print-cycles (cycles)
+  (when (not (empty? cycles))
+    (eprintln "These modules import one another in a cycle:"))
   (for-each (iter cycles)
     (fn (cycle)
-      (eprintln "  " (join (:modules cycle) ", "))))
-  (exit 1))
+      (eprintln "  " (join (:modules cycle) ", ")))))
+
+(defn print-controller-imports (imports)
+  (when (not (empty? imports))
+    (eprintln "These modules import the controller from outside it. Move what they share out of src/controller:"))
+  (for-each (iter imports)
+    (fn (import)
+      (eprintln "  "
+                (:importer import)
+                " imports "
+                (:imported import)))))

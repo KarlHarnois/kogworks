@@ -1,0 +1,96 @@
+(use support/factories/file-accesses a-file-access)
+(use support/factories/commands a-command)
+(use factory/factory-config merge-method)
+(use factory-json/factory read-factory)
+
+(use runner/runner command-for message-command runner
+                   runner-program runner-request)
+
+(use json/fields field-error)
+
+(use factory-json/factory-error factory-error
+                                factory-error->message)
+
+(use support/fixtures/controller-fixture prepare-repo
+                                         reset-dir
+                                         write-text)
+
+(deftest read-factory-reads-the-manager-roadmap-and-roles
+  (let (root (str "target/knave/controller-tests/factory-read"))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (match (read-factory (a-file-access)
+                         (as-str (str root "/repo")))
+      ((ok config)
+       (assert (= (:manager config) (str "fake-manager")))
+       (assert (= (:roadmap config) (str "fake-roadmap")))
+       (assert (= (:merge config) merge-method/gh-direct))
+       (assert (= (:runner config) runner/ringleader))
+       (assert (= (:agent (:worker config))
+                  (str "fake-agent")))
+       (assert (= (:brief (:worker config))
+                  (str ".kogworks/briefs/worker.md")))
+       (assert (= (:agent (:reviewer config))
+                  (str "fake-reviewer-agent")))
+       (assert (= (:brief (:reviewer config))
+                  (str ".kogworks/briefs/reviewer.md"))))
+      ((err _) (assert false)))))
+
+(deftest read-factory-reports-a-missing-factory
+  (let (root (str "target/knave/controller-tests/factory-missing"))
+    (unwrap-ok (reset-dir (as-str root)))
+    (match (read-factory (a-file-access)
+                         (as-str (str root "/repo")))
+      ((err (missing-factory path))
+       (assert (contains? path "factory.json")))
+      (_ (assert false)))))
+
+(deftest read-factory-reports-malformed-json
+  (let (root (str "target/knave/controller-tests/factory-malformed"))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-text (as-str (str root "/repo/.kogworks/factory.json"))
+                           (as-str (str "{"))))
+    (match (read-factory (a-file-access)
+                         (as-str (str root "/repo")))
+      ((err (malformed-factory path reason))
+       (assert (contains? path "factory.json"))
+       (assert (contains? reason "unexpected end")))
+      (_ (assert false)))))
+
+(deftest names-a-non-number-factory-field
+  (assert (= (factory-error->message (factory-error/field (field-error/non-number-field
+                                                            (str "worker.weight"))))
+             (str "the factory field `worker.weight` is not a number"))))
+
+(deftest runner-commands-come-from-the-factory-runner
+  (let (root (str "target/knave/controller-tests/factory-runner-commands"))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (let (config (unwrap-ok (read-factory (a-file-access)
+                                          (as-str (str root "/repo")))))
+      (assert (= (command-for (:runner config) runner-request/list-agents)
+                 (ok (assoc (a-command)
+                            :program (str "ringleader")
+                            :args (vec (str "agent")
+                                       (str "list")
+                                       (str "--json"))
+                            :label (str "ringleader agent list --json")))))
+      (assert (= (message-command (:runner config) (:manager config))
+                 (str "ringleader send fake-manager")))
+      (assert (= (runner-program (:runner config))
+                 (str "ringleader"))))))
+
+(deftest a-missing-runner-message-names-the-runner-and-synth
+  (let (message (factory-error->message factory-error/missing-runner))
+    (assert (contains? message "runner"))
+    (assert (contains? message "kog synth"))))
+
+(deftest an-unsupported-runner-message-names-the-known-runners
+  (assert (= (factory-error->message (factory-error/unsupported-runner (str "docker")))
+             (str "the factory runner `docker` is not supported; "
+                  "the known runners are `ringleader`; "
+                  "run `kog synth .kogworks`"))))
+
+(deftest names-the-unsupported-merge-method-and-gh-direct
+  (let (message (factory-error->message (factory-error/unsupported-merge-method
+                                          (str "gh-auto"))))
+    (assert (contains? message "`gh-auto`"))
+    (assert (contains? message "`:merge gh-direct`"))))
