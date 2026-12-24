@@ -1,0 +1,135 @@
+(module
+  "Renders the brief and the start command of a reviewer session that rmap already holds, with the role of the review kind that rmap records for it.")
+
+(use controller/review/reviewer/prompt-source-read read-review-scope
+                                                   read-reviewer-prompt)
+
+(use controller/review/reviewer/assigned-review ->assigned-review
+                                                assigned-review)
+
+(use controller/review/reviewer/reviewer-start-command reviewer-start-command)
+
+(use controller/review/reviewer/reviewer-seat restart-seat
+                                              review-seat)
+
+(use controller/design-review/design-findings review-findings)
+(use controller/design-review/design-review-records parse-pull-request-reviews)
+(use controller/design-review/finding-record review-records-error->message)
+(use controller/review/review-mode review-mode)
+(use controller/review/reviewer/live-reviewer live-reviewer)
+(use controller/failure/failure controller-error)
+
+(use controller/item/detail/item-detail item-detail
+                                        item-detail-of
+                                        session-review-kind)
+
+(use json json)
+(use controller/item/item-document ->item-read)
+(use controller/item/item-show read-claimed-item)
+(use controller/process/command command)
+(use controller/review/gate/checkout-read restart-checkout)
+(use controller/review/gate/pull-request-read read-pull-request)
+(use controller/review/gate/review-checkout review-checkout)
+(use files/file-access file-access)
+(use controller/rmap/program/rmap-access rmap-access)
+(use code-host/code-host code-host)
+
+(export live-reviewer-prompt reviewer-start)
+
+(defstruct reviewer-restart
+  :detail item-detail
+  :seat review-seat
+  :reviews (vec review-findings))
+
+(defstruct reviewer-launch
+  :review assigned-review
+  :prompt string)
+
+(type reviewer-start
+  (fn ((ref file-access)
+       (ref rmap-access)
+       (ref code-host)
+       (ref live-reviewer))
+    (result command controller-error)))
+
+(defn reviewer-start (files rmap host reviewer)
+  (let-try (launch (reviewer-launch files rmap host reviewer))
+    (reviewer-start-command (as-str (:path (:governed reviewer)))
+                            (:runner (:config (:governed reviewer)))
+                            (:review launch)
+                            (:prompt launch))))
+
+(type live-reviewer-prompt
+  (fn ((ref file-access)
+       (ref rmap-access)
+       (ref code-host)
+       (ref live-reviewer))
+    (result string controller-error)))
+
+(defn live-reviewer-prompt (files rmap host reviewer)
+  (map-ok (reviewer-launch files rmap host reviewer)
+    (fn (launch) (clone (:prompt launch)))))
+
+(type reviewer-launch
+  (fn ((ref file-access)
+       (ref rmap-access)
+       (ref code-host)
+       (ref live-reviewer))
+    (result reviewer-launch controller-error)))
+
+(defn reviewer-launch (files rmap host reviewer)
+  (let (governed (:governed reviewer)
+        repo (as-str (:path governed))
+        item (:item (:name reviewer)))
+    (let-try (restart (read-claimed-item
+                        rmap repo
+                        (ref (->item-read :action (clone (:action reviewer))
+                                          :item (clone item)))
+                        (fn (document branch)
+                          (restart-of reviewer document branch)))
+              read (read-pull-request rmap host repo item)
+              checkout (restart-checkout host repo
+                                         (ref read)
+                                         (ref (:detail restart)))
+              review (ok (restarted-review reviewer (ref restart) checkout))
+              scope (read-review-scope rmap repo
+                                       (ref review)
+                                       (ref (:reviews restart)))
+              prompt (read-reviewer-prompt files governed (ref review) scope))
+      (ok (->reviewer-launch :review review :prompt prompt)))))
+
+(type restarted-review
+  (fn ((ref live-reviewer) (ref reviewer-restart) review-checkout)
+    assigned-review))
+
+(defn restarted-review (reviewer restart checkout)
+  (->assigned-review :item (clone (:item (:name reviewer)))
+                     :session (clone (:session reviewer))
+                     :seat (clone (:seat restart))
+                     :detail (clone (:detail restart))
+                     :checkout checkout))
+
+(type restart-of
+  (fn ((ref live-reviewer) (ref json) string)
+    (result reviewer-restart string)))
+
+(defn restart-of (reviewer document branch)
+  (let-try (detail (item-detail-of document branch)
+            kind (recorded-kind (ref detail)
+                                (ref (:session reviewer))))
+    (let (seat (restart-seat (:config (:governed reviewer)) kind))
+      (let-try (reviews (seat-reviews (:review-mode seat) document))
+        (ok (->reviewer-restart :detail detail
+                                :seat seat
+                                :reviews reviews))))))
+
+(defn recorded-kind (detail session)
+  (ok-or (session-review-kind detail session)
+         (str "`pull_request.review_sessions` holds no review kind for "
+              session)))
+
+(defn seat-reviews (mode document)
+  (match mode
+    (review-mode/design (map-err (parse-pull-request-reviews document)
+                                 review-records-error->message))
+    (_ (ok (vec)))))

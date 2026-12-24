@@ -1,0 +1,147 @@
+(module
+  "Finds the review gate that the pull request of a build in review asks for, that its worker is owed the fix prompt, or that its conflict needs resolving because main does not hold it.")
+
+(use code-host/code-host code-host)
+(use code-host/pull-request-view base-sync)
+(use controller/failure/failure controller-error)
+(use controller/item/notice-kind notice-kind)
+(use controller/main-branch/main-guard main-guard)
+(use controller/merge/hold/hold-read read-merge-hold)
+
+(use controller/merge/hold/merge-hold holds-conflict?
+                                      merge-hold)
+
+(use controller/review/gate/checkout-read merged-checkout)
+
+(use controller/review/gate/gated-review ->gated-review
+                                         closed-notice
+                                         gated-review
+                                         review-gate)
+
+(use controller/merge/check/viewed-build viewed-build)
+(use controller/review/gate/pull-request-read read-pull-request)
+(use controller/review/gate/review-failure review-failure)
+(use controller/review/gate/unprompted-fix owes-fix-prompt?)
+(use controller/rmap/program/rmap-access rmap-access)
+
+(use controller/review/gate/review-path pull-request-state->review-path
+                                        review-path)
+
+(export gate-step read-gate-step read-gated-pull-request)
+
+(defenum gate-step
+  (found gated-review)
+  (return-to-fixing viewed-build)
+  (resolve-conflict viewed-build))
+
+(type read-gated-pull-request
+  (fn ((ref rmap-access)
+       (ref code-host)
+       (ref str)
+       (ref string))
+    (result viewed-build controller-error)))
+
+(defn read-gated-pull-request (rmap host repo item)
+  (map-err (read-pull-request rmap host repo item)
+           review-failure))
+
+(type read-gate-step
+  (fn ((ref rmap-access)
+       (ref code-host)
+       (ref str)
+       (ref main-guard)
+       (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn read-gate-step (rmap host repo guard build)
+  (map-err (step-in-state rmap host repo guard build)
+           review-failure))
+
+(type step-in-state
+  (fn ((ref rmap-access)
+       (ref code-host)
+       (ref str)
+       (ref main-guard)
+       (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn step-in-state (rmap host repo guard build)
+  (match (pull-request-state->review-path (:state (:view build)))
+    (review-path/merged-head (merged-step host repo build))
+    (review-path/closed (ok (found-step build (closed-gate build))))
+    (review-path/build-branch (step-on-branch rmap host repo guard build))))
+
+(type merged-step
+  (fn ((ref code-host)
+       (ref str)
+       (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn merged-step (host repo build)
+  (map-ok (merged-checkout host repo (ref (:target build)))
+    (fn (checkout)
+      (found-step build (review-gate/merged checkout)))))
+
+(type closed-gate
+  (fn ((ref viewed-build)) review-gate))
+
+(defn closed-gate (build)
+  (review-gate/closed (if (contains? (:notice-kinds (:target build))
+                                     notice-kind/pr-closed)
+                        closed-notice/sent
+                        closed-notice/due)))
+
+(type step-on-branch
+  (fn ((ref rmap-access)
+       (ref code-host)
+       (ref str)
+       (ref main-guard)
+       (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn step-on-branch (rmap host repo guard build)
+  (let-try (owed (owes-fix-prompt? rmap repo (:id (:target build))))
+    (if owed
+      (ok (gate-step/return-to-fixing (clone build)))
+      (step-on-base host repo guard build))))
+
+(type step-on-base
+  (fn ((ref code-host)
+       (ref str)
+       (ref main-guard)
+       (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn step-on-base (host repo guard build)
+  (match (:base-sync (:view build))
+    (conflicting (step-on-conflict host repo guard build))
+    (unknown (ok (found-step build review-gate/pending)))
+    (current (ok (found-step build review-gate/open)))
+    (behind (ok (found-step build review-gate/open)))))
+
+(type step-on-conflict
+  (fn ((ref code-host)
+       (ref str)
+       (ref main-guard)
+       (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn step-on-conflict (host repo guard build)
+  (map-ok (read-merge-hold host repo guard build)
+    (fn (hold)
+      (step-under-hold (ref hold) build))))
+
+(type step-under-hold
+  (fn ((ref merge-hold) (ref viewed-build))
+    gate-step))
+
+(defn step-under-hold (hold build)
+  (if (holds-conflict? hold)
+    (found-step build review-gate/pending)
+    (gate-step/resolve-conflict (clone build))))
+
+(type found-step
+  (fn ((ref viewed-build) review-gate) gate-step))
+
+(defn found-step (build gate)
+  (gate-step/found (->gated-review :gate gate :target (clone (:target build)))))

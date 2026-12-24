@@ -1,149 +1,60 @@
 (module
-  "Reads a build's pull request state before a review starts: a merged one opens on its merged head, a closed one goes to the manager, an open one whose worker still owes its fix prompt goes back to fixing, and a conflicting one goes back to its worker unless main holds it.")
+  "Opens the review gate of a build before a review starts: a merged pull request opens on its merged head, a closed one goes to the manager, an open one whose worker is owed its fix prompt goes back to fixing, and a conflicting one goes back to its worker unless main holds it.")
 
 (use controller/failure/failure controller-error)
-
-(use controller/outage/outage-failure before-change
-                                      with-outage-action)
-
-(use controller/item/notice-kind notice-kind)
-(use controller/main-branch/main-guard main-guard)
-
-(use code-host/pull-request-view base-sync
-                                 pull-request-view)
-
+(use controller/review/gate/review-failure review-failure)
 (use controller/worker/hand-back-route hand-back-route)
-(use controller/merge/merge-outcome conflict-resolution)
+(use controller/merge/check/merge-conflict resolve-conflict)
+(use controller/review/gate/gate-step gate-step)
 
-(use code-host/code-host code-host
-                         fetch-merged-pull-request)
+(use controller/review/gate/gated-review ->gated-review
+                                         gated-review
+                                         review-gate)
 
-(use controller/merge/check/merge-target-record merge-target)
-(use controller/review/gate/held-conflict resolve-unless-held)
-(use controller/review/gate/pull-request-read read-pull-request)
-
-(use controller/review/gate/review-path pull-request-state->review-path
-                                        review-path)
-
-(use controller/review/gate/review-checkout review-checkout)
-
-(use controller/review/gate/unprompted-fix owes-fix-prompt?
-                                           return-to-fixing)
-
-(use controller/rmap/program/rmap-access rmap-access)
+(use controller/merge/check/viewed-build viewed-build)
+(use controller/review/gate/unprompted-fix return-to-fixing)
 
 (use controller/worker/revived revived revived-map
                                unrevived)
 
-(export ->gated-review check-review-gate closed-notice
-        gated-review review-gate)
+(export open-review-gate)
 
-(defstruct gated-review
-  :gate review-gate
-  :target merge-target)
-
-(defenum review-gate
-  open
-  (merged review-checkout)
-  (closed closed-notice)
-  unprompted
-  (conflicted conflict-resolution)
-  pending)
-
-(defenum closed-notice
-  due
-  sent)
-
-(type check-review-gate
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref code-host)
-       (ref main-guard)
-       (ref string))
+(type open-review-gate
+  (fn ((ref hand-back-route) gate-step)
     (revived (result gated-review controller-error))))
 
-(defn check-review-gate (rmap repo route host guard item)
-  (revived-map (read-review-gate rmap repo route host guard item)
-    (fn (gated) (map-err gated review-failure))))
+(defn open-review-gate (route step)
+  (match step
+    ((found gated) (unrevived (ok gated)))
+    ((return-to-fixing build)
+     (unrevived (map-err (return-before-review route (ref build))
+                         review-failure)))
+    ((resolve-conflict build)
+     (revived-map (resolve-before-review route (ref build))
+       (fn (gated) (map-err gated review-failure))))))
 
-(defn review-failure (failure)
-  (match failure
-    ((command-failed found)
-     (controller-error/command-failed (assoc found :action (str "review"))))
-    (other (with-outage-action "review" other))))
+(type return-before-review
+  (fn ((ref hand-back-route) (ref viewed-build))
+    (result gated-review controller-error)))
 
-(type read-review-gate
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref code-host)
-       (ref main-guard)
-       (ref string))
+(defn return-before-review (route build)
+  (let (session (:session route)
+        target (:target build))
+    (map-ok (return-to-fixing (:rmap session)
+                              (as-str (:repo session))
+                              (:id target))
+            (fn (_)
+              (->gated-review :gate review-gate/unprompted
+                              :target (clone target))))))
+
+(type resolve-before-review
+  (fn ((ref hand-back-route) (ref viewed-build))
     (revived (result gated-review controller-error))))
 
-(defn read-review-gate (rmap repo route host guard item)
-  (match (read-pull-request rmap host repo item)
-    ((ok read)
-     (gated-in-state rmap repo route host guard item read))
-    ((err failure) (unrevived (err failure)))))
-
-(defn gated-in-state (rmap repo route host guard item read)
-  (revived-map
-    (gate-for-state rmap repo route host guard item
-                    (ref (:target read))
-                    (ref (:view read)))
-    (fn (gate)
-      (map-ok gate
-        (fn (found)
-          (->gated-review :gate found :target (clone (:target read))))))))
-
-(type gate-for-state
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref code-host)
-       (ref main-guard)
-       (ref string)
-       (ref merge-target)
-       (ref pull-request-view))
-    (revived (result review-gate controller-error))))
-
-(defn gate-for-state (rmap repo route host guard item target view)
-  (match (pull-request-state->review-path (:state view))
-    (review-path/merged-head
-      (unrevived (map-ok (before-change "review"
-                                        (fetch-merged-pull-request
-                                          host repo item
-                                          (ref (:pull-request target))))
-                         (fn (checkout) (review-gate/merged checkout)))))
-    (review-path/closed (unrevived (ok (closed-gate target))))
-    (review-path/build-branch
-      (branch-gate rmap repo route host guard item target view))))
-
-(defn branch-gate (rmap repo route host guard item target view)
-  (match (owes-fix-prompt? rmap repo item)
-    ((err failure) (unrevived (err failure)))
-    ((ok true)
-     (unrevived (map-ok (return-to-fixing rmap repo item)
-                  (fn (_) review-gate/unprompted))))
-    ((ok false) (open-gate repo route host guard target view))))
-
-(defn closed-gate (target)
-  (review-gate/closed
-    (if (contains? (:notice-kinds target) notice-kind/pr-closed)
-      closed-notice/sent closed-notice/due)))
-
-(defn open-gate (repo route host guard target view)
-  (match (:base-sync view)
-    (conflicting (revived-map
-                   (resolve-unless-held repo route host guard target view)
-                   (fn (resolved) (map-ok resolved conflict-gate))))
-    (unknown (unrevived (ok review-gate/pending)))
-    (current (unrevived (ok review-gate/open)))
-    (behind (unrevived (ok review-gate/open)))))
-
-(defn conflict-gate (resolution)
-  (match resolution
-    ((some resolved) (review-gate/conflicted resolved))
-    (none review-gate/pending)))
+(defn resolve-before-review (route build)
+  (revived-map (resolve-conflict route build)
+    (fn (resolved)
+      (map-ok resolved
+        (fn (resolution)
+          (->gated-review :gate (review-gate/conflicted resolution)
+                          :target (clone (:target build))))))))

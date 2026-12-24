@@ -9,19 +9,24 @@
 (use controller/failure/failure controller-error)
 (use controller/item/detail/item-detail item-detail)
 (use controller/process execute)
-(use controller/process/outcome outcome-code successful?)
+(use controller/process/command command)
+
+(use controller/process/outcome outcome outcome-code
+                                successful?)
+
+(use controller/rmap/program/rmap-failure rmap-failure)
 
 (use controller/rmap/program/rmap-access rmap-access
                                          run-rmap)
 
 (use controller/review/review-mode review-mode->text)
-(use controller/review/reviewer/reviewer-seat review-seat)
+(use controller/review/reviewer/assigned-review assigned-review)
 (use controller/review/reviewer/reviewer-start-command reviewer-start-command)
 
 (use controller/session/session abandon-command
                                 failed-start-detail)
 
-(use controller/runner/runner runner)
+(use factory/governed-repo governed-repo)
 
 (export launch-reviewer started-review)
 
@@ -31,47 +36,50 @@
 
 (type launch-reviewer
   (fn ((ref rmap-access)
-       (ref str)
-       runner
-       (ref string)
-       (ref review-seat)
-       item-detail
-       (ref string)
-       (ref string)
+       (ref governed-repo)
+       (ref assigned-review)
        (ref string))
     (result started-review controller-error)))
 
-(defn launch-reviewer (rmap repo runner item seat detail branch session prompt)
-  (let-try (start (reviewer-start-command repo runner
-                                          (:role seat)
-                                          session
-                                          (clone branch)
-                                          prompt))
-    (let (outcome (execute repo start))
-      (if (successful? outcome)
-        (reviewer-started session detail)
-        (abandon-and-fail rmap repo item seat session start outcome)))))
+(defn launch-reviewer (rmap governed review prompt)
+  (let (repo (as-str (:path governed)))
+    (let-try (start (reviewer-start-command repo
+                                            (:runner (:config governed))
+                                            review prompt))
+      (let (outcome (execute repo start))
+        (if (successful? outcome)
+          (ok (reviewer-started review))
+          (err (start-failure review start outcome
+                              (abandon-session rmap repo
+                                               (:session review)))))))))
 
-(defn reviewer-started (session detail)
-  (ok (->started-review :session (clone session)
-                        :detail (clone detail))))
+(type reviewer-started
+  (fn ((ref assigned-review)) started-review))
 
-(defn abandon-and-fail (rmap repo item seat session start outcome)
-  (let (abandon (abandon-command session))
-    (let (ended (run-rmap rmap repo (ref abandon)))
-      (err (start-failure (:review-mode seat)
-                          item session start outcome
-                          ended)))))
+(defn reviewer-started (review)
+  (->started-review :session (clone (:session review))
+                    :detail (clone (:detail review))))
 
-(defn start-failure (mode item session start outcome ended)
+(defn abandon-session (rmap repo session)
+  (run-rmap rmap repo (ref (abandon-command session))))
+
+(type start-failure
+  (fn ((ref assigned-review)
+       (ref command)
+       (ref outcome)
+       (result string rmap-failure))
+    controller-error))
+
+(defn start-failure (review start outcome ended)
   (controller-error/start-failed
     (->session-start-failure
       :failure (->action-failure :effect command-effect/no-ledger-change
-                                 :action (review-mode->text mode)
-                                 :item (some (clone item))
+                                 :action (review-mode->text (:review-mode (:seat
+                                                                            review)))
+                                 :item (some (clone (:item review)))
                                  :command (clone (:label start))
                                  :code (outcome-code outcome)
                                  :detail (failed-start-detail outcome ended)
                                  :rmap-error none)
-      :session (clone session)
+      :session (clone (:session review))
       :cleanup session-cleanup/abandoned)))
