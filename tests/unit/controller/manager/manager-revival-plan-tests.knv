@@ -3,9 +3,26 @@
                                              plan-manager-revival)
 
 (use controller/runner/runner session-state)
+(use controller/session/refusal/refusal-standing refusal-standing)
 (use controller/session/step/watched-session restart-standing)
+(use support/factories/manager-standings a-manager-standing)
+
+(use support/factories/refusal-standings a-refusal-clock
+                                         a-refused-restart
+                                         a-refused-run
+                                         a-stuck-restart)
+
 (use support/factories/runner-sessions a-runner-session)
 (use support/factories/session-views a-session-view)
+
+(defn plan-for (state restarts)
+  (plan-manager-revival (ref (view-with-manager state))
+                        "fake-manager"
+                        (standing-with restarts)
+                        (ref (a-refusal-clock))))
+
+(defn standing-with (restarts)
+  (assoc (a-manager-standing) :restarts restarts))
 
 (defn view-with-manager (state)
   (assoc (a-session-view)
@@ -13,69 +30,144 @@
                              :name (str "fake-manager")
                              :state state))))
 
+(defn plan-refused (state refusals now)
+  (plan-manager-revival (ref (view-with-manager state))
+                        "fake-manager"
+                        (refusing-with refusals)
+                        (ref
+                          (assoc (a-refusal-clock) :now now :first-wait 900))))
+
+(defn refusing-with (refusals)
+  (assoc (a-manager-standing)
+         :restarts (restart-standing/restarted 0)
+         :refusals refusals))
+
+(defn refused (since last-try restarts)
+  (refusal-standing/refused (assoc (a-refused-run)
+                                   :since since
+                                   :waiting-since since
+                                   :last-try last-try
+                                   :restarts restarts)))
+
+(defn restarted-at (at restarts)
+  (refusal-standing/restarted
+    (assoc (a-stuck-restart) :at at :restarts restarts)))
+
+(defn plan-of (step restarts)
+  (->manager-revival :step step
+                     :standing (standing-with restarts)))
+
 (deftest restarts-an-exited-manager
-  (assert (=
-            (plan-manager-revival (ref (view-with-manager session-state/exited))
-                                  "fake-manager"
-                                  (restart-standing/restarted 0))
-            (->manager-revival :step (manager-step/restart session-state/exited)
-                               :standing (restart-standing/restarted 1)))))
+  (assert (= (plan-for session-state/exited
+                       (restart-standing/restarted 0))
+             (plan-of (manager-step/restart session-state/exited)
+                      (restart-standing/restarted 1)))))
 
 (deftest restarts-a-stopped-manager
-  (assert
-    (= (plan-manager-revival (ref (view-with-manager session-state/stopped))
-                             "fake-manager"
-                             (restart-standing/restarted 1))
-       (->manager-revival :step (manager-step/restart session-state/stopped)
-                          :standing (restart-standing/restarted 2)))))
+  (assert (= (plan-for session-state/stopped
+                       (restart-standing/restarted 1))
+             (plan-of (manager-step/restart session-state/stopped)
+                      (restart-standing/restarted 2)))))
 
 (deftest gives-up-on-a-manager-at-the-restart-limit
-  (assert (=
-            (plan-manager-revival (ref (view-with-manager session-state/exited))
-                                  "fake-manager"
-                                  (restart-standing/restarted 2))
-            (->manager-revival :step (manager-step/give-up session-state/exited)
-                               :standing restart-standing/given-up))))
+  (assert (= (plan-for session-state/exited
+                       (restart-standing/restarted 2))
+             (plan-of (manager-step/give-up session-state/exited)
+                      restart-standing/given-up))))
 
 (deftest leaves-a-manager-it-gave-up-on
-  (assert (= (plan-manager-revival
-               (ref (view-with-manager session-state/stopped))
-               "fake-manager" restart-standing/given-up)
-             (->manager-revival :step manager-step/keep
-                                :standing restart-standing/given-up))))
+  (assert (= (plan-for session-state/stopped restart-standing/given-up)
+             (plan-of manager-step/keep restart-standing/given-up))))
 
 (deftest resets-the-restart-count-of-a-working-manager
-  (assert (= (plan-manager-revival (ref (view-with-manager
-                                          session-state/working))
-                                   "fake-manager"
-                                   (restart-standing/restarted 2))
-             (->manager-revival :step manager-step/keep
-                                :standing (restart-standing/restarted 0)))))
+  (assert (= (plan-for session-state/working
+                       (restart-standing/restarted 2))
+             (plan-of manager-step/keep (restart-standing/restarted 0)))))
 
 (deftest resets-the-restart-count-of-a-waiting-manager
-  (assert (= (plan-manager-revival (ref (view-with-manager
-                                          session-state/waiting))
-                                   "fake-manager"
-                                   (restart-standing/restarted 2))
-             (->manager-revival :step manager-step/keep
-                                :standing (restart-standing/restarted 0)))))
+  (assert (= (plan-for session-state/waiting
+                       (restart-standing/restarted 2))
+             (plan-of manager-step/keep (restart-standing/restarted 0)))))
 
 (deftest restarts-a-reset-manager-that-stops-again-as-a-first-restart
-  (let (recovered (plan-manager-revival (ref (view-with-manager
-                                               session-state/working))
-                                        "fake-manager"
-                                        (restart-standing/restarted 2)))
-    (assert
-      (= (plan-manager-revival (ref (view-with-manager session-state/stopped))
-                               "fake-manager"
-                               (:standing recovered))
-         (->manager-revival :step (manager-step/restart session-state/stopped)
-                            :standing (restart-standing/restarted 1))))))
+  (let (recovered (plan-for session-state/working
+                            (restart-standing/restarted 2)))
+    (assert (= (plan-for session-state/stopped
+                         (clone (:restarts (:standing recovered))))
+               (plan-of (manager-step/restart session-state/stopped)
+                        (restart-standing/restarted 1))))))
 
 (deftest leaves-a-missing-manager-to-the-controller-start
-  (assert (= (plan-manager-revival (ref (view-with-manager
-                                          session-state/exited))
-                                   "other-manager"
-                                   (restart-standing/restarted 0))
+  (assert (= (plan-manager-revival
+               (ref (view-with-manager session-state/exited))
+               "other-manager"
+               (standing-with (restart-standing/restarted 0))
+               (ref (a-refusal-clock)))
+             (plan-of manager-step/keep (restart-standing/restarted 0)))))
+
+(deftest restarts-a-waiting-manager-that-refused-messages-for-the-whole-wait
+  (assert (= (plan-refused session-state/waiting (refused 0 450 0) 900)
+             (->manager-revival :step (manager-step/restart-refusing
+                                        (assoc (a-refused-restart)
+                                               :standing (restarted-at 900 1)
+                                               :refused-seconds 900))
+                                :standing (refusing-with (restarted-at 900
+                                                                       1))))))
+
+(deftest keeps-a-waiting-manager-that-refused-messages-for-less
+  (assert (= (plan-refused session-state/waiting (refused 0 450 0) 899)
              (->manager-revival :step manager-step/keep
-                                :standing (restart-standing/restarted 0)))))
+                                :standing (refusing-with (refused 0 450 0))))))
+
+(deftest keeps-a-manager-at-a-permission-prompt
+  (assert (= (plan-refused (session-state/prompt none)
+                           (refused 0 450 0)
+                           9000)
+             (->manager-revival :step manager-step/keep
+                                :standing (refusing-with
+                                            refusal-standing/quiet)))))
+
+(deftest a-stuck-manager-that-works-recovers
+  (assert (= (plan-refused session-state/working
+                           (restarted-at 900 1)
+                           1200)
+             (->manager-revival :step manager-step/recovered
+                                :standing (refusing-with
+                                            refusal-standing/quiet)))))
+
+(deftest a-stuck-manager-that-ended-restarts-without-using-the-restart-limit
+  (assert (= (plan-refused session-state/stopped
+                           (restarted-at 900 1)
+                           2700)
+             (->manager-revival
+               :step (manager-step/restart session-state/stopped)
+               :standing (refusing-with (restarted-at 2700 2))))))
+
+(deftest keeps-a-manager-that-refuses-one-notice-long-after-its-restart
+  (let (late (refusal-standing/refused (assoc (a-refused-run)
+                                              :since 7200
+                                              :waiting-since 0
+                                              :last-try 7200
+                                              :restarts 1)))
+    (assert (= (plan-refused session-state/waiting (clone late) 7300)
+               (->manager-revival :step manager-step/keep
+                                  :standing (refusing-with late))))))
+
+(deftest keeps-a-manager-that-refused-one-notice-for-the-whole-wait
+  (assert (= (plan-refused session-state/waiting (refused 0 0 0) 900)
+             (->manager-revival :step manager-step/keep
+                                :standing (refusing-with (refused 0 0 0))))))
+
+(deftest messages-a-restarted-manager-that-waits-after-half-of-its-next-wait
+  (assert (= (plan-refused session-state/waiting
+                           (restarted-at 900 1)
+                           1799)
+             (->manager-revival :step manager-step/keep
+                                :standing (refusing-with (restarted-at 900
+                                                                       1)))))
+  (assert (= (plan-refused session-state/waiting
+                           (restarted-at 900 1)
+                           1800)
+             (->manager-revival :step manager-step/message-again
+                                :standing (refusing-with (restarted-at 900
+                                                                       1))))))

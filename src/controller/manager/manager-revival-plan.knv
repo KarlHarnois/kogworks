@@ -1,49 +1,122 @@
 (module
-  "Decides whether the controller restarts the manager session that the runner lists as stopped or exited, until its restarts in this run reach the restart limit.")
+  "Decides whether the controller restarts the manager session: one that the runner lists as stopped or exited, until its restarts in this run reach the restart limit, or one that refused every message for too long.")
+
+(use controller/manager/reach/manager-standing ->manager-standing
+                                               manager-standing
+                                               with-refusals)
+
+(use controller/manager/reach/refusing-manager refusing-move
+                                               refusing-move-of)
 
 (use controller/runner/runner listed-state session-state
                               session-view)
 
+(use controller/session/refusal/message-plan refused-restart)
+
+(use controller/session/refusal/refusal-check refusal-check
+                                              refusal-check-of
+                                              refusals-in-state)
+
+(use controller/session/refusal/refusal-schedule refusal-clock)
+
+(use controller/session/refusal/refusal-standing after-restart
+                                                 refusal-standing)
+
 (use controller/session/step/restart-limit decide-restart
+                                           restart-decision
                                            restart-verdict
                                            restartable?)
 
 (use controller/session/step/restart-reset standing-in-state)
-(use controller/session/step/watched-session restart-standing)
 
 (export ->manager-revival manager-revival manager-step
         plan-manager-revival)
 
 (defstruct manager-revival
   :step manager-step
-  :standing restart-standing)
+  :standing manager-standing)
 
 (defenum manager-step
   (restart session-state)
+  (restart-refusing refused-restart)
+  message-again
+  recovered
   (give-up session-state)
   keep)
 
 (type plan-manager-revival
-  (fn ((ref session-view) (ref str) restart-standing)
+  (fn ((ref session-view)
+       (ref str)
+       manager-standing
+       (ref refusal-clock))
     manager-revival))
 
-(defn plan-manager-revival (view manager standing)
+(defn plan-manager-revival (view manager standing clock)
   (match (listed-state view manager)
-    ((some state) (revival-in-state state standing))
-    (none (kept-revival standing))))
+    ((some state) (revival-in-state state standing clock))
+    (none (->manager-revival :step manager-step/keep
+                             :standing standing))))
 
-(defn revival-in-state (state standing)
+(type revival-in-state
+  (fn (session-state manager-standing (ref refusal-clock))
+    manager-revival))
+
+(defn revival-in-state (state standing clock)
+  (let (refusals (refusals-in-state (:refusals standing)
+                                    (ref state)
+                                    (:now clock))
+        listed (->manager-standing :restarts (standing-in-state (ref state)
+                                                                (clone (:restarts
+                                                                         standing)))
+                                   :refusals (clone refusals)))
+    (match (refusal-check-of (ref refusals) (ref state) clock)
+      (unaffected (unrefused-revival state listed))
+      (recovered (->manager-revival
+                   :step manager-step/recovered
+                   :standing (with-refusals listed refusal-standing/quiet)))
+      (refusing (refusing-revival listed clock))
+      (hold-ended (->manager-revival :step manager-step/keep :standing listed))
+      (restart-ended (->manager-revival :step (manager-step/restart state)
+                                        :standing (with-refusals listed
+                                                                 (after-restart
+                                                                   (ref
+                                                                     refusals)
+                                                                   (:now clock))))))))
+
+(type refusing-revival
+  (fn (manager-standing (ref refusal-clock)) manager-revival))
+
+(defn refusing-revival (standing clock)
+  (match (refusing-move-of (:refusals standing) clock)
+    ((refusing-move/restart due) (refused-revival standing due))
+    (refusing-move/message (->manager-revival :step manager-step/message-again
+                                              :standing standing))
+    (refusing-move/hold (->manager-revival :step manager-step/keep
+                                           :standing standing))))
+
+(type refused-revival
+  (fn (manager-standing refused-restart) manager-revival))
+
+(defn refused-revival (standing restart)
+  (->manager-revival :step (manager-step/restart-refusing (clone restart))
+                     :standing (with-refusals standing
+                                              (clone (:standing restart)))))
+
+(defn unrefused-revival (state standing)
   (if (restartable? (ref state))
-    (decided-revival state (decide-restart standing 0))
-    (kept-revival (standing-in-state (ref state) standing))))
+    (decided-revival state standing
+                     (ref (decide-restart (clone (:restarts standing)) 0)))
+    (->manager-revival :step manager-step/keep
+                       :standing standing)))
 
-(defn kept-revival (standing)
-  (->manager-revival :step manager-step/keep
-                     :standing standing))
+(type decided-revival
+  (fn (session-state manager-standing (ref restart-decision))
+    manager-revival))
 
-(defn decided-revival (state decision)
+(defn decided-revival (state standing decision)
   (->manager-revival :step (step-of state (:verdict decision))
-                     :standing (clone (:standing decision))))
+                     :standing (assoc standing
+                                      :restarts (clone (:standing decision)))))
 
 (defn step-of (state verdict)
   (match verdict

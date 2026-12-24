@@ -1,0 +1,140 @@
+(module
+  "Messages a worker or reviewer session that refused earlier messages or that the controller left after its last nudge, restarts it once the refusals last too long, and prints when a message fails for another cause, when it restarts and when it works again.")
+
+(use controller/failure/failure controller-error)
+(use controller/log/log-mark last-line)
+(use controller/manager/manager-notice ->unsent-report)
+(use controller/runner/runner session-state)
+
+(use controller/session/refusal/message-plan message-plan
+                                             refused-plan
+                                             refused-restart)
+
+(use controller/session/refusal/refusal-standing refusal-standing
+                                                 stuck?)
+
+(use controller/session/refusal/message-outcome message-outcome
+                                                message-outcome-of)
+
+(use controller/session/refusal/stuck-lines print-message-failure
+                                            print-restart
+                                            print-works-again)
+
+(use controller/session/refusal/stuck-text refused-restart-text)
+
+(use controller/session/revival/session-prompt message-again-prompt
+                                               refused-restart-prompt)
+
+(use controller/session/revival/restart-commands send-session
+                                                 stop-and-restart)
+
+(use controller/session/session-route session-route)
+(use controller/session/step-taken ->step-taken step-taken)
+
+(use controller/session/step/watched-session watched-session
+                                             with-refusals)
+
+(use controller/session/turn/session-turn session-turn)
+
+(export message-again report-recovered)
+
+(defstruct tried-message
+  :refusals refusal-standing
+  :last-line last-line)
+
+(type message-again
+  (fn ((ref session-route)
+       (ref message-plan)
+       watched-session
+       (vec string))
+    step-taken))
+
+(defn message-again (route plan record unsent)
+  (let (tried (try-message route plan (ref record)))
+    (->step-taken :record (with-refusals record (clone (:refusals tried)))
+                  :report (->unsent-report :unsent unsent
+                                           :last-line (clone (:last-line
+                                                               tried))))))
+
+(type report-recovered
+  (fn ((ref session-route) watched-session (vec string))
+    step-taken))
+
+(defn report-recovered (route record unsent)
+  (let (mark (print-works-again route (ref (:turn record))))
+    (->step-taken :record record
+                  :report (->unsent-report :unsent unsent :last-line mark))))
+
+(type try-message
+  (fn ((ref session-route)
+       (ref message-plan)
+       (ref watched-session))
+    tried-message))
+
+(defn try-message (route plan record)
+  (let (turn (:turn record)
+        refusals (:refusals record)
+        sent (send-session route
+                           (:session turn)
+                           (message-again-prompt turn refusals)))
+    (match (message-outcome-of sent)
+      (taken (accepted-message route turn refusals (:accepted plan)))
+      (refused (refused-message route turn (:refused plan)))
+      ((failed failure)
+       (failed-message route turn refusals (ref failure))))))
+
+(type accepted-message
+  (fn ((ref session-route)
+       (ref session-turn)
+       (ref refusal-standing)
+       (ref refusal-standing))
+    tried-message))
+
+(defn accepted-message (route turn before after)
+  (->tried-message :refusals (clone after)
+                   :last-line (if (and (stuck? before)
+                                       (not (stuck? after)))
+                                (print-works-again route turn)
+                                last-line/silent)))
+
+(type failed-message
+  (fn ((ref session-route)
+       (ref session-turn)
+       (ref refusal-standing)
+       (ref controller-error))
+    tried-message))
+
+(defn failed-message (route turn refusals failure)
+  (->tried-message :refusals (clone refusals)
+                   :last-line (print-message-failure route turn failure)))
+
+(type refused-message
+  (fn ((ref session-route)
+       (ref session-turn)
+       (ref refused-plan))
+    tried-message))
+
+(defn refused-message (route turn plan)
+  (match plan
+    ((hold standing)
+     (->tried-message :refusals (clone standing)
+                      :last-line last-line/silent))
+    ((restart restart)
+     (->tried-message :refusals (clone (:standing restart))
+                      :last-line (restart-refusing route turn restart)))))
+
+(type restart-refusing
+  (fn ((ref session-route)
+       (ref session-turn)
+       (ref refused-restart))
+    last-line))
+
+(defn restart-refusing (route turn restart)
+  (let (outcome (stop-and-restart route
+                                  (:session turn)
+                                  (refused-restart-prompt turn)))
+    (print-restart route turn
+                   (ref session-state/waiting)
+                   (refused-restart-text (as-str (:session turn))
+                                         (:refused-seconds restart))
+                   (ref outcome))))

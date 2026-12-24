@@ -1,0 +1,296 @@
+(use support/recorded-commands count-command
+                               records-command?)
+
+(use support/factories/rmap-items ready-list->json)
+
+(use support/factories/rmap-next item-entry next-list->json
+                                 session-action-of)
+
+(use support/fixtures/controller-fixture default-settings
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(def refused-restart
+  "ringleader stop build-a\nringleader restart build-a\nringleader send build-a kog restarted this session because it refused every message while rmap named it for the work action on rm-0001")
+
+(defn setup-worker (name refused-sends stop-after)
+  (let (root (setup name (work-of (vec "build-a")) stop-after))
+    (refuse-sends root "build-a" refused-sends)
+    root))
+
+(defn setup-manager (name refused-sends stop-after)
+  (let (root (setup name
+                    (unwrap-ok (read-text "tests/fixtures/rmap/unknown-action/unknown-action-next.json"))
+                    stop-after))
+    (refuse-sends root "fake-manager" refused-sends)
+    root))
+
+(defn setup (name next stop-after)
+  (let (root (str "target/knave/controller-tests/stuck-" name))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root)
+                            (assoc (default-settings next
+                                                     (ready-list->json (vec)))
+                                   :stop-after stop-after)))
+    (write-root-file root "sessions.json" (waiting-listing))
+    (write-root-file root "send-refusal" (real-refusal))
+    root))
+
+(defn work-of (sessions)
+  (next-list->json
+    (collect (map (range 0 (len sessions))
+               (fn (index)
+                 (item-entry
+                   (as-str (str "rm-000" (inc index)))
+                   "build"
+                   (session-action-of "work" "worker" (at sessions index))))))))
+
+(type refuse-sends
+  (fn ((ref string) (ref str) int) unit))
+
+(defn refuse-sends (root session count)
+  (write-root-file root
+                   (as-str (str "refused-sends-" session))
+                   (str count)))
+
+(defn accept-first-send (root session)
+  (write-root-file root
+                   (as-str (str "accepted-sends-" session))
+                   (str 1)))
+
+(defn outlast-settle-time-after-first-manager-send (root)
+  (write-root-file root "on-manager-send"
+                   (str "rm \"$0\"\nsleep 61\n")))
+
+(defn fail-sends-after-first-manager-send (root)
+  (write-root-file root "on-manager-send"
+                   (str "root=${0%/*}\nrm \"$0\"\n"
+                        "printf 99 > \"$root/refused-sends-fake-manager\"\n"
+                        "printf 'tmux list-panes failed\\n' > \"$root/send-refusal\"\n")))
+
+(defn end-turns-from (root next-call)
+  (write-root-file root "later-next.json"
+                   (next-list->json (vec)))
+  (write-root-file root "later-next-from" (str next-call)))
+
+(type write-root-file
+  (fn ((ref string) (ref str) string)
+    unit))
+
+(defn write-root-file (root name text)
+  (unwrap-ok (write-text (as-str (str root "/" name))
+                         (as-str text))))
+
+(defn real-refusal ()
+  (unwrap-ok (read-text "tests/fixtures/ringleader/send-away-from-prompt.txt")))
+
+(defn waiting-listing ()
+  (-> (unwrap-ok (read-text "tests/fixtures/ringleader/list.json"))
+      (replace-text "\"state\":\"exited\""
+                    "\"state\":\"waiting\"")
+      (replace-text "\"state\":\"stopped\""
+                    "\"state\":\"waiting\"")))
+
+(defn listing-with-a (state)
+  (replace-text
+    (waiting-listing)
+    "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\"waiting\""
+    (as-str (str "\"name\":\"build-a\",\"repo\":\"kogworks\",\"state\":\""
+                 state "\""))))
+
+(type write-later-listings
+  (fn ((ref string) int string) unit))
+
+(defn write-later-listings (root first-listing listing)
+  (for-each (range first-listing 12)
+    (fn (number)
+      (write-root-file root
+                       (as-str (str "sessions-" number ".json"))
+                       (clone listing)))))
+
+(defn replace-text (text old new)
+  (-> text as-str (split old) collect (join new)))
+
+(defn run-stuck (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll")
+                       (str "0")
+                       (str "--session-check")
+                       (str "0")
+                       (str "--stall")
+                       (str "0")
+                       (str "--stuck")
+                       (str "0"))))
+
+(defn sequence-text (root)
+  (match (read-text (as-str (str root "/sequence")))
+    ((ok text) text)
+    ((err _) (str))))
+
+(defn count-of (text part)
+  (dec (len (collect (split (as-str text) part)))))
+
+(deftest stops-restarts-and-prompts-a-worker-that-refuses-every-message
+  (let (root (setup-worker "worker" 2 4)
+        output (unwrap-ok (run-stuck root)))
+    (assert (records-command? (sequence-text root) refused-restart))
+    (assert (contains? (stderr-text output)
+                       "restarted build-a · refused every message for 0m"))))
+
+(deftest restarts-a-worker-that-accepts-its-nudge-and-then-refuses-every-message
+  (let (root (setup-worker "after-nudge" 2 8))
+    (accept-first-send root "build-a")
+    (let (output (unwrap-ok (run-stuck root)))
+      (assert (contains? (stderr-text output) "nudged build-a"))
+      (assert (records-command? (sequence-text root)
+                                "ringleader send build-a kog sent this prompt because this session still waited at its prompt after a nudge"))
+      (assert (records-command? (sequence-text root) refused-restart))
+      (assert (contains? (stderr-text output)
+                         "restarted build-a · refused every message for 0m")))))
+
+(deftest keeps-a-left-worker-that-accepts-every-message
+  (let (root (setup-worker "left" 0 8)
+        output (unwrap-ok (run-stuck root)))
+    (assert (records-command? (sequence-text root)
+                              "ringleader send build-a kog sent this prompt because this session still waited at its prompt after a nudge"))
+    (assert (= (count-of (stderr-text output) "build-a still stuck") 1))
+    (assert (= (count-command (sequence-text root)
+                              "ringleader stop build-a")
+               0))))
+
+(deftest logs-once-that-a-restarted-worker-works-again
+  (let (root (setup-worker "recovered" 2 7))
+    (write-later-listings root 5 (listing-with-a "working"))
+    (let (output (unwrap-ok (run-stuck root)))
+      (assert (= (count-of (stderr-text output) "build-a works again") 1)))))
+
+(deftest logs-once-that-a-restarted-worker-works-again-when-its-turn-ends
+  (let (root (setup-worker "turn-ended" 2 8))
+    (end-turns-from root 4)
+    (let (output (unwrap-ok (run-stuck root)))
+      (assert (contains? (stderr-text output)
+                         "restarted build-a · refused every message for 0m"))
+      (assert (= (count-of (stderr-text output) "build-a works again") 1)))))
+
+(deftest does-not-restart-a-worker-that-accepts-the-next-message
+  (let (root (setup-worker "accepted" 1 5)
+        _ (unwrap-ok (run-stuck root)))
+    (assert (records-command? (sequence-text root)
+                              "ringleader send build-a kog sent this prompt because this session refused an earlier message"))
+    (assert (= (count-command (sequence-text root)
+                              "ringleader stop build-a")
+               0))
+    (assert (= (count-command (sequence-text root)
+                              "ringleader restart build-a")
+               0))))
+
+(deftest does-not-restart-a-worker-that-waits-on-a-permission-prompt
+  (let (root (setup-worker "prompt" 99 6))
+    (write-later-listings root 4 (listing-with-a "prompt"))
+    (let (output (unwrap-ok (run-stuck root)))
+      (assert (contains? (stderr-text output) "nudged build-a"))
+      (assert (= (count-command (sequence-text root)
+                                "ringleader stop build-a")
+                 0)))))
+
+(deftest keeps-restarting-a-worker-that-gets-stuck-again
+  (let (root (setup-worker "again" 99 14)
+        output (unwrap-ok (run-stuck root)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (> (count-command (sequence-text root)
+                              "ringleader restart build-a")
+               2))
+    (assert (not (contains? (stderr-text output) "still stuck")))))
+
+(deftest names-a-usage-limit-once-when-three-sessions-are-stuck
+  (let (root (setup "crowd"
+                    (work-of (vec "build-a" "build-b" "build-z"))
+                    8))
+    (for-each (vec "build-a" "build-b" "build-z")
+      (fn (session) (refuse-sends root session 99)))
+    (let (output (unwrap-ok (run-stuck root)))
+      (assert (= (count-of (stderr-text output)
+                           "3 sessions stuck at the same time · a usage limit is a possible cause")
+                 1)))))
+
+(deftest stops-restarts-and-prompts-a-manager-that-refuses-every-message
+  (let (root (setup-manager "manager" 2 5)
+        output (unwrap-ok (run-stuck root)))
+    (assert (records-command? (sequence-text root)
+                              "ringleader stop fake-manager\nringleader restart fake-manager\nringleader send fake-manager kog restarted this session because it refused every message while it was the manager of roadmap fake-roadmap"))
+    (assert (contains?
+              (stderr-text output)
+              "restarted fake-manager · refused every message for 0m"))))
+
+(deftest logs-once-that-a-restarted-manager-works-again-when-it-accepts-a-notice
+  (let (root (setup-manager "manager-recovered" 2 7))
+    (outlast-settle-time-after-first-manager-send root)
+    (let (output (unwrap-ok (run-stuck root)))
+      (assert (contains?
+                (stderr-text output)
+                "restarted fake-manager · refused every message for 0m"))
+      (assert (= (count-of (stderr-text output) "fake-manager works again")
+                 1)))))
+
+(deftest does-not-restart-a-manager-that-refuses-one-notice
+  (let (root (setup-manager "manager-one-refusal" 1 5)
+        _ (unwrap-ok (run-stuck root)))
+    (assert (= (count-command (sequence-text root)
+                              "ringleader stop fake-manager")
+               0))))
+
+(deftest logs-once-that-a-restarted-manager-works-again-without-a-notice
+  (let (root (setup-manager "manager-settled" 2 7))
+    (end-turns-from root 3)
+    (outlast-settle-time-after-first-manager-send root)
+    (let (output (unwrap-ok (run-stuck root)))
+      (assert (records-command? (sequence-text root)
+                                "ringleader send fake-manager kog sent this prompt because this session refused earlier messages while it was the manager of roadmap fake-roadmap"))
+      (assert (= (count-of (stderr-text output) "fake-manager works again")
+                 1)))))
+
+(deftest keeps-restarting-a-manager-that-gets-stuck-again-without-a-notice
+  (let (root (setup-manager "manager-again" 99 12))
+    (end-turns-from root 3)
+    (let (output (unwrap-ok (run-stuck root)))
+      (assert (contains? (stderr-text output) "poll limit"))
+      (assert (> (count-command (sequence-text root)
+                                "ringleader restart fake-manager")
+                 2)))))
+
+(deftest does-not-restart-a-manager-that-accepts-its-messages
+  (let (root (setup-manager "manager-accepts" 0 5)
+        _ (unwrap-ok (run-stuck root)))
+    (assert (= (count-command (sequence-text root)
+                              "ringleader stop fake-manager")
+               0))))
+
+(deftest logs-a-message-to-a-left-worker-that-fails-for-another-cause
+  (let (root (setup-worker "message-failed" 99 6))
+    (accept-first-send root "build-a")
+    (write-root-file root "send-refusal"
+                     (str "tmux list-panes failed\n"))
+    (let (output (unwrap-ok (run-stuck root)))
+      (assert (contains?
+                (stderr-text output)
+                "message to build-a failed · `ringleader send build-a`"))
+      (assert (contains? (stderr-text output) "tmux list-panes failed"))
+      (assert (= (count-command (sequence-text root)
+                                "ringleader stop build-a")
+                 0)))))
+
+(deftest logs-a-message-to-a-restarted-manager-that-fails-for-another-cause
+  (let (root (setup-manager "manager-message-failed" 2 8))
+    (end-turns-from root 3)
+    (fail-sends-after-first-manager-send root)
+    (let (output (unwrap-ok (run-stuck root)))
+      (assert (contains? (stderr-text output)
+                         "message to fake-manager failed · `ringleader send fake-manager`"))
+      (assert (= (count-command (sequence-text root)
+                                "ringleader restart fake-manager")
+                 1)))))

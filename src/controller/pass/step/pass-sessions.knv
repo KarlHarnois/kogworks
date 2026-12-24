@@ -36,7 +36,11 @@
 (use controller/session/session-watch session-watch)
 (use controller/session/step/restart-reset tally-in-view)
 (use controller/runner/runner session-view)
-(use controller/session/step/stall-nudge ->idle-clock)
+(use controller/session/refusal/crowd-report with-crowd-reported)
+
+(use controller/session/clock/idle-clock ->idle-clock
+                                         idle-clock
+                                         refusal-clock-of)
 
 (use controller/session/session-notice prompt-notices-of
                                        with-round-notices)
@@ -62,32 +66,34 @@
       ((full-check now)
        (check-sessions (session-route-of context)
                        (ref cleanup)
-                       (:stall-seconds settings)
-                       watch lines now))
+                       watch lines
+                       (->idle-clock :now now
+                                     :stall (:stall-seconds settings)
+                                     :stuck (:stuck-seconds settings))))
       (between-checks (ok (cleaned-between-checks watch (ref cleanup)))))))
 
 (type check-sessions
   (fn ((ref session-route)
        (ref cleanup-route)
-       int
        (ref session-watch)
        (ref (vec next-line))
-       int)
+       (ref idle-clock))
     (result checked-sessions controller-error)))
 
-(defn check-sessions (route cleanup stall earlier lines now)
+(defn check-sessions (route cleanup earlier lines clock)
   (let-try (view (read-session-view route)
             started (read-turn-starts route (session-turns lines))
             clock-now (read-clock))
     (let (watch (with-listed-restarts earlier (ref view))
           revived (revive-manager route
                                   (ref view)
-                                  (clone (:manager-standing watch)))
+                                  (clone (:manager-standing watch))
+                                  (ref (refusal-clock-of clock)))
           restarted (restart-stuck route
                                    (:watched watch)
                                    (ref (turns-of (ref started)))
                                    (ref view)
-                                   (ref (->idle-clock :now now :stall stall))
+                                   clock
                                    (:delivery-restarts watch)
                                    (ref (with-round-notices
                                           (prompt-notices-of lines clock-now)
@@ -98,11 +104,13 @@
                                  (:manager-notices watch)
                                  lines)
           cleaned (clean-sessions cleanup view (:cleanup watch)))
-      (ok (-> (checked-at-check watch now
+      (ok (-> (checked-at-check watch
+                                (:now clock)
                                 (ref restarted)
                                 (ref view)
                                 (ref cleaned))
               (with-revived-manager revived)
+              (with-crowd-reported route earlier)
               (with-renewed-manager renewed))))))
 
 (type with-listed-restarts
