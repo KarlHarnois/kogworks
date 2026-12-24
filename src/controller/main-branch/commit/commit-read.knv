@@ -1,0 +1,96 @@
+(module
+  "Reads one commit of main through the code host: its checks, its CI runs when a check failed, when the required checks were only skipped, or when a check has no result although no check runs, and the pull request head that merged as the commit when a succeeded run only skipped its required checks.")
+
+(use code-host/ci-run ci-run)
+(use code-host/code-host code-host)
+(use code-host/commit-check commit-check)
+
+(use code-host/commits/commit-reads read-commit-runs
+                                    read-required-commit-checks)
+
+(use controller/main-branch/commit/check-results any-failure?)
+(use controller/main-branch/commit/commit-standing commit-report-of)
+(use controller/main-branch/commit/merged-head-read passed-on-merged-head?)
+
+(use controller/main-branch/commit/runs-check ->checked-report
+                                              checked-report
+                                              needs-runs?
+                                              with-runs)
+
+(use controller/main-branch/commit/skipped-commit green-by-head
+                                                  only-skipped-checks?
+                                                  skipped-by-succeeded-run?)
+
+(use code-host/host-failure host-failure)
+
+(export read-commit)
+
+(type read-commit
+  (fn ((ref code-host)
+       (ref str)
+       (ref (vec string))
+       (ref string))
+    (result checked-report host-failure)))
+
+(defn read-commit (host repo required commit)
+  (let-try (checks (read-required-commit-checks host repo required commit)
+            telling-runs (read-telling-runs host repo
+                                            required
+                                            (ref checks)
+                                            commit)
+            green (if (skipped-by-succeeded-run?
+                        required
+                        (ref checks)
+                        (ref (unwrap-or (clone telling-runs) (vec))))
+                    (passed-on-merged-head? host repo required commit)
+                    (ok false)))
+    (ok (if green
+          (->checked-report :report (green-by-head required)
+                            :runs-failure none)
+          (own-report host repo required
+                      (ref checks)
+                      telling-runs commit)))))
+
+(type own-report
+  (fn ((ref code-host)
+       (ref str)
+       (ref (vec string))
+       (ref (vec commit-check))
+       (option (vec ci-run))
+       (ref string))
+    checked-report))
+
+(defn own-report (host repo required checks telling-runs commit)
+  (let (report (commit-report-of required checks
+                                 (ref (unwrap-or (clone telling-runs) (vec)))
+                                 commit))
+    (if (needs-runs? (ref report))
+      (with-runs report (runs-once host repo telling-runs commit))
+      (->checked-report :report report :runs-failure none))))
+
+(type read-telling-runs
+  (fn ((ref code-host)
+       (ref str)
+       (ref (vec string))
+       (ref (vec commit-check))
+       (ref string))
+    (result (option (vec ci-run)) host-failure)))
+
+(defn read-telling-runs (host repo required checks commit)
+  (if (or (any-failure? required checks)
+          (only-skipped-checks? required checks))
+    (map-ok (read-commit-runs host repo commit)
+      (fn (runs) (some runs)))
+    (ok none)))
+
+(type runs-once
+  (fn ((ref code-host)
+       (ref str)
+       (option (vec ci-run))
+       (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn runs-once (host repo already-read commit)
+  (match already-read
+    ((some runs) (ok runs))
+    (none (read-commit-runs host repo commit))))

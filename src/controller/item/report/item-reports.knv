@@ -1,0 +1,101 @@
+(module
+  "Reads the reports that rmap lists for an item, and picks the latest one of the kinds a caller asks for.")
+
+(use json/fields field-error field-error->message
+                 required-array required-number
+                 required-text whole-number)
+
+(use json json)
+(use timestamp timestamp-seconds)
+
+(export item-report latest-report parse-item-reports
+        report-kind report-time reports-error->message)
+
+(defstruct item-report
+  :id int
+  :kind report-kind
+  :recorded-at report-time)
+
+(defstruct report-time
+  :seconds int)
+
+(defenum report-kind
+  done
+  fixed
+  question
+  blocked)
+
+(defenum reports-error
+  (field field-error)
+  (unknown-report-kind string string))
+
+(defn reports-error->message (failure)
+  (match failure
+    ((field cause) (field-error->message cause))
+    ((unknown-report-kind path kind)
+     (str "`" path "` is `" kind
+          "`, not `done`, `fixed`, `question` or `blocked`"))))
+
+(type parse-item-reports
+  (fn ((ref json))
+    (result (vec item-report) reports-error)))
+
+(defn parse-item-reports (document)
+  (let-try (entries (required-array document "reports" "reports"))
+    (reports-from entries 0 (vec))))
+
+(type latest-report
+  (fn ((ref (vec item-report))
+       (ref (vec report-kind)))
+    (option (ref item-report))))
+
+(defn latest-report (reports kinds)
+  (max-by-key (filter reports
+                (fn (report)
+                  (contains? kinds (:kind report))))
+              :id))
+
+(type reports-from
+  (fn ((ref (vec json)) int (vec item-report))
+    (result (vec item-report) reports-error)))
+
+(defn reports-from (entries index found)
+  (if (>= index (len entries))
+    (ok found)
+    (let-try (report (report-of (at entries index) (str "reports[" index "]")))
+      (push! found report)
+      (reports-from entries (inc index) found))))
+
+(type report-of
+  (fn ((ref json) string)
+    (result item-report reports-error)))
+
+(defn report-of (entry path)
+  (let-try (kind (report-kind-of entry (str path ".kind"))
+            id-text (required-number entry "id" (as-str (str path ".id")))
+            id (whole-number id-text (str path ".id"))
+            recorded-at (report-time-of entry (str path ".created_at")))
+    (ok (->item-report :id id :kind kind :recorded-at recorded-at))))
+
+(type report-kind-of
+  (fn ((ref json) string)
+    (result report-kind reports-error)))
+
+(defn report-kind-of (entry path)
+  (let-try (text (required-text entry "kind" (as-str path)))
+    (match (as-str text)
+      ("done" (ok report-kind/done))
+      ("fixed" (ok report-kind/fixed))
+      ("question" (ok report-kind/question))
+      ("blocked" (ok report-kind/blocked))
+      (_ (err (reports-error/unknown-report-kind path text))))))
+
+(type report-time-of
+  (fn ((ref json) string)
+    (result report-time field-error)))
+
+(defn report-time-of (entry path)
+  (let-try (text (required-text entry "created_at" (as-str path)))
+    (map-ok (ok-or (timestamp-seconds (as-str text))
+                   (field-error/non-timestamp-field path))
+            (fn (seconds) (->report-time :seconds seconds)))))

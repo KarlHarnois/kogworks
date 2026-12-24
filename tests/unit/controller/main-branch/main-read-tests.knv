@@ -1,12 +1,22 @@
 (use code-host/required-checks required-checks)
 (use support/factories/required-checks a-required-checks)
 (use code-host/ci-run ci-run ci-run-progress)
-(use support/factories/ci-runs a-ci-run)
+(use support/factories/ci-runs a-ci-run a-finished-attempt)
 (use code-host/commit-check commit-check commit-outcome)
 (use controller/main-branch/main-finding main-finding)
 (use support/factories/due-reruns a-due-rerun)
 (use controller/main-branch/main-state main-verdict)
-(use controller/main-branch/main-read read-main-finding)
+(use code-host/commits/commit-reads read-commit-runs)
+
+(use controller/main-branch/main-read newest-read
+                                      read-main-finding)
+
+(use controller/main-branch/walk/known-commit known-commit)
+(use support/factories/main-states a-main-state)
+
+(use support/main-branch/state-table-host check-in-state
+                                          table-host)
+
 (use code-host/host-failure host-failure)
 (use support/factories/code-hosts a-code-host)
 (use support/factories/commit-checks a-commit-check)
@@ -131,8 +141,7 @@
     (result (vec ci-run) host-failure)))
 
 (defn list-third-attempt (_repo _commit)
-  (ok (vec (assoc (a-ci-run)
-                  :progress (ci-run-progress/finished-attempt 3)))))
+  (ok (vec (assoc (a-ci-run) :progress (a-finished-attempt 3)))))
 
 (type list-red-above-green
   (fn ((ref str) (ref string))
@@ -144,7 +153,103 @@
 (type found-by (fn (code-host) main-finding))
 
 (defn found-by (host)
-  (unwrap-ok (read-main-finding (ref host) "/repo")))
+  (clone (:found (unwrap-ok
+                   (read-main-finding (ref host) "/repo" (ref none))))))
+
+(type refuse-runs
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn refuse-runs (_repo _commit)
+  (err (refused-command)))
+
+(defn refused-command ()
+  (host-failure/lasting (a-failed-command)))
+
+(type read-after (fn (code-host) newest-read))
+
+(defn read-after (host)
+  (let (commits "passed+passed#old")
+    (read-with host commits (ref (settled-in commits)))))
+
+(type fail-the-new-run
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn fail-the-new-run (repo commit)
+  (map-ok (check-in-state repo commit)
+    (fn (checks)
+      (let (longer (clone checks))
+        (push! longer
+               (assoc (clone (at checks 0))
+                      :run (assoc (a-check-run)
+                                  :name (str "check")
+                                  :start (check-start/started (str "2026-12-20T20:00:00Z")))
+                      :outcome commit-outcome/failed
+                      :suite (str "nightly")))
+        longer))))
+
+(type fail-the-new-attempt
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn fail-the-new-attempt (repo _commit)
+  (check-in-state repo (ref (str "failed-for-good+passed"))))
+
+(type list-a-new-run
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn list-a-new-run (repo commit)
+  (let-try (runs (list-first-runs repo commit))
+    (let (longer runs)
+      (push! longer
+             (assoc (a-ci-run)
+                    :id (str "nightly")
+                    :suite (str "nightly")
+                    :progress (a-finished-attempt 1)))
+      (ok longer))))
+
+(type list-a-new-attempt
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn list-a-new-attempt (repo commit)
+  (map-ok (list-first-runs repo commit)
+    (fn (runs)
+      (collect (map runs
+                 (fn (run)
+                   (assoc (clone run) :progress (a-finished-attempt 2))))))))
+
+(type list-first-runs
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn list-first-runs (repo commit)
+  (read-commit-runs (ref (table-host)) repo commit))
+
+(type settled-in
+  (fn ((ref str)) (option known-commit)))
+
+(defn settled-in (commits)
+  (clone (:known (read-with (table-host) commits (ref none)))))
+
+(type read-with
+  (fn (code-host (ref str)
+                 (ref (option known-commit)))
+    newest-read))
+
+(defn read-with (host commits known)
+  (unwrap-ok (read-main-finding (ref host) commits known)))
+
+(type refuse-new-runs
+  (fn ((ref str) (ref string))
+    (result (vec ci-run) host-failure)))
+
+(defn refuse-new-runs (repo commit)
+  (if (contains? commit "#new")
+    (err (refused-command))
+    (list-first-runs repo commit)))
 
 (deftest takes-the-finding-of-the-newest-commit-that-has-a-verdict
   (let (host (assoc (a-code-host)
@@ -194,7 +299,7 @@
 
 (deftest returns-the-failure-of-a-read
   (let (host (assoc (a-code-host) :commit-checks refuse-checks))
-    (assert (err? (read-main-finding (ref host) "/repo")))))
+    (assert (err? (read-main-finding (ref host) "/repo" (ref none))))))
 
 (deftest stays-red-above-a-green-commit-when-the-third-attempt-is-cancelled
   (let (host (assoc (a-code-host)
@@ -207,3 +312,50 @@
          (assert (= (:head state) "running"))
          (assert (not= (:verdict state) main-verdict/green))))
       (_ (assert false)))))
+
+(deftest knows-no-commit-whose-missing-check-may-still-start
+  (let (host (assoc (table-host) :commit-runs refuse-runs)
+        next (read-with host "passed+unreported" (ref none)))
+    (assert (none? (clone (:known next))))
+    (assert (= (:runs-failure next)
+               (some (refused-command))))))
+
+(deftest makes-a-known-commit-unknown-when-a-new-run-fails
+  (let (next (read-after (assoc (table-host)
+                                :commit-checks fail-the-new-run
+                                :commit-runs list-a-new-run)))
+    (assert (none? (clone (:known next))))
+    (assert (= (:found next)
+               (main-finding/rerun-due (assoc (a-due-rerun)
+                                              :commit (str "passed+passed#old")
+                                              :runs (vec (str "nightly"))))))))
+
+(deftest makes-a-known-commit-unknown-when-a-new-attempt-fails
+  (let (next (read-after (assoc (table-host)
+                                :commit-checks fail-the-new-attempt
+                                :commit-runs list-a-new-attempt)))
+    (assert (none? (clone (:known next))))
+    (assert (= (:found next)
+               (main-finding/settled (assoc
+                                       (a-main-state)
+                                       :verdict (main-verdict/red (vec (str "check")
+                                                                       (str "check")))
+                                       :head (str "passed+passed#old")))))))
+
+(deftest keeps-the-known-commit-while-the-runs-of-a-newer-one-are-unreadable
+  (let (known (settled-in "passed+passed#old")
+        host (assoc (table-host) :commit-runs refuse-new-runs)
+        next (read-with host
+                        "passed+passed#new passed+passed#old"
+                        (ref known)))
+    (assert (= (:found next)
+               (main-finding/settled (assoc (a-main-state)
+                                            :head (str "passed+passed#new")))))
+    (assert (= (:known next) known))
+    (assert (= (:runs-failure next)
+               (some (refused-command))))))
+
+(deftest returns-no-failure-of-runs-that-it-read
+  (assert (none? (clone (:runs-failure (read-with (table-host)
+                                                  "passed+unreported"
+                                                  (ref none)))))))

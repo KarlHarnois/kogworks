@@ -1,0 +1,294 @@
+(use code-host/code-host code-host)
+(use code-host/commit-check commit-check)
+(use code-host/required-checks required-checks)
+(use controller/main-branch/history/history-read read-history)
+(use controller/main-branch/history/main-history main-history)
+
+(use controller/main-branch/main-read newest-read
+                                      read-main-finding)
+
+(use controller/main-branch/main-recovery known-recovery)
+
+(use controller/main-branch/main-finding finding->state
+                                         main-finding)
+
+(use controller/main-branch/main-state main-verdict red?)
+
+(use controller/main-branch/walk/known-commit known-at
+                                              known-commit)
+
+(use code-host/host-failure host-failure)
+(use support/factories/main-states a-main-state)
+(use support/factories/required-checks a-required-checks)
+
+(use support/main-branch/state-table-host check-in-state
+                                          guarded-host
+                                          table-host)
+
+(def states
+  (vec "passed" "failed-once" "failed-for-good" "recovered"
+       "pending" "rerunning" "cancelled" "unreported"
+       "skipped" "flaked" "passed-again-running"
+       "flaked-again-running" "recovered-again-running"))
+
+(type require-one-check
+  (fn ((ref str) (ref string))
+    (result required-checks host-failure)))
+
+(defn require-one-check (_repo _branch)
+  (ok (assoc (a-required-checks)
+             :names (vec (str "check")))))
+
+(type for-each-known-pair
+  (fn ((fn ((ref string)
+            (ref (option known-commit)))
+         unit))
+    unit))
+
+(defn for-each-known-pair (test)
+  (for-each (iter (every-commit "old"))
+    (fn (candidate)
+      (for-each (iter (every-commit "oldest"))
+        (fn (oldest)
+          (let (commits (str candidate " " oldest)
+                known (settled-in (as-str commits)))
+            (if (knows? (ref known) candidate)
+              (test (ref commits) (ref known))
+              (do))))))))
+
+(type every-commit
+  (fn ((ref str)) (vec string)))
+
+(defn every-commit (label)
+  (let (commits (vec))
+    (for-each (iter states)
+      (fn (check)
+        (for-each (iter states)
+          (fn (factory)
+            (push! commits (str check "+" factory "#" label))))))
+    commits))
+
+(type knows?
+  (fn ((ref (option known-commit))
+       (ref string))
+    bool))
+
+(defn knows? (known commit)
+  (some? (known-at known commit)))
+
+(type history-of
+  (fn ((ref str) (ref (option known-commit)))
+    main-history))
+
+(defn history-of (commits known)
+  (unwrap-ok (read-history (ref (table-host)) commits known)))
+
+(type fail-every-check-for-good
+  (fn ((ref str) (ref string))
+    (result (vec commit-check) host-failure)))
+
+(defn fail-every-check-for-good (repo _commit)
+  (map-ok (check-in-state repo
+                          (ref (str "failed-for-good+failed-for-good")))
+          (fn (checks)
+            (collect (map checks
+                       (fn (check)
+                         (assoc (clone check) :suite (str "app"))))))))
+
+(type red-head
+  (fn ((ref main-finding))
+    (option string)))
+
+(defn red-head (finding)
+  (match (finding->state finding)
+    ((some state)
+     (if (red? (:verdict state))
+       (some (clone (:head state)))
+       none))
+    (none none)))
+
+(type settled-name
+  (fn ((ref str)) string))
+
+(defn settled-name (commits)
+  (match (settled-in commits)
+    ((some known) (clone (:commit (:settled known))))
+    (none (str "none"))))
+
+(type settled-in
+  (fn ((ref str)) (option known-commit)))
+
+(defn settled-in (commits)
+  (clone (:known (walked (table-host) commits (ref none)))))
+
+(type walked
+  (fn (code-host (ref str)
+                 (ref (option known-commit)))
+    newest-read))
+
+(defn walked (host commits known)
+  (unwrap-ok (read-main-finding (ref host) commits known)))
+
+(type red-main-at
+  (fn ((ref str) (vec string))
+    main-finding))
+
+(defn red-main-at (commit broken)
+  (main-finding/settled (assoc (a-main-state)
+                               :head (str commit)
+                               :verdict (main-verdict/red broken))))
+
+(deftest a-walk-from-a-known-commit-finds-what-a-full-walk-finds
+  (for-each-known-pair
+    (fn (older known)
+      (for-each (iter (every-commit "new"))
+        (fn (newer)
+          (let (commits (str newer " " older))
+            (assert (= (:found (walked (guarded-host) (as-str commits) known))
+                       (:found (walked (table-host)
+                                       (as-str commits)
+                                       (ref none))))
+                    commits)))))))
+
+(deftest a-history-from-a-known-commit-is-the-history-of-a-full-walk
+  (for-each-known-pair (fn (older known)
+                         (for-each (iter (every-commit "new"))
+                           (fn (newer)
+                             (let (commits (str newer " " older))
+                               (assert (= (history-of (as-str commits) known)
+                                          (history-of (as-str commits)
+                                                      (ref none)))
+                                       commits)))))))
+
+(deftest reads-no-check-of-the-newest-commit-once-its-standing-is-known
+  (let (commits "passed+unreported#old passed+unreported#older"
+        known (settled-in commits))
+    (assert (some? (clone known)))
+    (assert (= (:found (walked (guarded-host) commits (ref known)))
+               (:found (walked (table-host) commits (ref none)))))))
+
+(deftest knows-a-new-commit-from-the-commit-known-below-it
+  (let (known (settled-in "passed+unreported#old")
+        next (walked (guarded-host)
+                     "passed+unreported#new passed+unreported#old"
+                     (ref known)))
+    (match (clone (:known next))
+      ((some settled)
+       (assert (= (:commit (:settled settled)) "passed+unreported#new")))
+      (none (assert false)))))
+
+(deftest knows-a-green-commit-below-a-red-one
+  (assert (= (settled-name "failed-for-good+unreported passed+unreported passed+unreported#1")
+             "passed+unreported")))
+
+(deftest keeps-the-known-commit-while-a-newer-one-runs
+  (let (known (settled-in "passed+passed#old")
+        next (walked (guarded-host)
+                     "failed-once+pending passed+passed#old"
+                     (ref known)))
+    (assert (= (:known next) known))))
+
+(deftest knows-no-commit-while-an-older-one-can-still-fail-its-missing-check
+  (for-each (iter (vec "pending" "rerunning" "failed-once"
+                       "cancelled" "passed-again-running"
+                       "flaked-again-running"
+                       "recovered-again-running"))
+            (fn (state)
+              (assert (= (settled-name (as-str (str "passed+unreported passed+"
+                                                    state)))
+                         "none")
+                      state))))
+
+(deftest reads-a-known-commit-again-when-the-required-checks-change
+  (let (known (settled-in "passed+passed#old")
+        host (assoc (guarded-host) :required-checks require-one-check))
+    (assert (err? (read-main-finding (ref host)
+                                     "passed+passed#old"
+                                     (ref known))))))
+
+(deftest the-history-stops-at-the-known-commit-below-a-red-one
+  (let (known (settled-in "passed+unreported#old")
+        commits "passed+passed failed-for-good+unreported passed+unreported#old"
+        history (unwrap-ok (read-history (ref (guarded-host))
+                                         commits
+                                         (ref known))))
+    (assert (= (:recovery history)
+               (:recovery (unwrap-ok (read-history (ref (table-host))
+                                                   commits
+                                                   (ref none))))))
+    (assert (not= (:recovery history) known-recovery/absent))))
+
+(deftest the-history-reads-below-the-known-commit-to-find-the-last-red-one
+  (let (known (settled-in "passed+passed#new passed+failed-for-good")
+        history (unwrap-ok (read-history
+                             (ref (table-host))
+                             "passed+passed#new passed+failed-for-good"
+                             (ref known))))
+    (assert (not= (:recovery history) known-recovery/absent))))
+
+(deftest knows-no-commit-while-a-check-that-passed-runs-again
+  (for-each (iter (vec "passed-again-running"
+                       "flaked-again-running"
+                       "recovered-again-running"))
+            (fn (state)
+              (assert (= (settled-name (as-str (str state "+passed")))
+                         "none")
+                      state))))
+
+(deftest reads-no-check-of-a-known-commit-whose-runs-stay-the-same
+  (let (commits "passed+passed#old"
+        known (settled-in commits))
+    (assert (= (:known (walked (guarded-host) commits (ref known)))
+               known))))
+
+(deftest knows-a-commit-for-the-new-required-checks-after-they-change
+  (let (commits "passed+passed#old"
+        known (settled-in commits)
+        next (walked (assoc (table-host) :required-checks require-one-check)
+                     commits
+                     (ref known))
+        guarded (assoc (guarded-host) :required-checks require-one-check))
+    (assert (ok? (read-main-finding (ref guarded) commits (:known next))))))
+
+(deftest sees-a-failure-without-a-ci-run-only-once-a-newer-commit-reports-it
+  (let (host (assoc (table-host)
+                    :commit-checks fail-every-check-for-good)
+        known (settled-in "passed+passed#old"))
+    (assert (= (:found (walked (clone host) "passed+passed#old" (ref known)))
+               (main-finding/settled (assoc (a-main-state)
+                                            :head (str "passed+passed#old")))))
+    (assert (= (red-head (:found (walked host
+                                         "passed+passed#new passed+passed#old"
+                                         (ref known))))
+               (some (str "passed+passed#new"))))))
+
+(deftest keeps-the-broken-checks-of-older-commits-through-two-known-commits
+  (let (older "passed+unreported#old unreported+recovered#old"
+        first-known (settled-in older)
+        both (str "passed+unreported#new " older)
+        next (walked (guarded-host)
+                     (as-str both)
+                     (ref first-known))
+        commits (str "failed-for-good+unreported " both))
+    (assert (some? (known-at (:known next)
+                             (ref (str "passed+unreported#new")))))
+    (assert (= (:found (walked (guarded-host)
+                               (as-str commits)
+                               (:known next)))
+               (:found (walked (table-host)
+                               (as-str commits)
+                               (ref none)))))))
+
+(deftest a-known-commit-keeps-the-broken-checks-of-a-commit-that-is-no-longer-recent
+  (let (known (settled-in "passed+unreported#2 unreported+recovered#1")
+        newest "failed-for-good+unreported#3"
+        recent "failed-for-good+unreported#3 passed+unreported#2")
+    (assert (= (:found (walked (guarded-host) recent (ref known)))
+               (red-main-at newest
+                            (vec (str "check")
+                                 (str "check")
+                                 (str "factory")
+                                 (str "factory")))))
+    (assert (= (:found (walked (table-host) recent (ref none)))
+               (red-main-at newest
+                            (vec (str "check") (str "check")))))))

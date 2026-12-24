@@ -1,0 +1,91 @@
+(use support/factories/worlds a-listed-session a-world)
+
+(use support/fixtures/convergence-fixture caller-end
+                                          fixture-error
+                                          listed-state
+                                          prepare-world
+                                          read-changes
+                                          read-violations
+                                          run-fake
+                                          set-stop-point
+                                          stop-point
+                                          stop-setting)
+
+(type changes-after
+  (fn ((ref str) (ref str) (vec string))
+    (result (vec string) fixture-error)))
+
+(defn changes-after (name program args)
+  (let (root (fake-root name))
+    (let-try (_ (prepare-world (ref root) (a-world))
+              _ (run-fake (ref root) program args))
+      (read-changes (ref root)))))
+
+(type violations-of-send-to
+  (fn ((ref str) listed-state)
+    (result (vec string) fixture-error)))
+
+(defn violations-of-send-to (name session-state)
+  (let (root (fake-root name)
+        session (assoc (a-listed-session)
+                       :name (str "fake-session")
+                       :state session-state))
+    (let-try (_ (prepare-world (ref root)
+                               (assoc (a-world) :runner (vec session)))
+              _ (run-fake (ref root)
+                          "ringleader"
+                          (vec (str "send") (str "fake-session"))))
+      (read-violations (ref root)))))
+
+(type end-of-unknown-command
+  (fn ((ref str) stop-point)
+    (result caller-end fixture-error)))
+
+(defn end-of-unknown-command (name stop-point)
+  (let (root (fake-root name))
+    (let-try (_ (prepare-world (ref root) (a-world))
+              _ (set-stop-point (ref root)
+                                (stop-setting/stop-at stop-point)))
+      (run-fake (ref root)
+                "rmap"
+                (vec (str "fake-verb"))))))
+
+(defn fake-root (name)
+  (str "target/knave/convergence-fakes-tests/" name))
+
+(deftest a-known-read-is-no-change
+  (assert (= (unwrap-ok (changes-after "known-read" "rmap"
+                                       (vec (str "item") (str "list"))))
+             (vec))))
+
+(deftest an-unknown-command-of-each-fake-is-a-change
+  (for-each (vec "rmap" "ringleader" "gh" "git")
+    (fn (program)
+      (assert (= (unwrap-ok (changes-after (as-str (str "unknown-" program))
+                                           program
+                                           (vec (str "fake-verb")
+                                                (str "fake-noun"))))
+                 (vec (str program " fake-verb fake-noun")))))))
+
+(deftest a-known-gh-api-path-with-an-unknown-flag-is-a-change
+  (assert (= (unwrap-ok (changes-after "gh-api-write" "gh"
+                                       (vec (str "api")
+                                            (str "repos/{owner}/{repo}/commits/fake/pulls")
+                                            (str "--method")
+                                            (str "POST"))))
+             (vec (str "gh api repos/{owner}/{repo}/commits/fake/pulls")))))
+
+(deftest the-controller-stops-after-an-unknown-command
+  (assert (= (unwrap-ok (end-of-unknown-command "unknown-stop"
+                                                (stop-point/after-change 1)))
+             caller-end/stopped)))
+
+(deftest a-send-to-a-working-session-is-no-violation
+  (assert (= (unwrap-ok (violations-of-send-to "send-working"
+                                               listed-state/working))
+             (vec))))
+
+(deftest a-send-to-an-exited-session-is-a-violation
+  (assert (= (unwrap-ok (violations-of-send-to "send-exited"
+                                               listed-state/exited))
+             (vec (str "ringleader send to session fake-session that is not working")))))
