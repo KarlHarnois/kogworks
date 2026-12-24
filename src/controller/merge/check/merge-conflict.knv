@@ -12,10 +12,7 @@
 (use code-host/branch-update branch-update refused-update
                              refused-update->text)
 
-(use code-host/code-host code-host update-branch
-                         view-pull-request)
-
-(use code-host/pull-request-view pull-request-view)
+(use code-host/code-host update-branch view-pull-request)
 (use controller/worker/hand-back-route hand-back-route)
 
 (use controller/worker/revived revived revived-map
@@ -23,9 +20,9 @@
 
 (use controller/merge/merge-outcome conflict-resolution)
 (use controller/worker/hand-back-record hand-back-reason)
-(use controller/merge/check/merge-target-record merge-target)
 (use controller/merge/merge-command-run run-rmap-merge-step)
-(use controller/rmap/program/rmap-access rmap-access)
+(use controller/merge/check/viewed-build viewed-build)
+(use code-host/pull-request-view pull-request-view)
 
 (export read-moved-head resolve-conflict send-refused-back)
 
@@ -33,99 +30,108 @@
 
 (def head-read-delay-seconds 2)
 
-(defstruct branch-conflict
-  :base string
-  :failure update-failure)
-
 (defenum update-failure
   (refused refused-update)
   (stalled string))
 
 (type resolve-conflict
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref code-host)
-       (ref string)
-       (ref merge-target)
-       (ref pull-request-view))
+  (fn ((ref hand-back-route) (ref viewed-build))
     (revived (result conflict-resolution controller-error))))
 
-(defn resolve-conflict (rmap repo route host item target view)
-  (match (update-branch host repo (:pull-request target))
-    ((ok (branch-update/requested command))
-     (record-updated-head rmap repo route host item target
-                          view command))
-    ((ok (branch-update/refused refused))
-     (send-refused-back rmap repo route item target view refused))
-    ((err failure)
-     (unrevived (after-change "merge" item (err failure))))))
+(defn resolve-conflict (route build)
+  (let (session (:session route)
+        target (:target build))
+    (match (update-branch (:code-host session)
+                          (as-str (:repo session))
+                          (:pull-request target))
+      ((ok (branch-update/requested command))
+       (record-updated-head route build command))
+      ((ok (branch-update/refused refused))
+       (send-refused-back route build refused))
+      ((err failure)
+       (unrevived (after-change "merge" (:id target) (err failure)))))))
 
-(defn send-refused-back (rmap repo route item target view refused)
-  (send-conflict-back rmap repo route item target
-                      (->branch-conflict :base (clone (:base view))
-                                         :failure (update-failure/refused
-                                                    refused))))
+(defn send-refused-back (route build refused)
+  (send-conflict-back route build
+                      (update-failure/refused refused)))
 
-(defn read-moved-head (repo host target read)
-  (let-try (view (view-pull-request host repo (:pull-request target)))
+(defn read-moved-head (session target read)
+  (let-try (view (view-pull-request (:code-host session)
+                                    (as-str (:repo session))
+                                    (:pull-request target)))
     (if (= (:head view) (:head target))
-      (wait-for-head repo host target read)
+      (wait-for-head session target read)
       (ok (some view)))))
 
-(defn record-updated-head (rmap repo route host item target view command)
-  (match (after-change "merge" item
-                       (read-moved-head repo host target 1))
+(type record-updated-head
+  (fn ((ref hand-back-route) (ref viewed-build) string)
+    (revived (result conflict-resolution controller-error))))
+
+(defn record-updated-head (route build command)
+  (match (after-change "merge"
+                       (:id (:target build))
+                       (read-moved-head (:session route) (:target build) 1))
     ((ok moved)
-     (record-moved-or-send-back rmap repo route item target
-                                view command moved))
+     (record-moved-or-send-back route build command moved))
     ((err failure) (unrevived (err failure)))))
 
-(defn record-moved-or-send-back (rmap repo route item target view command moved)
+(type record-moved-or-send-back
+  (fn ((ref hand-back-route)
+       (ref viewed-build)
+       string
+       (option pull-request-view))
+    (revived (result conflict-resolution controller-error))))
+
+(defn record-moved-or-send-back (route build command moved)
   (match moved
     ((some moved)
-     (unrevived (map-ok (run-rmap-merge-step
-                          rmap repo item
-                          (record-head-command item (:head moved)))
+     (unrevived (map-ok (run-rmap-merge-step (:rmap (:session route))
+                                             (as-str (:repo (:session route)))
+                                             (:id (:target build))
+                                             (record-head-command
+                                               (:id (:target build))
+                                               (:head moved)))
                         (fn (_) conflict-resolution/updated))))
-    (none (send-conflict-back rmap repo route item target
-                              (->branch-conflict :base (clone (:base view))
-                                                 :failure (update-failure/stalled
-                                                            command))))))
+    (none (send-conflict-back route build
+                              (update-failure/stalled command)))))
 
-(defn wait-for-head (repo host target read)
+(defn wait-for-head (session target read)
   (if (>= read head-reads)
     (ok none)
     (do
       (sleep (seconds head-read-delay-seconds))
-      (read-moved-head repo host target (inc read)))))
+      (read-moved-head session target (inc read)))))
 
 (type send-conflict-back
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref string)
-       (ref merge-target)
-       branch-conflict)
+  (fn ((ref hand-back-route) (ref viewed-build) update-failure)
     (revived (result conflict-resolution controller-error))))
 
-(defn send-conflict-back (rmap repo route item target conflict)
-  (revived-map (send-build-back
-                 rmap repo route item target
-                 (->hand-back-request
-                   :reason (hand-back-reason/conflict (clone (:base conflict)))
-                   :message (rebase-message item target conflict)))
-               (fn (sent)
-                 (map-ok sent
-                   (fn (outcome) (conflict-resolution/handed-back outcome))))))
+(defn send-conflict-back (route build failure)
+  (let (session (:session route)
+        target (:target build)
+        base (clone (:base (:view build))))
+    (revived-map (send-build-back (:rmap session)
+                                  (as-str (:repo session))
+                                  route
+                                  (:id target)
+                                  target
+                                  (->hand-back-request
+                                    :reason (hand-back-reason/conflict base)
+                                    :message (rebase-message build failure)))
+                 (fn (sent)
+                   (map-ok sent
+                     (fn (outcome)
+                       (conflict-resolution/handed-back outcome)))))))
 
-(defn rebase-message (item target conflict)
-  (str "rebase: " item ": PR "
-       (:pull-request target)
+(defn rebase-message (build failure)
+  (str "rebase: "
+       (:id (:target build))
+       ": PR "
+       (:pull-request (:target build))
        " has merge conflicts and "
-       (update-failure->text (:failure conflict))
+       (update-failure->text failure)
        ". Rebase the pull request branch on "
-       (:base conflict)
+       (:base (:view build))
        ", push it, and record"
        " a fixed report with the new head. A fresh review is needed"
        " at the new head."))

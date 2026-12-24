@@ -18,13 +18,11 @@
 
 (use controller/merge/check/merge-approval merge-approval)
 (use code-host/branch-update branch-update)
-
-(use code-host/code-host code-host update-branch
-                         view-pull-request)
-
+(use code-host/code-host update-branch view-pull-request)
 (use controller/merge/check/merge-target-record merge-target)
 (use controller/merge/check/merge-target read-merge-target)
-(use controller/rmap/program/rmap-access rmap-access)
+(use controller/session/session-route session-route)
+(use controller/merge/check/viewed-build ->viewed-build)
 
 (use controller/worker/revived revived revived-map
                                unrevived)
@@ -44,73 +42,65 @@
                          (not (contains? settled (clone (:id item)))))))
                 (fn (item) (clone (:id item))))))
 
-(defn refresh-builds (rmap repo route host ids)
+(defn refresh-builds (route ids)
   (collect (map (iter ids)
-             (fn (item) (refresh-build rmap repo route host item)))))
+             (fn (item) (refresh-build route item)))))
 
 (type update-build-branch
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref code-host)
-       (ref string)
-       (ref merge-target))
+  (fn ((ref hand-back-route) (ref merge-target))
     (revived refresh-outcome)))
 
-(defn update-build-branch (rmap repo route host item target)
-  (match (update-branch host repo (:pull-request target))
-    ((ok (branch-update/requested _))
-     (unrevived (record-moved-head rmap repo host item target)))
-    ((ok (branch-update/refused refused))
-     (send-back-if-conflicting rmap repo route host item
-                               target refused))
-    ((err failure)
-     (unrevived (refresh-outcome/failed
-                  (after-change-failure "merge" item failure))))))
+(defn update-build-branch (route target)
+  (let (session (:session route))
+    (match (update-branch (:code-host session)
+                          (as-str (:repo session))
+                          (:pull-request target))
+      ((ok (branch-update/requested _))
+       (unrevived (record-moved-head session target)))
+      ((ok (branch-update/refused refused))
+       (send-back-if-conflicting route target refused))
+      ((err failure)
+       (unrevived (refresh-outcome/failed
+                    (after-change-failure "merge" (:id target) failure)))))))
 
 (defn refreshable-listing? (item)
   (and (= (:kind item) item-kind/build)
        (not= (refresh-rule-of (:status item)) refresh-rule/never)))
 
 (type refresh-build
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref code-host)
-       (ref string))
+  (fn ((ref hand-back-route) (ref string))
     (revived refresh-outcome)))
 
-(defn refresh-build (rmap repo route host item)
-  (match (read-merge-target rmap repo item)
-    ((ok target)
-     (refresh-target rmap repo route host item target))
-    ((err _) (unrevived refresh-outcome/skipped))))
+(defn refresh-build (route item)
+  (let (session (:session route))
+    (match (read-merge-target (:rmap session)
+                              (as-str (:repo session))
+                              item)
+      ((ok target) (refresh-target route (ref target)))
+      ((err _) (unrevived refresh-outcome/skipped)))))
 
-(defn refresh-target (rmap repo route host item target)
+(defn refresh-target (route target)
   (if (approved-build? target)
-    (revived-map (refresh-approved rmap repo route host item target)
-                 skip-outage)
+    (revived-map (refresh-approved route target) skip-outage)
     (unrevived refresh-outcome/skipped)))
 
 (type refresh-approved
-  (fn ((ref rmap-access)
-       (ref str)
-       (ref hand-back-route)
-       (ref code-host)
-       (ref string)
-       (ref merge-target))
+  (fn ((ref hand-back-route) (ref merge-target))
     (revived refresh-outcome)))
 
-(defn refresh-approved (rmap repo route host item target)
-  (match (before-change "merge" item
-                        (view-pull-request host repo (:pull-request target)))
-    ((ok view)
-     (update-if-needed rmap repo route host item target view))
-    ((err failure) (unrevived (refresh-outcome/failed failure)))))
+(defn refresh-approved (route target)
+  (let (session (:session route))
+    (match (before-change "merge"
+                          (:id target)
+                          (view-pull-request (:code-host session)
+                                             (as-str (:repo session))
+                                             (:pull-request target)))
+      ((ok view) (update-if-needed route target view))
+      ((err failure) (unrevived (refresh-outcome/failed failure))))))
 
-(defn update-if-needed (rmap repo route host item target view)
+(defn update-if-needed (route target view)
   (if (update-needed? (ref view))
-    (update-build-branch rmap repo route host item target)
+    (update-build-branch route target)
     (unrevived refresh-outcome/skipped)))
 
 (defn approved-build? (target)
@@ -125,14 +115,21 @@
     (in-review refresh-rule/when-approved)
     (_ refresh-rule/never)))
 
-(defn record-moved-head (rmap repo host item target)
-  (match (read-moved-head repo host target 1)
+(type record-moved-head
+  (fn ((ref session-route) (ref merge-target))
+    refresh-outcome))
+
+(defn record-moved-head (session target)
+  (match (read-moved-head session target 1)
     ((ok (some moved))
-     (record-head rmap repo item target moved))
+     (record-head session
+                  (->viewed-build :target (clone target) :view moved)))
     ((ok none) refresh-outcome/requested)
     ((err _) refresh-outcome/requested)))
 
-(defn record-head (rmap repo item target moved)
-  (match (record-merged-head rmap repo item target moved)
+(defn record-head (session build)
+  (match (record-merged-head (:rmap session)
+                             (as-str (:repo session))
+                             (ref build))
     ((ok _) refresh-outcome/refreshed)
     ((err failure) (refresh-outcome/failed failure))))
