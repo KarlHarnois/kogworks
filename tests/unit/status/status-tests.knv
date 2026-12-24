@@ -1,9 +1,10 @@
 (use support/factories/merge-days a-calendar-day
                                   a-day-count)
 
-(use text/text-width repeated)
+(use text/text-width display-width repeated)
 (use json/fields field-error)
 (use support/factories/listed-items a-listed-item)
+(use support/factories/target-waits a-target-wait)
 (use controller/item/list/active-items active-count)
 (use controller/item/item-status item-status)
 (use controller/item/output-error output-error)
@@ -18,12 +19,30 @@
 
 (use status/active-table ->active-item build-progress)
 (use status/report ->roadmap-status report-lines)
-(use status/target-wait ->target-wait chain-of waiting-ids)
+(use status/target-wait chain-of waiting-ids)
 (use controller/item/item-kind item-kind)
 
-(use status/rmap-output parse-blocked-item
+(use status/rmap-output ->proposed-decision
+                        parse-blocked-item
                         parse-decision-list
                         parse-pull-request)
+
+(def narrowest-fitted-width 60)
+
+(def long-roadmap
+  "roadmap-with-a-name-of-forty-characters1")
+
+(defn waiting-screen (width roadmap)
+  (report-lines width
+                (ref (assoc (fixture-status (some (assoc (a-target-wait)
+                                                         :target (str "rm-82d1")
+                                                         :waiting (many-ids)
+                                                         :chain (many-ids))))
+                            :roadmap (str roadmap)))))
+
+(defn many-ids ()
+  (collect (map (range 1000 1030)
+             (fn (number) (str "rm-" number)))))
 
 (defn fixture-status (target)
   (let (items (items-of (parse-item-list (as-str (fixture "item-list.json"))))
@@ -101,7 +120,8 @@
     (assert (= (:status (at items 0))
                (item-status/other (str "lost"))))
     (assert (= (active-count (ref items)) 0))
-    (assert (= (report-lines (ref (->roadmap-status
+    (assert (= (report-lines none
+                             (ref (->roadmap-status
                                     :roadmap (str "rm1")
                                     :roadmap-items (clone items)
                                     :merges (vec)
@@ -191,13 +211,14 @@
                (vec)))))
 
 (deftest report-lines-print-the-screen
-  (assert (= (report-lines (ref (fixture-status
-                                  (some (->target-wait
-                                          :target (str "rm-82d1")
-                                          :waiting (waiting-ids (ref (fixture-graph))
-                                                                "rm-82d1")
-                                          :chain (chain-of (ref (fixture-graph))
-                                                           "rm-82d1"))))))
+  (assert (= (report-lines none
+                           (ref (fixture-status
+                                  (some (assoc (a-target-wait)
+                                               :target (str "rm-82d1")
+                                               :waiting (waiting-ids (ref (fixture-graph))
+                                                                     "rm-82d1")
+                                               :chain (chain-of (ref (fixture-graph))
+                                                                "rm-82d1"))))))
              (vec (str "Roadmap rm1: 1 of 6 items done (16%)")
                   (str)
                   (str "Merges per day")
@@ -219,11 +240,11 @@
                                  :merges (vec)
                                  :active (vec)
                                  :decisions (vec)
-                                 :target (some (->target-wait :target (str
-                                                                        "rm-1")
-                                                              :waiting (vec)
-                                                              :chain (vec)))))
-    (assert (= (report-lines (ref status))
+                                 :target (some (assoc (a-target-wait)
+                                                      :target (str "rm-1")
+                                                      :waiting (vec)
+                                                      :chain (vec)))))
+    (assert (= (report-lines none (ref status))
                (vec (str "Roadmap empty: 0 of 0 items done (0%)")
                     (str)
                     (str "Merges per day")
@@ -242,11 +263,53 @@
                                  :merges (vec)
                                  :active (vec)
                                  :decisions (vec)
-                                 :target (some (->target-wait
+                                 :target (some (assoc
+                                                 (a-target-wait)
                                                  :target (str "rm-1")
                                                  :waiting (vec (str "rm-2"))
                                                  :chain (vec (str "rm-2"))))))
-    (assert (contains? (report-lines (ref status))
+    (assert (contains? (report-lines none (ref status))
                        (str "Longest chain (1 item): rm-2")))
-    (assert (contains? (report-lines (ref status))
+    (assert (contains? (report-lines none (ref status))
                        (str "rm-1 waits on 1 item: rm-2")))))
+
+(deftest report-lines-fit-the-width
+  (for-each (range narrowest-fitted-width 120)
+    (fn (width)
+      (assert (every? (iter (waiting-screen (some width) long-roadmap))
+                (fn (line)
+                  (<= (display-width (as-str line)) width))))
+      (assert (every? (iter (waiting-screen (some width)
+                                            (as-str (repeated "roadmap" 20))))
+                      (fn (line)
+                        (<= (display-width (as-str line)) width)))))))
+
+(deftest report-lines-shorten-a-roadmap-name-wider-than-its-line
+  (let (name (repeated "roadmap" 10))
+    (assert (contains? (waiting-screen (some 60) (as-str name))
+                       (str "  " (repeated "roadmap" 8) "…:")))
+    (assert (contains? (waiting-screen (some 59) (as-str name))
+                       (str "  " name ":")))
+    (assert (contains? (waiting-screen none (as-str name))
+                       (str "Roadmap " name ": 1 of 6 items done (16%)")))))
+
+(deftest report-lines-print-each-id-whole-at-any-width
+  (for-each (range 1 narrowest-fitted-width)
+    (fn (width)
+      (let (text (join (waiting-screen (some width) long-roadmap) "\n"))
+        (assert (every? (iter (many-ids))
+                  (fn (id) (contains? text (as-str id)))))
+        (assert (every? (vec long-roadmap "rm-dfab"
+                             "rm-1aca" "rm-4e72" "rm-82d1")
+                        (fn (id)
+                          (contains? text (as-str (str id))))))))))
+
+(deftest report-lines-shorten-a-long-decision-title
+  (let (status (assoc (fixture-status none)
+                      :decisions (vec (->proposed-decision
+                                        :id (str "rm-4e72")
+                                        :title (repeated "color " 20)))))
+    (assert (contains? (report-lines (some 30) (ref status))
+                       (str "  rm-4e72  color color color …")))
+    (assert (contains? (report-lines none (ref status))
+                       (str "  rm-4e72  " (repeated "color " 20))))))
