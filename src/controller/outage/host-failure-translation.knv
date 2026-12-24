@@ -1,0 +1,73 @@
+(module
+  "Translates a code host failure into the controller error of the item, the action and the stage it failed in.")
+
+(use code-host/host-failure host-failure)
+
+(use controller/failure/action-failure ->action-failure
+                                       command-effect)
+
+(use controller/failure/failure controller-error)
+(use controller/failure/merge-error merge-error)
+(use controller/failure/merge-failure item-command-failure)
+
+(use controller/outage/host-outage ->action-outage
+                                   ->host-outage
+                                   action-stage host-outage)
+
+(use controller/process/failed-command failed-command)
+
+(export after-change after-change-failure before-change)
+
+(defn before-change (action item result)
+  (map-err result
+    (fn (failure)
+      (staged-failure action-stage/before-change action item
+                      failure))))
+
+(defn after-change (action item result)
+  (map-err result
+    (fn (failure) (after-change-failure action item failure))))
+
+(defn after-change-failure (action item failure)
+  (staged-failure action-stage/after-change action item
+                  failure))
+
+(type staged-failure
+  (fn (action-stage (ref str) (ref string) host-failure)
+    controller-error))
+
+(defn staged-failure (stage action item failure)
+  (match failure
+    ((retryable host-name failed)
+     (controller-error/outage (->action-outage
+                                :action (str action)
+                                :stage stage
+                                :outage (item-outage item host-name failed))))
+    ((lasting failed) (item-command-failure item (ref failed)))
+    ((fetch-failed failed) (item-fetch-failure item failed))
+    ((settings-refused detail)
+     (controller-error/merge-failed (merge-error/settings-refused (clone item)
+                                                                  detail)))))
+
+(type item-outage
+  (fn ((ref string) string failed-command) host-outage))
+
+(defn item-outage (item host-name failed)
+  (->host-outage :host-name host-name
+                 :item (clone item)
+                 :command (clone (:command failed))
+                 :code (:code failed)
+                 :detail (clone (:detail failed))))
+
+(type item-fetch-failure
+  (fn ((ref string) failed-command) controller-error))
+
+(defn item-fetch-failure (item failed)
+  (controller-error/command-failed (->action-failure
+                                     :effect command-effect/no-ledger-change
+                                     :action (str "review")
+                                     :item (some (clone item))
+                                     :command (clone (:command failed))
+                                     :code (:code failed)
+                                     :detail (clone (:detail failed))
+                                     :rmap-error none)))
