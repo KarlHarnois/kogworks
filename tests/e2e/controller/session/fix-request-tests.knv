@@ -1,0 +1,149 @@
+(use support/factories/rmap-items ready-list->json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(def read-prompt
+  "1. Run `kog brief build-b` and follow the rules of a fix round.\n2. Run `rmap fix read rm-5a92 --session build-b`.\n3. Fix what the request says.")
+
+(def prompt-send
+  "ringleader send build-b kogworks sent this prompt because rmap holds a fix request on rm-5a92 that this session has not read.")
+
+(def century-seconds 3153600000)
+
+(def clear-send "ringleader send build-b /clear")
+
+(defn setup (name next state)
+  (setup-with name (settings-for next) state))
+
+(defn settings-for (next)
+  (assoc (default-settings (rmap-fixture next)
+                           (ready-list->json (vec)))
+         :stop-after 4))
+
+(defn setup-with (name settings state)
+  (let (root (str "target/knave/controller-tests/fix-request-" name))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root) settings))
+    (write-root-file root "sessions.json" (listing-in state))
+    (write-root-file root "log-rm-5a92.json"
+                     (rmap-fixture "fix-request/log-requested.json"))
+    (write-root-file root "log-rm-5a92-noticed.json"
+                     (rmap-fixture "fix-request/log-delivered.json"))
+    root))
+
+(defn listing-in (state)
+  (replace-text
+    (unwrap-ok (read-text "tests/fixtures/ringleader/list.json"))
+    "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"stopped\""
+    (as-str (str "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\""
+                 state "\""))))
+
+(defn replace-text (text old new)
+  (-> text as-str (split old) collect (join new)))
+
+(defn rmap-fixture (name)
+  (unwrap-ok (read-text (as-str (str "tests/fixtures/rmap/" name)))))
+
+(defn write-root-file (root name text)
+  (unwrap-ok (write-text (as-str (str root "/" name))
+                         (as-str text))))
+
+(defn run-with-stall (root stall)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll")
+                       (str "0")
+                       (str "--session-check")
+                       (str "0")
+                       (str "--stall")
+                       (str stall))))
+
+(defn sequence-text (root)
+  (unwrap-ok (read-text (as-str (str root "/sequence")))))
+
+(defn count-of (text part)
+  (dec (len (collect (split (as-str text) part)))))
+
+(deftest tells-the-worker-once-to-read-its-request-and-prints-nothing
+  (let (root (setup "once"
+                    "fix-request/next-deliver-fixes.json"
+                    "waiting")
+        output (unwrap-ok (run-with-stall root century-seconds)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (contains? (sequence-text root) read-prompt))
+    (assert (= (count-of (sequence-text root) prompt-send) 1))
+    (assert (= (count-of (sequence-text root) clear-send) 1))
+    (assert (not (contains? (stderr-text output) "build-b")))))
+
+(deftest restarts-a-stopped-worker-before-it-delivers-the-request
+  (let (root (setup "stopped"
+                    "fix-request/next-deliver-fixes.json"
+                    "stopped")
+        _ (unwrap-ok (run-with-stall root century-seconds)))
+    (assert (contains? (sequence-text root)
+                       (as-str (str "rmap item notify rm-5a92 --session build-b --notice fix-round-start --json\nringleader restart build-b\n"
+                                    clear-send "\n"
+                                    prompt-send))))))
+
+(deftest reminds-the-worker-after-the-stall-time-without-clearing-it-again
+  (let (root (setup "remind"
+                    "fix-request/next-deliver-fixes.json"
+                    "waiting")
+        output (unwrap-ok (run-with-stall root 0)))
+    (assert (= (count-of (sequence-text root) prompt-send) 3))
+    (assert (= (count-of (sequence-text root) clear-send) 1))
+    (assert (= (count-of (stderr-text output)
+                         "worker  fix request 1 not read · reminded build-b")
+               2))))
+
+(deftest sends-nothing-to-a-worker-that-read-its-request
+  (let (root (setup "read" "fix-request/next-read.json" "waiting"))
+    (write-root-file root "log-rm-5a92.json"
+                     (rmap-fixture "fix-request/log-read.json"))
+    (let (output (unwrap-ok (run-with-stall root century-seconds)))
+      (assert (contains? (stderr-text output) "poll limit"))
+      (assert (not (contains? (sequence-text root)
+                              "ringleader send build-b"))))))
+
+(deftest tells-the-manager-about-a-failed-prompt-and-sends-it-again-after-the-stall-time
+  (let (root (setup-with "failed"
+                         (assoc (settings-for
+                                  "fix-request/next-deliver-fixes.json")
+                                :send-failures 1)
+                         "waiting")
+        output (unwrap-ok (run-with-stall root 0)))
+    (assert (contains? (stderr-text output) "poll limit"))
+    (assert (contains? (sequence-text root)
+                       "ringleader send fake-manager fix: rm-5a92: rmap holds the start of the fix round in session build-b, but its fix prompt failed"))
+    (assert (= (count-of (stderr-text output)
+                         "fix request 1 not read · reminded build-b")
+               2))))
+
+(deftest hands-a-gone-request-fixes-session-over-to-the-manager
+  (let (root (setup "gone"
+                    "fix-request/next-request-fixes.json"
+                    "waiting"))
+    (write-root-file root "sessions.json"
+                     (replace-text (listing-in "waiting")
+                                   "\"name\":\"build-b\""
+                                   "\"name\":\"build-x\""))
+    (unwrap-ok (run-with-stall root century-seconds))
+    (assert (contains? (sequence-text root)
+                       "ringleader send fake-manager request-fixes: rm-5a92: session build-b is gone from the runner. Do not send it the fix list."))))
+
+(deftest sends-nothing-again-when-rmap-dropped-the-notice-that-its-log-holds
+  (let (root (setup "dropped-notice"
+                    "fix-request/next-deliver-fixes.json"
+                    "waiting"))
+    (write-root-file root "log-rm-5a92.json"
+                     (rmap-fixture "fix-request/log-delivered.json"))
+    (let (output (unwrap-ok (run-with-stall root century-seconds)))
+      (assert (contains? (stderr-text output) "poll limit"))
+      (assert (not (contains? (sequence-text root)
+                              "ringleader send build-b"))))))

@@ -1,5 +1,5 @@
 (module
-  "Reads what a session check works from: the runner's sessions in this repository and the rmap event that started each turn.")
+  "Reads what a session check works from: the runner's sessions in this repository and, from the rmap log of each item, the event that started its turn and the time of its last fix round prompt.")
 
 (use controller/failure/failure controller-error)
 (use json json-error->message parse-json)
@@ -17,14 +17,26 @@
 (use controller/session/session-command run-rmap-command
                                         run-runner)
 
+(use controller/session/session-notice ->session-notice
+                                       session-notice
+                                       session-notice-kind)
+
 (use controller/session/session-route runner-of
                                       session-route)
 
 (use controller/session/turn/session-turn session-turn)
-(use controller/session/turn/turn-start with-turn-start)
+
+(use controller/session/turn/turn-start round-prompted-at
+                                        with-turn-start)
+
 (use controller/rmap/program/rmap-command rmap-command->label)
 
-(export read-session-view read-turn-starts)
+(export read-session-view read-turn-starts started-turn
+        turns-of with-round-notices)
+
+(defstruct started-turn
+  :turn session-turn
+  :prompted-at (option int))
 
 (type read-session-view
   (fn ((ref session-route))
@@ -47,7 +59,7 @@
 
 (type read-turn-starts
   (fn ((ref session-route) (vec session-turn))
-    (result (vec session-turn) controller-error)))
+    (result (vec started-turn) controller-error)))
 
 (defn read-turn-starts (route turns)
   (reduce turns (ok (vec))
@@ -58,6 +70,33 @@
             (fn (started)
               (do (push! found started) found))))))))
 
+(type turns-of
+  (fn ((ref (vec started-turn)))
+    (vec session-turn)))
+
+(defn turns-of (started)
+  (collect (map (iter started)
+             (fn (found) (clone (:turn found))))))
+
+(type with-round-notices
+  (fn ((vec session-notice)
+       (ref (vec started-turn))
+       int)
+    (vec session-notice)))
+
+(defn with-round-notices (known started now)
+  (reduce started known
+    (fn (notices found)
+      (match (:prompted-at found)
+        ((some at)
+         (do
+           (push! notices
+                  (->session-notice :item (clone (:item (:turn found)))
+                                    :kind session-notice-kind/fix-round-start
+                                    :age (- now at)))
+           notices))
+        (none notices)))))
+
 (defn listing-failed (route request failure)
   (runner-check-failed (runner-of route)
                        request
@@ -65,7 +104,7 @@
 
 (type read-turn-start
   (fn ((ref session-route) (ref session-turn))
-    (result session-turn controller-error)))
+    (result started-turn controller-error)))
 
 (defn read-turn-start (route turn)
   (let (command (log-command (:item turn)))
@@ -77,4 +116,5 @@
                                     (as-str (str "invalid JSON: "
                                                  (json-error->message failure)))
                                     none))))
-      (ok (with-turn-start (clone turn) (ref log))))))
+      (ok (->started-turn :turn (with-turn-start (clone turn) (ref log))
+                          :prompted-at (round-prompted-at turn (ref log)))))))
