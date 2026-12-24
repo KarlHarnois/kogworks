@@ -1,11 +1,19 @@
 (module
   "Builds the brief and the runner command that start a worker session on its item.")
 
+(use controller/rmap/ready-item ready-item)
+(use process/command command)
+(use factory/governed-repo governed-repo)
+(use files/file-access file-access)
+
 (use controller/brief/worker-values ->worker-values
                                     worker-brief)
 
 (use controller/brief/brief-template fill-brief)
-(use controller/failure/failure runner-failure)
+
+(use controller/failure/failure controller-error
+                                runner-failure)
+
 (use process/path join-path)
 
 (use runner/runner ->start-request command-for
@@ -14,37 +22,64 @@
 (use controller/repo default-branch)
 (use controller/session/scratch/scratch-environment read-brief-scratch)
 
-(export fill-worker-brief start-command worker-prompt)
+(export ->assigned-worker assigned-worker fill-worker-brief
+        start-command worker-prompt)
 
-(defn worker-prompt (files host repo config item session branch)
-  (let-try (base (default-branch repo))
-    (fill-worker-brief files host repo config item session
-                       branch base)))
+(defstruct assigned-worker
+  :item ready-item
+  :session string
+  :branch string)
 
-(defn fill-worker-brief (files host repo config item session branch base)
-  (let-try (scratch (read-brief-scratch repo (as-str session)))
-    (let (path (join-path repo
+(type worker-prompt
+  (fn ((ref file-access)
+       (ref governed-repo)
+       (ref assigned-worker))
+    (result string controller-error)))
+
+(defn worker-prompt (files governed worker)
+  (let-try (base (default-branch (as-str (:path governed))))
+    (fill-worker-brief files governed worker (ref base))))
+
+(type fill-worker-brief
+  (fn ((ref file-access)
+       (ref governed-repo)
+       (ref assigned-worker)
+       (ref string))
+    (result string controller-error)))
+
+(defn fill-worker-brief (files governed worker base)
+  (let-try (scratch (read-brief-scratch (as-str (:path governed))
+                                        (as-str (:session worker))))
+    (let (config (:config governed)
+          path (join-path (as-str (:path governed))
                           (as-str (:brief (:worker config))))
-          values (->worker-values :item (clone (:id item))
+          values (->worker-values :item (clone (:id (:item worker)))
                                   :roadmap (clone (:roadmap config))
-                                  :session (clone session)
-                                  :branch (clone branch)
+                                  :session (clone (:session worker))
+                                  :branch (clone (:branch worker))
                                   :base (clone base)
-                                  :kind (clone (:kind item))
+                                  :kind (clone (:kind (:item worker)))
                                   :runner-program (runner-program (:runner
                                                                     config))
-                                  :host-words (clone (:words host))
+                                  :host-words (clone (:host-words governed))
                                   :scratch scratch))
       (fill-brief files (as-str path) (worker-brief values)))))
 
-(defn start-command (repo config session branch start-point prompt)
-  (let (agent (:agent (:worker config)))
-    (let (request (->start-request :session (clone session)
-                                   :branch (clone branch)
-                                   :base-branch start-point
-                                   :agent (clone agent)
-                                   :repo (str repo)
-                                   :prompt (clone prompt)))
-      (map-err (command-for (:runner config)
-                            (runner-request/start request))
-               runner-failure))))
+(type start-command
+  (fn ((ref governed-repo)
+       (ref assigned-worker)
+       (option string)
+       string)
+    (result command controller-error)))
+
+(defn start-command (governed worker start-point prompt)
+  (let (config (:config governed)
+        request (->start-request :session (clone (:session worker))
+                                 :branch (clone (:branch worker))
+                                 :base-branch start-point
+                                 :agent (clone (:agent (:worker config)))
+                                 :repo (clone (:path governed))
+                                 :prompt prompt))
+    (map-err (command-for (:runner config)
+                          (runner-request/start request))
+             runner-failure)))
