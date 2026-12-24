@@ -8,25 +8,26 @@
 (use controller/failure/logged-failure logged-failure
                                        logged-failure->error)
 
-(use controller/log/failure/told-failure ->told-failure)
+(use controller/log/failure/told-failure ->told-failure
+                                         failure-notice)
+
+(use controller/runner/runner ->send-request
+                              send-refusal-of)
+
+(use controller/session/message/message-send send-message)
 
 (use controller/log/item/item-printer print-failure
                                       print-retrying)
 
 (use controller/failure/failure-plan failure-plan)
 (use controller/log/log-mark last-line later-line)
-(use controller/process execute)
 (use controller/manager/notice/notice-send ->notice-route)
 (use controller/outage/outage-notice-send tell-lasting-outages)
 (use controller/failure/skip/stale-notice-send tell-stale-notices)
-
-(use controller/runner/runner ->send-request
-                              send-command-for)
-
 (use controller/rmap/program/rmap-access rmap-access)
 
-(export ->failure-route failure-route manager-session
-        report-plan send-to-manager)
+(export ->failure-route alert-manager failure-route
+        report-plan)
 
 (defstruct failure-route
   :repo string
@@ -53,15 +54,16 @@
     (later-line (later-line retrying-line outage-line)
                 notice-line)))
 
-(defn manager-session (manager)
-  (map-some (clone manager)
-    (fn (contact)
-      (clone (:session contact)))))
+(type alert-manager
+  (fn ((ref str)
+       (ref (option manager-contact))
+       string)
+    (option failure-notice)))
 
-(defn send-to-manager (repo manager message)
+(defn alert-manager (repo manager message)
   (match manager
-    ((some contact) (send-to-session repo contact message))
-    (none (do))))
+    ((some contact) (some (alert-contact repo contact message)))
+    (none none)))
 
 (type print-retries
   (fn ((ref failure-route) (ref failure-plan))
@@ -94,22 +96,27 @@
   (fn ((ref failure-route) logged-failure) unit))
 
 (defn report-failure (route logged)
-  (do
-    (send-to-manager (:repo route)
-                     (:manager route)
-                     (error->message (logged-failure->error logged)))
+  (let (message (error->message (logged-failure->error (ref logged)))
+        notice (alert-manager (as-str (:repo route))
+                              (:manager route)
+                              message))
     (print-failure (:rmap route)
                    (as-str (:repo route))
                    (:remote route)
-                   (ref (->told-failure :failure logged
-                                        :manager (manager-session (:manager
-                                                                    route)))))
+                   (ref (->told-failure :failure logged :notice notice)))
     (do)))
 
-(defn send-to-session (repo contact message)
-  (let (command (send-command-for (:runner contact)
-                                  (->send-request :session (clone (:session
-                                                                    contact))
-                                                  :message (clone message)))
-        _outcome (execute repo command))
-    (do)))
+(type alert-contact
+  (fn ((ref str) (ref manager-contact) string)
+    failure-notice))
+
+(defn alert-contact (repo contact message)
+  (let (session (clone (:session contact)))
+    (match (send-message repo
+                         (:runner contact)
+                         (->send-request :session (clone session)
+                                         :message message))
+      ((ok _) (failure-notice/delivered session))
+      ((err failed)
+       (failure-notice/undelivered session
+                                   (send-refusal-of (ref failed)))))))
