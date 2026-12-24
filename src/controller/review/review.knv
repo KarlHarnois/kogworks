@@ -1,29 +1,28 @@
 (module
   "Starts a fresh reviewer for a build that rmap marks for review or verify.")
 
-(use code-host/code-host code-host)
 (use controller/failure/failure controller-error)
-(use factory/factory-config factory-config)
-(use controller/item/detail/item-detail item-detail)
-(use controller/review/gate/review-checkout review-checkout)
 
 (use controller/review/review-mode review-mode
                                    review-mode->kind
                                    review-mode->text)
 
+(use controller/review/reviewer/assigned-review assigned-review)
 (use controller/review/reviewer/build-branch-fetch fetch-build-branch)
-(use controller/review/reviewer/prompt-source-read read-reviewer-prompt)
+
+(use controller/review/reviewer/prompt-source-read read-review-scope
+                                                   read-reviewer-prompt)
 
 (use controller/review/review-start ->review-opening
                                     abandon-after-failure
                                     open-review-session
+                                    review-opening
                                     start-output)
-
-(use controller/review/reviewer/reviewer-seat review-seat)
 
 (use controller/review/reviewer/reviewer-session-start launch-reviewer
                                                        started-review)
 
+(use factory/governed-repo governed-repo)
 (use files/file-access file-access)
 (use controller/rmap/program/rmap-access rmap-access)
 
@@ -32,43 +31,36 @@
 (type start-review
   (fn ((ref file-access)
        (ref rmap-access)
-       (ref code-host)
-       (ref str)
-       (ref factory-config)
-       (ref string)
-       (ref review-seat)
-       (ref string)
-       (ref item-detail)
-       (ref review-checkout))
+       (ref governed-repo)
+       (ref assigned-review))
     (result started-review controller-error)))
 
-(defn start-review (files rmap host repo config item seat
-                          session detail checkout)
-  (let (mode (:review-mode seat)
-        opening (->review-opening :action (review-mode->text mode)
-                                  :item (clone item)
-                                  :session (clone session)
-                                  :kind (review-mode->kind mode)))
+(defn start-review (files rmap governed review)
+  (let (repo (as-str (:path governed))
+        opening (opening-of review))
     (let-try (_ (fetch-build-branch repo
                                     (ref opening)
-                                    (ref (:head-ref checkout)))
+                                    (:head-ref (:checkout review)))
               reviews (open-review-session rmap repo opening
-                                           (start-output-of mode)))
-      (match (read-reviewer-prompt files rmap host repo
-                                   config item seat detail
-                                   session
-                                   (ref (:base-ref checkout))
-                                   (ref reviews))
+                                           (start-output-of (:review-mode (:seat
+                                                                            review)))))
+      (match (then-ok (read-review-scope rmap repo review (ref reviews))
+               (fn (scope)
+                 (read-reviewer-prompt files governed review scope)))
         ((ok prompt)
-         (launch-reviewer rmap repo
-                          (:runner config)
-                          item seat
-                          (clone detail)
-                          (ref (:head-ref checkout))
-                          session
-                          (ref prompt)))
+         (launch-reviewer rmap governed review (ref prompt)))
         ((err failure)
          (abandon-after-failure rmap repo opening failure))))))
+
+(type opening-of
+  (fn ((ref assigned-review)) review-opening))
+
+(defn opening-of (review)
+  (let (mode (:review-mode (:seat review)))
+    (->review-opening :action (review-mode->text mode)
+                      :item (clone (:item review))
+                      :session (clone (:session review))
+                      :kind (review-mode->kind mode))))
 
 (defn start-output-of (mode)
   (match mode
