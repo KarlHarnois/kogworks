@@ -2,10 +2,7 @@
   "Reads a build's pull request state before a review starts: a merged one opens on its merged head, a closed one goes to the manager, and a conflicting one goes back to its worker unless main holds it.")
 
 (use controller/failure/failure controller-error)
-
-(use controller/outage/outage-failure before-change
-                                      with-outage-action)
-
+(use controller/outage/outage-failure with-outage-action)
 (use controller/item/notice-kind notice-kind)
 (use controller/main-branch/main-guard main-guard)
 
@@ -14,10 +11,7 @@
 
 (use controller/worker/hand-back-route hand-back-route)
 (use controller/merge/merge-outcome conflict-resolution)
-
-(use code-host/code-host code-host
-                         fetch-merged-pull-request)
-
+(use code-host/code-host code-host)
 (use controller/merge/check/merge-target-record merge-target)
 (use controller/review/gate/held-conflict resolve-unless-held)
 (use controller/review/gate/pull-request-read read-pull-request)
@@ -25,6 +19,7 @@
 (use controller/review/gate/review-path pull-request-state->review-path
                                         review-path)
 
+(use controller/review/gate/checkout-read merged-checkout)
 (use controller/review/gate/review-checkout review-checkout)
 (use controller/rmap/program/rmap-access rmap-access)
 
@@ -79,23 +74,21 @@
 
 (defn read-review-gate (rmap repo route host guard item)
   (match (read-pull-request rmap host repo item)
-    ((ok read)
-     (gated-in-state rmap repo route host guard item read))
+    ((ok read) (gated-in-state repo route host guard item read))
     ((err failure) (unrevived (err failure)))))
 
-(defn gated-in-state (rmap repo route host guard item read)
-  (revived-map
-    (gate-for-state rmap repo route host guard item
-                    (ref (:target read))
-                    (ref (:view read)))
-    (fn (gate)
-      (map-ok gate
-        (fn (found)
-          (->gated-review :gate found :target (clone (:target read))))))))
+(defn gated-in-state (repo route host guard item read)
+  (revived-map (gate-for-state repo route host guard item
+                               (ref (:target read))
+                               (ref (:view read)))
+               (fn (gate)
+                 (map-ok gate
+                   (fn (found)
+                     (->gated-review :gate found
+                                     :target (clone (:target read))))))))
 
 (type gate-for-state
-  (fn ((ref rmap-access)
-       (ref str)
+  (fn ((ref str)
        (ref hand-back-route)
        (ref code-host)
        (ref main-guard)
@@ -104,29 +97,24 @@
        (ref pull-request-view))
     (revived (result review-gate controller-error))))
 
-(defn gate-for-state (rmap repo route host guard item target view)
+(defn gate-for-state (repo route host guard item target view)
   (match (pull-request-state->review-path (:state view))
     (review-path/merged-head
-      (unrevived (map-ok (before-change "review"
-                                        (fetch-merged-pull-request
-                                          host repo item
-                                          (ref (:pull-request target))))
-                         (fn (checkout) (review-gate/merged checkout)))))
+      (unrevived (map-ok (merged-checkout host repo item target)
+                   (fn (checkout) (review-gate/merged checkout)))))
     (review-path/closed (unrevived (ok (closed-gate target))))
-    (review-path/build-branch
-      (open-gate rmap repo route host guard item target view))))
+    (review-path/build-branch (open-gate repo route host guard target view))))
 
 (defn closed-gate (target)
   (review-gate/closed
     (if (contains? (:notice-kinds target) notice-kind/pr-closed)
       closed-notice/sent closed-notice/due)))
 
-(defn open-gate (rmap repo route host guard item target view)
+(defn open-gate (repo route host guard target view)
   (match (:base-sync view)
-    (conflicting (revived-map (resolve-unless-held
-                                rmap repo route host guard
-                                item target view)
-                              (fn (resolved) (map-ok resolved conflict-gate))))
+    (conflicting (revived-map
+                   (resolve-unless-held repo route host guard target view)
+                   (fn (resolved) (map-ok resolved conflict-gate))))
     (unknown (unrevived (ok review-gate/pending)))
     (current (unrevived (ok review-gate/open)))
     (behind (unrevived (ok review-gate/open)))))
