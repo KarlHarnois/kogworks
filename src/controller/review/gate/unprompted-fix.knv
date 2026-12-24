@@ -1,0 +1,88 @@
+(module
+  "Returns a build to fixing before its review starts when its worker reported fixed without the fix prompt of the open blocking findings, so the fix round prompts the worker first.")
+
+(use controller/failure/action-failure ->failed-action
+                                       command-effect
+                                       rmap-failure->action-failure)
+
+(use controller/failure/failure controller-error)
+
+(use controller/item/item-document ->item-read item-read
+                                   read-json)
+
+(use controller/item/item-show read-item)
+
+(use controller/rmap/program/rmap-access rmap-access
+                                         run-rmap)
+
+(use controller/rmap/rmap-commands fixing-command
+                                   log-command)
+
+(use controller/session/turn/turn-event turn-events)
+(use controller/session/turn/unprompted-report unprompted-report?)
+
+(use controller/worker/fix-round/fix-round fix-round-error->message
+                                           parse-open-findings)
+
+(export fix-standing return-unprompted-fix)
+
+(defenum fix-standing
+  prompted
+  returned)
+
+(type return-unprompted-fix
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref item-read))
+    (result fix-standing controller-error)))
+
+(defn return-unprompted-fix (rmap repo request)
+  (let-try (owed (owes-fix-prompt? rmap repo request))
+    (if owed
+      (return-to-fixing rmap repo request)
+      (ok fix-standing/prompted))))
+
+(type owes-fix-prompt?
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref item-read))
+    (result bool controller-error)))
+
+(defn owes-fix-prompt? (rmap repo request)
+  (let-try (log (read-json rmap repo request
+                           (ref (log-command (:item request)))
+                           "log"))
+    (if (unprompted-report? (ref (turn-events (ref log))))
+      (holds-open-finding? rmap repo request)
+      (ok false))))
+
+(type holds-open-finding?
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref item-read))
+    (result bool controller-error)))
+
+(defn holds-open-finding? (rmap repo request)
+  (map-ok (read-item rmap repo (as-str (:action request)) (:item request)
+            (fn (document)
+              (map-err (parse-open-findings document)
+                       fix-round-error->message)))
+          (fn (findings) (not (empty? findings)))))
+
+(type return-to-fixing
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref item-read))
+    (result fix-standing controller-error)))
+
+(defn return-to-fixing (rmap repo request)
+  (match (run-rmap rmap repo
+                   (ref (fixing-command (:item request))))
+    ((ok _) (ok fix-standing/returned))
+    ((err failure)
+     (err (controller-error/command-failed
+            (rmap-failure->action-failure (ref failure)
+                                          (->failed-action
+                                            :effect command-effect/ledger-change
+                                            :action (clone (:action request))
+                                            :item (some (clone (:item request))))))))))
