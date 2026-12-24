@@ -1,19 +1,22 @@
 (module
   "Finds, among the pull requests that GitHub lists for a commit, the one that the commit merged, because GitHub also lists a pull request for each commit of its branch.")
 
+(use commit-sha commit-sha)
+
 (use code-host/commits/merged-pull-request ->merged-pull-request
                                            merged-pull-request)
 
 (use json/fields field-error field-error->message
-                 required-number required-text)
+                 required-commit required-number
+                 required-text)
 
 (use json json json-array json-error->message json-field
-          json-text parse-json)
+          parse-json)
 
 (export text->merged-pull-request)
 
 (type text->merged-pull-request
-  (fn ((ref str) (ref string))
+  (fn ((ref str) (ref commit-sha))
     (result (option merged-pull-request) string)))
 
 (defn text->merged-pull-request (text commit)
@@ -22,7 +25,7 @@
     ((err failure) (err (json-error->message failure)))))
 
 (type merged-in
-  (fn ((ref json) (ref string))
+  (fn ((ref json) (ref commit-sha))
     (result (option merged-pull-request) string)))
 
 (defn merged-in (document commit)
@@ -31,24 +34,42 @@
     (none (err (str "the pull requests are not an array")))))
 
 (type merged-among
-  (fn ((ref (vec json)) (ref string))
+  (fn ((ref (vec json)) (ref commit-sha))
     (result (option merged-pull-request) string)))
 
 (defn merged-among (entries commit)
-  (match (find entries
-           (fn (entry) (merged-by? entry commit)))
-    ((some entry)
-     (map-err (map-ok (entry->merged-pull-request entry) some)
-              field-error->message))
-    (none (ok none))))
+  (map-err (reduce entries (ok none)
+             (fn (searched entry)
+               (then-ok searched
+                 (fn (found) (found-or-merged found entry commit)))))
+           field-error->message))
+
+(type found-or-merged
+  (fn ((option merged-pull-request)
+       (ref json)
+       (ref commit-sha))
+    (result (option merged-pull-request) field-error)))
+
+(defn found-or-merged (found entry commit)
+  (if (some? (ref found))
+    (ok found)
+    (let-try (merged (merged-by? entry commit))
+      (if merged
+        (map-ok (entry->merged-pull-request entry) some)
+        (ok none)))))
 
 (type merged-by?
-  (fn ((ref json) (ref string)) bool))
+  (fn ((ref json) (ref commit-sha))
+    (result bool field-error)))
 
 (defn merged-by? (entry commit)
   (match (json-field entry "merge_commit_sha")
-    ((some sha) (= (json-text sha) (some (clone commit))))
-    (none false)))
+    ((some json/null) (ok false))
+    (none (ok false))
+    ((some _)
+     (map-ok (required-commit entry "merge_commit_sha"
+                              "[].merge_commit_sha")
+             (fn (sha) (= (ref sha) commit))))))
 
 (type entry->merged-pull-request
   (fn ((ref json))
@@ -57,7 +78,7 @@
 (defn entry->merged-pull-request (entry)
   (let-try (number (required-number entry "number" "[].number")
             branch (required-text entry "branch" "[].branch")
-            head (required-text entry "head" "[].head"))
+            head (required-commit entry "head" "[].head"))
     (ok (->merged-pull-request :number number
                                :branch branch
                                :head head))))
