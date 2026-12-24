@@ -1,10 +1,20 @@
 (module
   "Reads what the controller log shows of an item from its rmap item show document.")
 
+(use commit-sha commit-sha)
 (use json json json-field)
-(use controller/log/item-state/pr-summary ->pr-summary)
-(use controller/log/item/log-item ->log-item)
-(use commit-head short-head)
+
+(use controller/log/item-state/pr-summary ->pr-summary
+                                          pr-summary)
+
+(use controller/log/item/log-item ->log-item log-item)
+
+(use json/fields field-error field-error->message
+                 required-commit)
+
+(use controller/item/item-read-error item-read-error)
+(use rmap/program/rmap-command rmap-command->label)
+(use rmap/rmap-commands show-command)
 (use controller/merge/check/merge-approval merge-approval)
 
 (use json/optional-fields optional-number-text optional-text
@@ -16,10 +26,16 @@
 (export fallback-log-item log-item-of-document
         parse-int-text)
 
+(type log-item-of-document
+  (fn ((ref string) (ref json))
+    (result log-item item-read-error)))
+
 (defn log-item-of-document (item document)
-  (match (json-field document "item")
-    (none (decision-log-item item document))
-    ((some record) (log-item-of-record item record document))))
+  (map-err (parse-log-item item document)
+    (fn (cause)
+      (item-read-error/invalid-item (rmap-command->label (ref (show-command
+                                                                item)))
+                                    (field-error->message cause)))))
 
 (defn fallback-log-item (item)
   (->log-item :id (str item)
@@ -35,6 +51,15 @@
   (the (result int parse-int-error)
        (parse (as-str text))))
 
+(type parse-log-item
+  (fn ((ref string) (ref json))
+    (result log-item field-error)))
+
+(defn parse-log-item (item document)
+  (match (json-field document "item")
+    (none (ok (decision-log-item item document)))
+    ((some record) (log-item-of-record item record document))))
+
 (defn decision-log-item (item document)
   (match (json-field document "decision")
     (none (fallback-log-item item))
@@ -43,15 +68,16 @@
             :title (optional-text record "title" item)))))
 
 (defn log-item-of-record (item record document)
-  (->log-item :id (str item)
-              :hand-back none
-              :kind (item-kind-of (optional-text record "kind" "build"))
-              :status (map-some (optional-text-option record "status")
-                                text->item-status)
-              :title (optional-text record "title" item)
-              :branch (session-branch record)
-              :approval (pull-approval document)
-              :pull-request (pull-summary record document)))
+  (let-try (pull-request (pull-summary record document))
+    (ok (->log-item :id (str item)
+                    :hand-back none
+                    :kind (item-kind-of (optional-text record "kind" "build"))
+                    :status (map-some (optional-text-option record "status")
+                                      text->item-status)
+                    :title (optional-text record "title" item)
+                    :branch (session-branch record)
+                    :approval (pull-approval document)
+                    :pull-request pull-request))))
 
 (defn pull-approval (document)
   (match (json-field document "pull_request")
@@ -77,26 +103,38 @@
     (none none)
     ((some session) (optional-text-option session "branch"))))
 
+(type pull-summary
+  (fn ((ref json) (ref json))
+    (result (option pr-summary) field-error)))
+
 (defn pull-summary (item document)
   (match (json-field document "pull_request")
-    (none none)
+    (none (ok none))
     ((some pull) (pull-summary-of item pull))))
 
 (defn pull-summary-of (item pull)
-  (match (optional-number-text pull "number")
-    (none none)
-    ((some number-text)
-     (pull-summary-from-text item pull number-text))))
+  (let-try (head (pull-head pull))
+    (ok (map-some (pull-number pull)
+          (fn (number)
+            (->pr-summary :number number
+                          :branch (unwrap-or (session-branch item) (str))
+                          :head (clone head)))))))
 
-(defn pull-summary-from-text (item pull number-text)
-  (match (parse-int-text (str number-text))
-    ((ok number)
-     (some (->pr-summary :number number
-                         :branch (unwrap-or (session-branch item) (str))
-                         :head (head-option pull))))
-    ((err _) none)))
+(defn pull-number (pull)
+  (then-some (optional-number-text pull "number")
+    (fn (text)
+      (match (parse-int-text text)
+        ((ok number) (some number))
+        ((err _) none)))))
 
-(defn head-option (pull)
-  (match (optional-text-option pull "head")
-    (none none)
-    ((some head) (some (short-head head)))))
+(type pull-head
+  (fn ((ref json))
+    (result (option commit-sha) field-error)))
+
+(defn pull-head (pull)
+  (match (json-field pull "head")
+    (none (ok none))
+    ((some json/null) (ok none))
+    ((some _)
+     (map-ok (required-commit pull "head" "pull_request.head")
+             some))))

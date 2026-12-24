@@ -1,5 +1,10 @@
 (module
-  "Builds a code host whose repository name lists the commits of main, newest first, each named by the states of its two required checks, such as passed+unreported, and by a label after # that keeps equal commits apart.")
+  "Builds a code host whose repository name lists the commits of main, newest first, each written as the states of its two required checks, such as passed+unreported, and a label after # that keeps equal commits apart.")
+
+(use commit-sha commit-sha)
+
+(use support/factories/commit-shas commit-starting
+                                   name-digits)
 
 (use code-host/check-start check-start)
 (use code-host/ci-run ci-run ci-run-progress)
@@ -13,7 +18,26 @@
 (use support/factories/failed-commands a-failed-command)
 (use support/factories/required-checks a-required-checks)
 
-(export check-in-state guarded-host table-host)
+(export check-in-state guarded-host labeled? state-commit
+        table-host)
+
+(def state-digits
+  (vec (vec "passed" "0")
+       (vec "failed-once" "1")
+       (vec "failed-for-good" "2")
+       (vec "recovered" "3")
+       (vec "pending" "4")
+       (vec "rerunning" "5")
+       (vec "cancelled" "6")
+       (vec "unreported" "7")
+       (vec "skipped" "8")
+       (vec "passed-again-running" "9")
+       (vec "flaked" "a")
+       (vec "flaked-again-running" "b")
+       (vec "failed-for-good-again-running" "c")
+       (vec "failed-for-good-then-cancelled" "d")
+       (vec "recovered-again-running" "e")
+       (vec "recovered-then-cancelled" "f")))
 
 (defn guarded-host ()
   (assoc (table-host) :commit-checks refuse-old-commits))
@@ -27,7 +51,7 @@
          :merged-pull-request merge-nothing))
 
 (type check-in-state
-  (fn ((ref str) (ref string))
+  (fn ((ref str) (ref commit-sha))
     (result (vec commit-check) host-failure)))
 
 (defn check-in-state (_repo commit)
@@ -37,12 +61,27 @@
       (fn (check) (push! all (clone check))))
     (ok all)))
 
+(type labeled?
+  (fn ((ref commit-sha) (ref str)) bool))
+
+(defn labeled? (commit label)
+  (contains? (:text commit)
+             (as-str (name-digits label))))
+
+(type state-commit
+  (fn ((ref str)) commit-sha))
+
+(defn state-commit (states)
+  (let (parts (collect (split states "#")))
+    (commit-starting (as-str (str (states->digits (deref (at parts 0)))
+                                  (label-digits (get parts 1)))))))
+
 (type refuse-old-commits
-  (fn ((ref str) (ref string))
+  (fn ((ref str) (ref commit-sha))
     (result (vec commit-check) host-failure)))
 
 (defn refuse-old-commits (repo commit)
-  (if (contains? commit "#old")
+  (if (labeled? commit "old")
     (err (host-failure/lasting (a-failed-command)))
     (check-in-state repo commit)))
 
@@ -56,13 +95,36 @@
 
 (type split-commits
   (fn ((ref str) (ref string))
-    (result (vec string) host-failure)))
+    (result (vec commit-sha) host-failure)))
 
 (defn split-commits (repo _branch)
   (ok (-> (split repo " ")
           (filter (fn (commit) (not (empty? commit))))
-          (map (fn (commit) (str commit)))
+          (map state-commit)
           collect)))
+
+(type states->digits
+  (fn ((ref str)) string))
+
+(defn states->digits (states)
+  (join (collect (map (split states "+") state->digit))
+        ""))
+
+(type state->digit
+  (fn ((ref str)) string))
+
+(defn state->digit (state)
+  (str (at (unwrap (find state-digits
+                     (fn (row) (= (deref (at row 0)) state))))
+           1)))
+
+(type label-digits
+  (fn ((option (ref (ref str)))) string))
+
+(defn label-digits (label)
+  (match label
+    ((some text) (name-digits (deref text)))
+    (none (str))))
 
 (type checks-of
   (fn ((ref str) (ref str))
@@ -82,7 +144,7 @@
                         :suite (str name)))))))
 
 (type run-in-state
-  (fn ((ref str) (ref string))
+  (fn ((ref str) (ref commit-sha))
     (result (vec ci-run) host-failure)))
 
 (defn run-in-state (_repo commit)
@@ -146,10 +208,17 @@
     (_ (vec commit-outcome/undecided))))
 
 (type states-in
-  (fn ((ref string)) (vec string)))
+  (fn ((ref commit-sha)) (vec string)))
 
 (defn states-in (commit)
-  (let (unlabeled (str (at (collect (split (as-str commit) "#"))
-                           0)))
-    (collect (map (split (as-str unlabeled) "+")
-               (fn (state) (str state))))))
+  (collect (map (take (chars (as-str (:text commit))) 2)
+             (fn (digit)
+               (digit->state (as-str (str digit)))))))
+
+(type digit->state
+  (fn ((ref str)) string))
+
+(defn digit->state (digit)
+  (str (at (unwrap (find state-digits
+                     (fn (row) (= (deref (at row 1)) digit))))
+           0)))

@@ -1,14 +1,16 @@
 (module
-  "Reads how a git command ended: the failure it reports, the first line of its output and the merged tree of a merge-tree.")
+  "Reads the reply of a git command: the failure it reports, the first line of its output, the merged tree of a merge-tree, and a commit with its parents from a line of a rev-list.")
 
+(use commit-sha commit-sha text->commit-sha)
 (use process/command command)
 
 (use process/outcome command-detail outcome outcome-code
                      successful?)
 
 (export ->git-failure first-line git-failure
-        git-failure->message git-failure-of merged-tree
-        merged-tree-of)
+        git-failure->message git-failure-of
+        line->listed-commit listed-commit listing-error
+        listing-error->message merged-tree merged-tree-of)
 
 (def conflict-exit-code 1)
 
@@ -20,6 +22,14 @@
 (defstruct git-failure
   :command string
   :detail string)
+
+(defstruct listed-commit
+  :id commit-sha
+  :parents (vec commit-sha))
+
+(defenum listing-error
+  empty-line
+  (non-commit string))
 
 (type merged-tree-of
   (fn ((ref command) (ref outcome))
@@ -51,3 +61,54 @@
   (match (first (collect (lines text)))
     ((some line) (str (trim line)))
     (none (str))))
+
+(defn listing-error->message (failure)
+  (match failure
+    (empty-line (str "`git rev-list --parents` printed an empty line"))
+    ((non-commit text)
+     (str "`git rev-list --parents` printed `" text
+          "`, which is not a full commit SHA"))))
+
+(type line->listed-commit
+  (fn ((ref str))
+    (result listed-commit listing-error)))
+
+(defn line->listed-commit (line)
+  (let-try (commits (line-commits line))
+    (match (first commits)
+      ((some id)
+       (ok (->listed-commit
+             :id (clone id)
+             :parents (collect (map (range 1 (len commits))
+                                 (fn (index) (clone (at commits index))))))))
+      (none (err listing-error/empty-line)))))
+
+(type line-commits
+  (fn ((ref str))
+    (result (vec commit-sha) listing-error)))
+
+(defn line-commits (line)
+  (reduce (words-of line) (ok (vec))
+    (fn (read word)
+      (then-ok read
+        (fn (commits) (with-commit commits word))))))
+
+(type words-of
+  (fn ((ref str)) (vec string)))
+
+(defn words-of (line)
+  (-> (split line " ")
+      (map (fn (part) (str (trim part))))
+      (filter (fn (word) (not (empty? word))))
+      collect))
+
+(type with-commit
+  (fn ((vec commit-sha) (ref str))
+    (result (vec commit-sha) listing-error)))
+
+(defn with-commit (commits word)
+  (let-try (commit (ok-or (text->commit-sha word)
+                          (listing-error/non-commit (str word))))
+    (let (all commits)
+      (push! all commit)
+      (ok all))))

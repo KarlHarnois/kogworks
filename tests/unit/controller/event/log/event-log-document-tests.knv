@@ -1,3 +1,4 @@
+(use support/factories/commit-shas a-commit-sha)
 (use support/factories/event-ids an-event-id)
 (use controller/event/lifecycle-change lifecycle-change)
 (use controller/event/log/event-log-document parse-event-log)
@@ -27,7 +28,7 @@
        "\"roadmap_id\":\"rm-2e0b\"}]}"))
 
 (def snapshot-head
-  "abcdef1234567abcdef1234567abcdef12345678")
+  (a-commit-sha "abcdef1234567abcdef1234567abcdef12345678"))
 
 (defstruct abandoned-pair
   :item string
@@ -76,6 +77,18 @@
                (fn (entry)
                  (clone (:change (:item-change entry))))))))
 
+(defn skip-reason-of (kind changes)
+  (let (text (event-list->json (vec (assoc (an-event-document)
+                                           :id 7
+                                           :type (str kind)
+                                           :changes changes)))
+        log (unwrap-ok (parse-event-log text)))
+    (skipped-event->message (at (:skipped log) 0))))
+
+(defn carry-changes (from to)
+  (vec (added-change "from_head" (rmap-value/text (str from)))
+       (added-change "to_head" (rmap-value/text (str to)))))
+
 (deftest reads-the-real-session-ended-event
   (let (log (unwrap-ok (parse-event-log (session-ended-403))))
     (assert (= (:latest-id log)
@@ -122,14 +135,14 @@
                        (lifecycle-change/reviewed
                          review-verdict/approve
                          (assoc (a-review-mark)
-                                :head (str snapshot-head)
+                                :head (clone snapshot-head)
                                 :session-id 2
                                 :kind review-kind/behavior))))
     (assert (contains? changes
                        (lifecycle-change/reviewed
                          review-verdict/changes
                          (assoc (a-review-mark)
-                                :head (str snapshot-head)
+                                :head (clone snapshot-head)
                                 :session-id 3
                                 :kind review-kind/design))))))
 
@@ -142,3 +155,32 @@
        (assert (= (:item pair) (str "rm-0003")))
        (assert (= (:session pair) (str "review-rm-0003-2"))))
       (none (assert false)))))
+
+(deftest names-the-field-of-an-event-that-holds-a-short-head
+  (let (text (event-list->json
+               (vec (assoc (an-event-document)
+                           :id 7
+                           :type (str "head-recorded")
+                           :changes (vec (added-change "head_sha"
+                                                       (rmap-value/text (str "abcdef0")))))))
+        log (unwrap-ok (parse-event-log text)))
+    (assert (empty? (:entries log)))
+    (assert (= (skipped-event->message (at (:skipped log) 0))
+               (str "event 7: `head_sha.new` is not a full commit SHA")))))
+
+(deftest names-the-field-of-a-review-that-holds-a-short-head
+  (assert (= (skip-reason-of
+               "item-reviewed"
+               (vec (added-change "verdict" (rmap-value/text (str "approve")))
+                    (added-change "head_sha"
+                                  (rmap-value/text (str "abcdef0")))))
+             (str "event 7: `head_sha.new` is not a full commit SHA"))))
+
+(deftest names-the-head-that-a-carry-holds-short
+  (let (full "abcdef0123456789abcdef0123456789abcdef01")
+    (assert (= (skip-reason-of "verdicts-carried"
+                               (carry-changes "abcdef0" full))
+               (str "event 7: `from_head.new` is not a full commit SHA")))
+    (assert (= (skip-reason-of "verdicts-carried"
+                               (carry-changes full "abcdef0"))
+               (str "event 7: `to_head.new` is not a full commit SHA")))))
