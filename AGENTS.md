@@ -62,7 +62,9 @@ knave test
 - reads or writes a file
 - reads the clock
 
-**`knave task check-imports` fails on an import cycle.** No command checks that a pure module imports no module with effects. Review enforces that rule.
+**`knave task check-imports` fails on an import cycle.** The task also fails when a module outside `src/controller` other than `main` imports a module under `src/controller`. If another module needs a module under `src/controller`, move the needed module out of `src/controller`.
+
+No command checks that a pure module imports no module with effects. Review enforces that rule.
 
 ## Controller actions
 
