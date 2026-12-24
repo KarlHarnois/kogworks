@@ -1,5 +1,5 @@
 (module
-  "Finds the review gate that the pull request of a build in review asks for, or finds that its conflict needs resolving because main does not hold it.")
+  "Finds the review gate that the pull request of a build in review asks for, that its worker is owed the fix prompt, or that its conflict needs resolving because main does not hold it.")
 
 (use code-host/code-host code-host)
 (use code-host/pull-request-view base-sync)
@@ -21,6 +21,7 @@
 (use controller/merge/check/viewed-build viewed-build)
 (use controller/review/gate/pull-request-read read-pull-request)
 (use controller/review/gate/review-failure review-failure)
+(use controller/review/gate/unprompted-fix owes-fix-prompt?)
 (use controller/rmap/program/rmap-access rmap-access)
 
 (use controller/review/gate/review-path pull-request-state->review-path
@@ -30,6 +31,7 @@
 
 (defenum gate-step
   (found gated-review)
+  (return-to-fixing viewed-build)
   (resolve-conflict viewed-build))
 
 (type read-gated-pull-request
@@ -44,28 +46,30 @@
            review-failure))
 
 (type read-gate-step
-  (fn ((ref code-host)
+  (fn ((ref rmap-access)
+       (ref code-host)
        (ref str)
        (ref main-guard)
        (ref viewed-build))
     (result gate-step controller-error)))
 
-(defn read-gate-step (host repo guard build)
-  (map-err (step-in-state host repo guard build)
+(defn read-gate-step (rmap host repo guard build)
+  (map-err (step-in-state rmap host repo guard build)
            review-failure))
 
 (type step-in-state
-  (fn ((ref code-host)
+  (fn ((ref rmap-access)
+       (ref code-host)
        (ref str)
        (ref main-guard)
        (ref viewed-build))
     (result gate-step controller-error)))
 
-(defn step-in-state (host repo guard build)
+(defn step-in-state (rmap host repo guard build)
   (match (pull-request-state->review-path (:state (:view build)))
     (review-path/merged-head (merged-step host repo build))
     (review-path/closed (ok (found-step build (closed-gate build))))
-    (review-path/build-branch (step-on-branch host repo guard build))))
+    (review-path/build-branch (step-on-branch rmap host repo guard build))))
 
 (type merged-step
   (fn ((ref code-host)
@@ -88,13 +92,27 @@
                         closed-notice/due)))
 
 (type step-on-branch
+  (fn ((ref rmap-access)
+       (ref code-host)
+       (ref str)
+       (ref main-guard)
+       (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn step-on-branch (rmap host repo guard build)
+  (let-try (owed (owes-fix-prompt? rmap repo (:id (:target build))))
+    (if owed
+      (ok (gate-step/return-to-fixing (clone build)))
+      (step-on-base host repo guard build))))
+
+(type step-on-base
   (fn ((ref code-host)
        (ref str)
        (ref main-guard)
        (ref viewed-build))
     (result gate-step controller-error)))
 
-(defn step-on-branch (host repo guard build)
+(defn step-on-base (host repo guard build)
   (match (:base-sync (:view build))
     (conflicting (step-on-conflict host repo guard build))
     (unknown (ok (found-step build review-gate/pending)))

@@ -1,0 +1,139 @@
+(use json parse-json)
+(use controller/session/turn/turn-event turn-events)
+(use controller/session/turn/unprompted-report unprompted-report?)
+
+(use support/factories/rmap-events a-fix-round-start-notice
+                                   a-fixing-event
+                                   added-change
+                                   an-event-document
+                                   event-list->json
+                                   rmap-value text-change)
+
+(defn unprompted-in? (path)
+  (unprompted-text? (unwrap-ok (slurp (as-str (str "tests/fixtures/" path))))))
+
+(defn unprompted-text? (log)
+  (unprompted-report? (ref (turn-events (ref (unwrap-ok (parse-json (as-str log))))))))
+
+(defn a-changes-verdict (id)
+  (assoc (an-event-document)
+         :id id
+         :type (str "item-reviewed")
+         :changes (vec (added-change "verdict"
+                                     (rmap-value/text (str "changes"))))))
+
+(defn a-fixed-report (id)
+  (assoc (an-event-document)
+         :id id
+         :type (str "item-reported")
+         :changes (vec (text-change "status" "fixing" "in_review"))))
+
+(defn fixing-from (id status)
+  (assoc (a-fixing-event)
+         :id id
+         :changes (vec (text-change "status" status "fixing"))))
+
+(defn prompt-at (id)
+  (assoc (a-fix-round-start-notice) :id id))
+
+(defn a-request-read (id)
+  (assoc (an-event-document)
+         :id id
+         :type (str "fix-request-read")
+         :changes (vec)))
+
+(defn a-claim (id)
+  (assoc (an-event-document) :id id))
+
+(deftest finds-the-captured-fixed-report-that-came-before-the-fix-prompt
+  (assert (= (unprompted-in?
+               "convergence/stages/fixed-unprompted/item-log.json")
+             true)))
+
+(deftest a-captured-round-that-was-prompted-owes-no-prompt
+  (assert (= (unprompted-in?
+               "convergence/stages/verdict-answered/item-log.json")
+             false)))
+
+(deftest a-captured-build-that-went-back-to-fixing-is-not-reported
+  (assert (= (unprompted-in?
+               "convergence/stages/returned-to-fixing/item-log.json")
+             false)))
+
+(deftest a-captured-first-report-owes-no-prompt
+  (assert (= (unprompted-in? "convergence/stages/in-review/item-log.json")
+             false)))
+
+(deftest finds-the-captured-fixed-report-of-a-fix-request-nobody-read
+  (assert (= (unprompted-in? "rmap/unprompted-fix/log-request-unread.json")
+             true)))
+
+(deftest a-captured-fix-request-that-the-worker-read-owes-no-prompt
+  (assert (= (unprompted-in? "rmap/unprompted-fix/log-request-read.json")
+             false)))
+
+(deftest a-prompt-of-an-earlier-verdict-does-not-count
+  (assert (= (unprompted-text? (event-list->json (vec
+                                                   (a-changes-verdict 2)
+                                                   (fixing-from 3 "in_review")
+                                                   (prompt-at 4)
+                                                   (a-fixed-report 5)
+                                                   (a-changes-verdict 6)
+                                                   (fixing-from 7 "in_review")
+                                                   (a-fixed-report 8))))
+             true)))
+
+(deftest a-hand-back-after-the-prompted-round-owes-no-prompt
+  (assert (= (unprompted-text? (event-list->json (vec
+                                                   (a-changes-verdict 2)
+                                                   (fixing-from 3 "in_review")
+                                                   (prompt-at 4)
+                                                   (a-fixed-report 5)
+                                                   (fixing-from 6 "in_review")
+                                                   (a-fixed-report 7))))
+             false)))
+
+(deftest a-hand-back-without-a-changes-verdict-owes-no-prompt
+  (assert (= (unprompted-text? (event-list->json (vec (fixing-from 3 "merging")
+                                                      (a-fixed-report 4))))
+             false)))
+
+(deftest a-changes-verdict-recorded-after-the-report-owes-no-prompt-yet
+  (assert (= (unprompted-text? (event-list->json (vec (fixing-from 3
+                                                                   "in_review")
+                                                      (a-fixed-report 4)
+                                                      (a-changes-verdict 5))))
+             false)))
+
+(deftest a-changes-verdict-recorded-during-fixing-owes-a-prompt
+  (assert (= (unprompted-text? (event-list->json (vec (fixing-from 3
+                                                                   "in_review")
+                                                      (a-changes-verdict 4)
+                                                      (a-fixed-report 5))))
+             true)))
+
+(deftest a-prompt-before-a-changes-verdict-recorded-during-fixing-does-not-count
+  (assert (= (unprompted-text? (event-list->json (vec (fixing-from 3
+                                                                   "in_review")
+                                                      (prompt-at 4)
+                                                      (a-changes-verdict 5)
+                                                      (a-fixed-report 6))))
+             true)))
+
+(deftest a-fix-request-read-by-a-replaced-session-does-not-count
+  (assert (= (unprompted-text? (event-list->json (vec (a-changes-verdict 2)
+                                                      (fixing-from 3
+                                                                   "in_review")
+                                                      (a-request-read 4)
+                                                      (a-claim 5)
+                                                      (a-fixed-report 6))))
+             true)))
+
+(deftest a-fix-request-read-after-the-latest-claim-counts
+  (assert (= (unprompted-text? (event-list->json (vec (a-changes-verdict 2)
+                                                      (fixing-from 3
+                                                                   "in_review")
+                                                      (a-claim 4)
+                                                      (a-request-read 5)
+                                                      (a-fixed-report 6))))
+             false)))

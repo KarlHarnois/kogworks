@@ -17,7 +17,7 @@
 
 ## Fix list
 
-**Triage the reviews when `rmap next` lists `send-fixes` or `request-fixes` for an item.** The controller builds the fix list from rmap and sends it to the build session. The fix list holds the criteria that failed on the pull request's current head, the blocking findings on that head, the item's rulings and the handoff section of the build session's latest report.
+**Triage the reviews when `rmap next` lists `send-fixes` or `request-fixes` for an item.** The controller builds the fix list from rmap and sends it to the build session. The fix list holds the criteria that failed on the pull request's current head, the open blocking findings, the item's rulings and the handoff section of the build session's latest report. A blocking finding stays open until a later review of the same kind that you did not dismiss judges a newer head. If you dismiss a review, its findings close.
 
 1. Run `rmap pr show <item id>`. Read every blocking and non-blocking finding of each `changes` review on the pull request's current head. If a design `changes` review on that head holds no blocking finding, record that gap as a ruling on the item.
 2. Triage with a ruling each non-blocking finding on that head: each nitpick and each follow-up suggestion. Record one ruling per triage, as the Decisions section says. The ruling chooses one of these for each nitpick and each follow-up suggestion:

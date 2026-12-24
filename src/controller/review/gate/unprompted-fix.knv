@@ -1,0 +1,79 @@
+(module
+  "Tells whether the worker of a build in review reported fixed without the fix prompt of the open blocking findings, and returns such a build to fixing, so the fix round prompts the worker first.")
+
+(use controller/failure/action-failure ->failed-action
+                                       command-effect
+                                       rmap-failure->action-failure)
+
+(use controller/failure/failure controller-error)
+
+(use controller/item/item-document ->document-request
+                                   ->item-read document-kind
+                                   item-read read-json)
+
+(use controller/item/item-show read-item)
+
+(use controller/rmap/program/rmap-access rmap-access
+                                         run-rmap)
+
+(use controller/rmap/rmap-commands fixing-command)
+(use controller/session/turn/turn-event turn-events)
+(use controller/session/turn/unprompted-report unprompted-report?)
+
+(use controller/worker/fix-round/fix-round fix-round-error->message
+                                           parse-open-findings)
+
+(export owes-fix-prompt? return-to-fixing)
+
+(def review-action (str "review"))
+
+(type owes-fix-prompt?
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref string))
+    (result bool controller-error)))
+
+(defn owes-fix-prompt? (rmap repo item)
+  (let-try (log (read-json rmap repo
+                           (ref (->document-request :read (review-read item)
+                                                    :kind document-kind/log))))
+    (if (unprompted-report? (ref (turn-events (ref log))))
+      (holds-open-finding? rmap repo item)
+      (ok false))))
+
+(type return-to-fixing
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref string))
+    (result unit controller-error)))
+
+(defn return-to-fixing (rmap repo item)
+  (match (run-rmap rmap repo (ref (fixing-command item)))
+    ((ok _) (ok (do)))
+    ((err failure)
+     (err (controller-error/command-failed
+            (rmap-failure->action-failure (ref failure)
+                                          (->failed-action
+                                            :effect command-effect/ledger-change
+                                            :action (clone review-action)
+                                            :item (some (clone item)))))))))
+
+(type holds-open-finding?
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref string))
+    (result bool controller-error)))
+
+(defn holds-open-finding? (rmap repo item)
+  (map-ok (read-item rmap repo (ref (review-read item))
+            (fn (document)
+              (map-err (parse-open-findings document)
+                       fix-round-error->message)))
+          (fn (findings) (not (empty? findings)))))
+
+(type review-read
+  (fn ((ref string)) item-read))
+
+(defn review-read (item)
+  (->item-read :action (clone review-action)
+               :item (clone item)))
