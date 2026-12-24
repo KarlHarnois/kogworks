@@ -1,5 +1,5 @@
 (module
-  "Tells the manager once per head that the code host refused to update a pull request branch, and records the notice with rmap item notify.")
+  "Tells the manager once per head that the code host refused to update a pull request branch, records the notice with rmap item notify, and prints a message that did not reach the manager.")
 
 (use controller/item/notice-kind notice-kind
                                  notice-kind->text)
@@ -7,18 +7,22 @@
 (use controller/rmap/notify-command item-notify-command)
 (use controller/merge/refresh/refresh-outcome refresh-outcome)
 
-(use controller/runner/runner ->send-request
-                              send-command-for)
+(use controller/manager/lost-message ->lost-message
+                                     lost-message->text)
+
+(use controller/run/run-printer print-status)
+
+(use controller/runner/runner ->send-request send-refusal
+                              send-refusal-of)
+
+(use controller/session/message/message-send send-message)
 
 (use controller/merge/refresh/update-refusal refusal-notice-due?
                                              update-refusal
                                              update-refusal->message)
 
-(use controller/failure/merge-failure merge-command-failure)
 (use controller/merge/check/merge-target-record merge-target)
-
-(use controller/merge/merge-command-run run-merge-step
-                                        run-rmap-merge-step)
+(use controller/merge/merge-command-run run-rmap-merge-step)
 
 (use controller/session/session-route manager-of runner-of
                                       session-route)
@@ -40,15 +44,27 @@
 
 (defn send-refusal-notice (route target refusal)
   (let (message (update-refusal->message target refusal)
-        command (send-command-for (runner-of route)
-                                  (->send-request :session (clone (manager-of
-                                                                    route))
-                                                  :message message)))
-    (match (run-merge-step (as-str (:repo route))
-                           (:id target)
-                           command merge-command-failure)
+        request (->send-request :session (clone (manager-of route))
+                                :message (clone message)))
+    (match (send-message (as-str (:repo route))
+                         (runner-of route)
+                         request)
       ((ok _) (record-refusal-notice route target))
-      ((err failure) (refresh-outcome/failed failure)))))
+      ((err failed)
+       (undelivered-notice route message
+                           (send-refusal-of (ref failed)))))))
+
+(type undelivered-notice
+  (fn ((ref session-route) string send-refusal)
+    refresh-outcome))
+
+(defn undelivered-notice (route message refusal)
+  (let (lost (->lost-message :manager (clone (manager-of route))
+                             :message message
+                             :refusal refusal)
+        _mark (print-status (:remote route)
+                            (as-str (lost-message->text (ref lost)))))
+    refresh-outcome/undelivered))
 
 (type record-refusal-notice
   (fn ((ref session-route) (ref merge-target))
