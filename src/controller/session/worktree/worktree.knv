@@ -3,7 +3,7 @@
 
 (use git/git-command git-command-in)
 (use git/git-reply first-line)
-(use git/git-run ask-git)
+(use git/git-access ask-git git-access)
 
 (use controller/session/worktree/check ->merge-trees
                                        ->worktree-work
@@ -24,44 +24,41 @@
   :parents (vec string))
 
 (type read-worktree
-  (fn ((ref str) (option string))
+  (fn ((ref git-access)
+       (ref str)
+       (option string))
     (result worktree-work worktree-error)))
 
-(defn read-worktree (repo worktree)
+(defn read-worktree (git repo worktree)
   (match worktree
-    ((some path) (worktree-work-of repo path))
+    ((some path) (worktree-work-of git repo path))
     (none (err worktree-error/unlisted))))
 
-(defn worktree-work-of (repo path)
-  (let-try (status (git-output repo (status-command path))
-            missing (git-output repo (unpushed-command path))
-            unpushed (unpushed-commits repo path (as-str missing)))
+(defn worktree-work-of (git repo path)
+  (let-try (status (git-output git repo (status-command path))
+            missing (git-output git repo (unpushed-command path))
+            unpushed (unpushed-commits git repo path (as-str missing)))
     (ok (->worktree-work :path (clone path)
                          :uncommitted (len (collect (lines (as-str status))))
                          :unpushed unpushed))))
 
 (type unpushed-commits
-  (fn ((ref str) (ref string) (ref str))
-    (result (vec unpushed-commit) worktree-error)))
-
-(defn unpushed-commits (repo path listing)
-  (reduce (lines listing) (ok (vec))
-    (fn (read line)
-      (then-ok read
-        (fn (commits) (with-commit repo path commits line))))))
-
-(type with-commit
-  (fn ((ref str)
+  (fn ((ref git-access)
+       (ref str)
        (ref string)
-       (vec unpushed-commit)
        (ref str))
     (result (vec unpushed-commit) worktree-error)))
 
-(defn with-commit (repo path commits line)
-  (let-try (commit (unpushed-commit-of repo path (line->listed-commit line)))
-    (let (all commits)
-      (push! all commit)
-      (ok all))))
+(defn unpushed-commits (git repo path listing)
+  (reduce (lines listing) (ok (vec))
+    (fn (read line)
+      (let-try (commits read
+                commit (unpushed-commit-of git repo path
+                                           (line->listed-commit line)))
+        (ok (with-commit commits commit))))))
+
+(defn with-commit (commits commit)
+  (let (all commits) (push! all commit) all))
 
 (defn line->listed-commit (line)
   (let (ids (collect (map (split (trim line) " ")
@@ -72,32 +69,38 @@
                                            (clone (at ids index))))))))
 
 (type unpushed-commit-of
-  (fn ((ref str) (ref string) listed-commit)
+  (fn ((ref git-access)
+       (ref str)
+       (ref string)
+       listed-commit)
     (result unpushed-commit worktree-error)))
 
-(defn unpushed-commit-of (repo path listed)
+(defn unpushed-commit-of (git repo path listed)
   (if (= (len (:parents listed)) merge-parent-count)
-    (map-ok (merge-trees-of repo path listed)
+    (map-ok (merge-trees-of git repo path listed)
       (fn (trees) (unpushed-commit/two-parent-merge trees)))
     (ok unpushed-commit/other-commit)))
 
 (type merge-trees-of
-  (fn ((ref str) (ref string) listed-commit)
+  (fn ((ref git-access)
+       (ref str)
+       (ref string)
+       listed-commit)
     (result merge-trees worktree-error)))
 
-(defn merge-trees-of (repo path listed)
-  (let-try (tree (git-output repo (tree-command path (:id listed)))
+(defn merge-trees-of (git repo path listed)
+  (let-try (tree (git-output git repo (tree-command path (:id listed)))
             parents-merge (merged-parents
-                            repo
+                            git repo
                             (merge-tree-command path (:parents listed))))
     (ok (->merge-trees :tree (first-line (as-str tree))
                        :parents-merge parents-merge))))
 
-(defn merged-parents (repo command)
-  (ask-git repo command merge-tree-reply))
+(defn merged-parents (git repo command)
+  (ask-git git repo command merge-tree-reply))
 
-(defn git-output (repo command)
-  (ask-git repo command output-reply))
+(defn git-output (git repo command)
+  (ask-git git repo command output-reply))
 
 (defn status-command (path)
   (git-command-in path
