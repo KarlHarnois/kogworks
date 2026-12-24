@@ -1,0 +1,155 @@
+(use json parse-json)
+
+(use controller/session/turn/session-turn turn-context
+                                          turn-kind)
+
+(use timestamp timestamp-seconds)
+
+(use controller/session/turn/started-turn started-turn-from
+                                          turns-of)
+
+(use support/factories/rmap-events a-fix-round-start-notice
+                                   a-fixing-event
+                                   event-list->json)
+
+(use support/factories/session-turns a-session-turn)
+(use support/factories/started-turns a-started-turn)
+
+(defn started-from (log-name turn)
+  (:started (:turn (started-in log-name (ref turn)))))
+
+(defn build-a-work ()
+  (turn-of "rm-dae9" turn-kind/work "build-a"))
+
+(defn prompted-from (log-name)
+  (:prompted-at (started-in log-name (ref (build-b-undelivered)))))
+
+(defn build-b-undelivered ()
+  (assoc (build-b-fix)
+         :kind (turn-kind/fix (turn-context/undelivered 1))))
+
+(defn build-b-fix ()
+  (turn-of "rm-5a92"
+           (turn-kind/fix turn-context/kept)
+           "build-b"))
+
+(defn review-b-review ()
+  (turn-of "rm-5a92" turn-kind/review "review-b"))
+
+(defn turn-of (item kind session)
+  (assoc (a-session-turn)
+         :item (str item)
+         :kind kind
+         :session (str session)
+         :started none))
+
+(defn kind-from (log-name turn)
+  (clone (:kind (:turn (started-in log-name (ref turn))))))
+
+(defn started-in (log-name turn)
+  (started-turn-from turn
+                     (ref (fixture-document (str "tests/fixtures/rmap/"
+                                                 log-name)))))
+
+(defn fixture-document (path)
+  (unwrap-ok (parse-json (as-str (unwrap-ok (slurp path))))))
+
+(deftest a-work-turn-starts-at-the-claim
+  (assert (= (started-from "log/log-work.json" (build-a-work))
+             (some 4))))
+
+(deftest a-fix-turn-starts-at-the-latest-advance-to-fixing
+  (assert (= (started-from "log/log-fix-1.json" (build-b-fix))
+             (some 9)))
+  (assert (= (started-from "log/log-fix-2.json" (build-b-fix))
+             (some 13))))
+
+(deftest a-live-review-starts-at-its-own-review-start
+  (assert (= (started-from "log/log-fix-2.json" (review-b-review))
+             (some 7))))
+
+(deftest a-turn-without-its-start-event-has-no-start
+  (assert (= (started-from "log/log-work.json" (build-b-fix)) none)))
+
+(deftest a-fix-turn-the-manager-started-from-review-wants-a-fresh-context
+  (assert (= (kind-from "log/log-fix-1.json" (build-b-fix))
+             (turn-kind/fix turn-context/fresh))))
+
+(deftest a-fix-turn-moved-from-merging-keeps-its-context
+  (assert (= (kind-from "fix-round/log-hand-back.json"
+                        (assoc (build-b-fix)
+                               :item (str "rm-1aa8")
+                               :session (str "build-y")))
+             (turn-kind/fix turn-context/kept))))
+
+(deftest a-fix-turn-of-a-captured-rmap-log-wants-a-fresh-context
+  (assert (= (kind-from "fix-round/log.json"
+                        (assoc (build-b-fix)
+                               :item (str "rm-9da1")
+                               :session (str "build-x")))
+             (turn-kind/fix turn-context/fresh))))
+
+(deftest a-fix-turn-the-manager-sent-back-wants-a-fresh-context
+  (assert (= (kind-from "fix-round/log-sent-back.json" (build-b-fix))
+             (turn-kind/fix turn-context/fresh))))
+
+(deftest a-fix-turn-has-sent-its-prompt-once-rmap-holds-its-fix-round-start
+  (assert (= (kind-from "fix-round/log-round-started.json" (build-b-fix))
+             (turn-kind/fix turn-context/prompted))))
+
+(deftest a-fix-turn-re-claimed-after-its-fix-round-start-wants-a-fresh-context
+  (assert (= (kind-from "fix-round/log-reclaimed.json"
+                        (assoc (build-b-fix) :session (str "build-rm-5a92")))
+             (turn-kind/fix turn-context/fresh))))
+
+(deftest a-later-fix-turn-wants-a-fresh-context-despite-an-earlier-fix-round-start
+  (assert (= (started-from "fix-round/log-second-round.json"
+                           (build-b-fix))
+             (some 14)))
+  (assert (= (kind-from "fix-round/log-second-round.json" (build-b-fix))
+             (turn-kind/fix turn-context/fresh))))
+
+(deftest a-work-turn-carries-no-context
+  (assert (= (kind-from "log/log-work.json" (build-a-work))
+             turn-kind/work)))
+
+(deftest a-work-turn-keeps-the-start-of-its-dispatch-across-a-reclaim
+  (assert (= (started-from "log/log-replaced-3.json" (build-a-work))
+             (some 3))))
+
+(deftest a-fix-turn-whose-request-was-read-has-its-prompt
+  (assert (= (started-from "fix-request/log-read.json" (build-b-fix))
+             (some 8)))
+  (assert (= (kind-from "fix-request/log-read.json" (build-b-fix))
+             (turn-kind/fix turn-context/prompted))))
+
+(deftest a-request-without-a-prompt-in-the-log-is-undelivered
+  (assert (= (kind-from "fix-request/log-requested.json"
+                        (build-b-undelivered))
+             (turn-kind/fix (turn-context/undelivered 1)))))
+
+(deftest a-request-with-a-prompt-in-the-log-is-unread
+  (assert (= (kind-from "fix-request/log-delivered.json"
+                        (build-b-undelivered))
+             (turn-kind/fix (turn-context/unread 1)))))
+
+(deftest reads-when-the-controller-prompted-the-worker-last
+  (assert (= (prompted-from "fix-request/log-delivered.json")
+             (timestamp-seconds "2026-12-24T00:05:58.360Z")))
+  (assert (= (prompted-from "fix-request/log-requested.json") none)))
+
+(deftest takes-the-turn-of-each-started-turn-in-order
+  (assert (= (turns-of (ref (vec (assoc (a-started-turn) :turn (build-a-work))
+                                 (assoc (a-started-turn) :turn (build-b-fix)))))
+             (vec (build-a-work) (build-b-fix)))))
+
+(deftest a-prompt-without-a-readable-time-leaves-the-request-unread
+  (let (log (event-list->json (vec (assoc (a-fixing-event) :id 9)
+                                   (assoc (a-fix-round-start-notice)
+                                          :id 10
+                                          :at (some (str "yesterday")))))
+        started (started-turn-from (ref (build-b-undelivered))
+                                   (ref (unwrap-ok (parse-json (as-str log))))))
+    (assert (= (clone (:kind (:turn started)))
+               (turn-kind/fix (turn-context/unread 1))))
+    (assert (= (:prompted-at started) none))))
