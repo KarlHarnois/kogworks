@@ -4,6 +4,14 @@
 (use controller/item/detail/item-detail item-detail)
 (use controller/review/gate/checkout-read branch-checkout)
 (use controller/review/review start-review)
+
+(use controller/review/reviewer/assigned-review ->assigned-review
+                                                assigned-review)
+
+(use controller/review/gate/review-checkout review-checkout)
+(use factory/factory-config factory-config)
+(use factory/governed-repo governed-repo governed-repo-of)
+(use controller/pass/context/pass-context pass-context)
 (use controller/review/review-mode review-mode)
 (use controller/review/review-progress review-report)
 
@@ -18,8 +26,10 @@
                                          start-step-of)
 
 (use controller/log/log-mark last-line)
+(use controller/failure/failure-report failure-report)
 
-(use controller/pass/action-progress held-progress
+(use controller/pass/action-progress action-progress
+                                     held-progress
                                      idle-progress
                                      with-optional-note)
 
@@ -44,17 +54,35 @@
     ((err failure) (err (route-failure route failure)))))
 
 (defn launch-on-checkout (route action start checkout)
-  (let (seat (start-seat (:config (:context route)) start)
-        session (seat-session action (ref seat) (start-detail start)))
-    (match (clearing-step route action (ref session))
+  (let (review (assign-review (:config (:context route))
+                              action
+                              (ref start)
+                              checkout))
+    (match (clearing-step route action (ref (:session review)))
       ((start note)
-       (with-optional-note
-         note
-         (launch-seat route action seat session start checkout)))
+       (with-optional-note note
+                           (launch-reviewer-seat route action (ref review))))
       ((skip note)
        (with-optional-note note
                            (ok (held-progress last-line/silent))))
       (idle (ok (idle-progress))))))
+
+(type assign-review
+  (fn ((ref factory-config)
+       (ref item-action)
+       (ref review-start)
+       review-checkout)
+    assigned-review))
+
+(defn assign-review (config action start checkout)
+  (let (seat (start-seat config start)
+        detail (start-detail start)
+        session (seat-session action (ref seat) detail))
+    (->assigned-review :item (clone (:item action))
+                       :session session
+                       :seat seat
+                       :detail (clone detail)
+                       :checkout checkout)))
 
 (type seat-session
   (fn ((ref item-action)
@@ -78,20 +106,28 @@
                                      (as-str (:item action))
                                      (as-str session))))
 
-(defn launch-seat (route action seat session start checkout)
+(type launch-reviewer-seat
+  (fn ((ref action-route)
+       (ref item-action)
+       (ref assigned-review))
+    (result action-progress failure-report)))
+
+(defn launch-reviewer-seat (route action review)
   (review-report (route-manager route)
                  action
                  (start-review (:files (:settings (:context route)))
                                (:rmap (:settings (:context route)))
-                               (:code-host (:settings (:context route)))
-                               (as-str (:repo (:context route)))
-                               (:config (:context route))
-                               (:item action)
-                               (ref seat)
-                               (ref session)
-                               (start-detail start)
-                               (ref checkout))
-                 (clone (:review-mode seat))))
+                               (ref (repo-in-pass (:context route)))
+                               review)
+                 (clone (:review-mode (:seat review)))))
+
+(type repo-in-pass
+  (fn ((ref pass-context)) governed-repo))
+
+(defn repo-in-pass (context)
+  (governed-repo-of (as-str (:repo context))
+                    (:config context)
+                    (:words (:code-host (:settings context)))))
 
 (defn start-seat (config start)
   (match start
