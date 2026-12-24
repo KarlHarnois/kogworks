@@ -1,0 +1,120 @@
+(module
+  "Reads from the log of an item the turn that a session has: the event that started it, whether a fix turn starts with a fresh context, was told of its fix request or already read it, and when the controller prompted it last.")
+
+(use json json)
+
+(use controller/session/turn/fix-round-start fix-round-started?
+                                             latest-round-start)
+
+(use controller/session/turn/session-turn session-turn
+                                          turn-context
+                                          turn-kind)
+
+(use controller/session/turn/turn-event event-kind
+                                        event-status
+                                        turn-event
+                                        turn-events)
+
+(use controller/session/turn/turn-start turn-start)
+
+(export ->started-turn started-turn started-turn-from
+        turns-of)
+
+(defstruct started-turn
+  :turn session-turn
+  :prompted-at (option int))
+
+(type started-turn-from
+  (fn ((ref session-turn) (ref json))
+    started-turn))
+
+(defn started-turn-from (turn log)
+  (let (events (turn-events log)
+        start (turn-start (ref events) turn))
+    (->started-turn :prompted-at (prompted-at (ref events) (ref start))
+                    :turn (turn-from turn (ref events) start))))
+
+(type turns-of
+  (fn ((ref (vec started-turn)))
+    (vec session-turn)))
+
+(defn turns-of (started)
+  (collect (map (iter started)
+             (fn (found) (clone (:turn found))))))
+
+(type prompted-at
+  (fn ((ref (vec turn-event))
+       (ref (option turn-event)))
+    (option int)))
+
+(defn prompted-at (events start)
+  (match start
+    ((some event)
+     (then-some (latest-round-start events (:id event))
+       (fn (prompt) (:at prompt))))
+    (none none)))
+
+(type turn-from
+  (fn ((ref session-turn)
+       (ref (vec turn-event))
+       (option turn-event))
+    session-turn))
+
+(defn turn-from (turn events start)
+  (assoc (clone turn)
+         :started (map-some (clone start)
+                    (fn (event) (:id event)))
+         :kind (kind-in-context (clone (:kind turn)) events start)))
+
+(type kind-in-context
+  (fn (turn-kind (ref (vec turn-event))
+                 (option turn-event))
+    turn-kind))
+
+(defn kind-in-context (kind events start)
+  (match kind
+    ((turn-kind/fix (turn-context/undelivered request))
+     (turn-kind/fix (request-context request events start)))
+    ((turn-kind/fix _)
+     (turn-kind/fix (context-of events start)))
+    (_ kind)))
+
+(type request-context
+  (fn (int (ref (vec turn-event))
+           (option turn-event))
+    turn-context))
+
+(defn request-context (request events start)
+  (match start
+    ((some event)
+     (if (fix-round-started? events (:id event))
+       (turn-context/unread request)
+       (turn-context/undelivered request)))
+    (none (turn-context/undelivered request))))
+
+(type context-of
+  (fn ((ref (vec turn-event))
+       (option turn-event))
+    turn-context))
+
+(defn context-of (events start)
+  (match start
+    ((some event) (event-context events event))
+    (none turn-context/kept)))
+
+(type event-context
+  (fn ((ref (vec turn-event))
+       (ref turn-event))
+    turn-context))
+
+(defn event-context (events event)
+  (cond
+    ((= (:kind event) event-kind/fix-requested)
+     turn-context/prompted)
+    ((= (:moved-from event) (some event-status/in-review))
+     (sent-back-context events event))
+    (else turn-context/kept)))
+
+(defn sent-back-context (events event)
+  (if (fix-round-started? events (:id event))
+    turn-context/prompted turn-context/fresh))

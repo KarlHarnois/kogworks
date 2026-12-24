@@ -1,0 +1,147 @@
+(use code-host/check-start check-start)
+(use code-host/commit-check commit-check commit-outcome)
+
+(use code-host/commits/commit-verdict commit-verdict
+                                      commit-verdict-of)
+
+(use support/factories/commit-checks a-commit-check)
+(use support/factories/check-runs a-check-run)
+
+(type verdict-of
+  (fn (commit-outcome commit-outcome) commit-verdict))
+
+(defn verdict-of (check factory)
+  (commit-verdict-of (ref (required))
+                     (ref (vec (check-with "check" check)
+                               (check-with "factory" factory)))))
+
+(defn required ()
+  (vec (str "check") (str "factory")))
+
+(type check-with
+  (fn ((ref str) commit-outcome) commit-check))
+
+(defn check-with (name outcome)
+  (run-at name "2026-12-20T10:00:00Z" outcome))
+
+(type run-at
+  (fn ((ref str) (ref str) commit-outcome)
+    commit-check))
+
+(defn run-at (name start outcome)
+  (assoc (a-commit-check)
+         :run (assoc (a-check-run)
+                     :name (str name)
+                     :start (check-start/started (str start)))
+         :outcome outcome
+         :suite (str "suite")))
+
+(type rerun-verdict (fn (string string) commit-verdict))
+
+(defn rerun-verdict (failed-suite passed-suite)
+  (commit-verdict-of
+    (ref (required))
+    (ref (vec (assoc (run-at "check" "2026-12-20T10:00:00Z"
+                             commit-outcome/failed)
+                     :suite failed-suite)
+              (assoc (run-at "check" "2026-12-20T11:00:00Z"
+                             commit-outcome/passed)
+                     :suite passed-suite)))))
+
+(type verdict-beside-a-recovered-check
+  (fn (string) commit-verdict))
+
+(defn verdict-beside-a-recovered-check (running-suite)
+  (commit-verdict-of
+    (ref (required))
+    (ref (vec (run-at "check" "2026-12-20T10:00:00Z"
+                      commit-outcome/failed)
+              (run-at "check" "2026-12-20T11:00:00Z"
+                      commit-outcome/passed)
+              (assoc (run-at "factory"
+                             "2026-12-20T11:00:00Z"
+                             commit-outcome/running)
+                     :suite running-suite)))))
+
+(deftest is-green-when-every-required-check-passed
+  (assert (= (verdict-of commit-outcome/passed commit-outcome/passed)
+             commit-verdict/green)))
+
+(deftest is-green-when-a-required-check-passed-and-the-other-was-skipped
+  (assert (= (verdict-of commit-outcome/passed commit-outcome/skipped)
+             commit-verdict/green)))
+
+(deftest is-green-when-the-only-required-check-that-reports-passed
+  (assert (= (commit-verdict-of (ref (required))
+                                (ref (vec (check-with "check"
+                                                      commit-outcome/passed))))
+             commit-verdict/green)))
+
+(deftest is-red-when-a-required-check-failed-and-another-still-runs
+  (assert (= (verdict-of commit-outcome/failed commit-outcome/running)
+             (commit-verdict/red (vec (str "suite"))))))
+
+(deftest is-pending-when-a-required-check-still-runs
+  (assert (= (verdict-of commit-outcome/passed commit-outcome/running)
+             commit-verdict/pending)))
+
+(deftest is-pending-when-no-required-check-reports
+  (assert (= (commit-verdict-of (ref (required))
+                                (ref (vec (check-with "other"
+                                                      commit-outcome/passed))))
+             commit-verdict/pending)))
+
+(deftest has-no-verdict-when-every-required-check-was-cancelled-or-skipped
+  (assert (= (verdict-of commit-outcome/undecided commit-outcome/skipped)
+             commit-verdict/no-verdict)))
+
+(deftest has-no-verdict-when-every-required-check-was-skipped
+  (assert (= (verdict-of commit-outcome/skipped commit-outcome/skipped)
+             commit-verdict/no-verdict)))
+
+(deftest has-no-verdict-when-a-required-check-passed-and-another-was-cancelled
+  (assert (= (verdict-of commit-outcome/passed commit-outcome/undecided)
+             commit-verdict/no-verdict)))
+
+(deftest ignores-the-failure-of-a-check-that-is-not-required
+  (assert (= (commit-verdict-of
+               (ref (required))
+               (ref (vec (check-with "check" commit-outcome/passed)
+                         (check-with "other" commit-outcome/failed))))
+             commit-verdict/green)))
+
+(deftest counts-only-the-latest-run-of-a-required-check
+  (assert (= (rerun-verdict (str "push") (str "schedule"))
+             commit-verdict/green)))
+
+(deftest is-recovered-when-a-required-check-failed-before-in-the-same-suite
+  (assert (= (rerun-verdict (str "push") (str "push"))
+             (commit-verdict/recovered (vec (str "push"))))))
+
+(deftest is-rerunning-when-a-running-required-check-failed-before-in-the-same-suite
+  (assert (= (commit-verdict-of (ref (required))
+                                (ref (vec (run-at "check"
+                                                  "2026-12-20T10:00:00Z"
+                                                  commit-outcome/failed)
+                                          (run-at "check"
+                                                  "2026-12-20T11:00:00Z"
+                                                  commit-outcome/running))))
+             commit-verdict/rerunning)))
+
+(deftest is-inconclusive-when-the-rerun-of-a-required-check-was-cancelled
+  (assert (= (commit-verdict-of (ref (required))
+                                (ref (vec (run-at "check"
+                                                  "2026-12-20T10:00:00Z"
+                                                  commit-outcome/failed)
+                                          (run-at "check"
+                                                  "2026-12-20T11:00:00Z"
+                                                  commit-outcome/undecided))))
+             (commit-verdict/inconclusive-rerun (vec (str "suite"))))))
+
+(deftest is-pending-when-a-check-recovered-and-another-suite-still-runs
+  (assert (= (verdict-beside-a-recovered-check (str "other"))
+             commit-verdict/pending)))
+
+(deftest is-rerunning-when-a-check-recovered-and-its-suite-still-runs
+  (assert (= (verdict-beside-a-recovered-check (str "suite"))
+             commit-verdict/rerunning)))

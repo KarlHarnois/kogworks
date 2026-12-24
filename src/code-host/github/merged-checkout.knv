@@ -1,42 +1,35 @@
 (module
   "Fetches the head and the merge commit of a merged pull request from GitHub, so a reviewer starts on the merged head and diffs it against the base just before the merge.")
 
-(use controller/failure/action-failure ->action-failure
-                                       command-effect)
-
-(use controller/failure/failure controller-error)
-(use controller/failure/merge-failure invalid-output)
-(use code-host/github/github-command github-failure)
-
-(use controller/outage/outage-failure host-error
-                                      lasting-failure)
-
-(use controller/process/command ->command)
-
-(use controller/process/outcome command-detail outcome-code
-                                successful?)
-
-(use controller/process execute)
+(use code-host/commits/merged-refs merged-refs)
+(use code-host/github/github-command github-host-failure)
 (use code-host/github/merge-commit text->merge-commit)
 
-(use code-host/github/merged-head merged-review-checkout
+(use code-host/github/merged-head merged-head-refs
                                   pull-head-ref
                                   pull-merge-ref)
 
-(use controller/review/gate/review-checkout review-checkout)
+(use code-host/host-failure host-failure)
+(use controller/process execute)
+(use controller/process/command ->command)
+
+(use controller/process/failed-command failed-command-of
+                                       unreadable-output)
+
+(use controller/process/outcome successful?)
 
 (export fetch-merged-pull-request)
 
 (type fetch-merged-pull-request
-  (fn ((ref str) (ref string) (ref string))
-    (result review-checkout host-error)))
+  (fn ((ref str) (ref string))
+    (result merged-refs host-failure)))
 
-(defn fetch-merged-pull-request (repo item pull-request)
-  (let-try (merge-commit (read-merge-commit repo item pull-request)
-            _ (fetch-pull-refs repo item pull-request merge-commit))
-    (ok (merged-review-checkout pull-request))))
+(defn fetch-merged-pull-request (repo pull-request)
+  (let-try (merge-commit (read-merge-commit repo pull-request)
+            _ (fetch-pull-refs repo pull-request merge-commit))
+    (ok (merged-head-refs pull-request))))
 
-(defn read-merge-commit (repo item pull-request)
+(defn read-merge-commit (repo pull-request)
   (let (command (->command
                   :program (str "gh")
                   :args (vec (str "pr")
@@ -49,13 +42,12 @@
     (if (successful? outcome)
       (map-err (text->merge-commit (:stdout outcome))
         (fn (reason)
-          (lasting-failure (invalid-output item
-                                           (ref (:label command))
-                                           (str "invalid merge commit JSON")
-                                           reason))))
-      (err (github-failure item command outcome)))))
+          (host-failure/lasting (unreadable-output (ref (:label command))
+                                                   "invalid merge commit JSON"
+                                                   (as-str reason)))))
+      (err (github-host-failure command outcome)))))
 
-(defn fetch-pull-refs (repo item pull-request merge-commit)
+(defn fetch-pull-refs (repo pull-request merge-commit)
   (let (head-refspec (str "+refs/"
                           (pull-head-ref pull-request)
                           ":refs/remotes/origin/"
@@ -73,14 +65,4 @@
         outcome (execute repo command))
     (if (successful? outcome)
       (ok (do))
-      (err (lasting-failure (fetch-failure item command outcome))))))
-
-(defn fetch-failure (item command outcome)
-  (controller-error/command-failed (->action-failure
-                                     :effect command-effect/no-ledger-change
-                                     :action (str "review")
-                                     :item (some (clone item))
-                                     :command (clone (:label command))
-                                     :code (outcome-code outcome)
-                                     :detail (command-detail outcome)
-                                     :rmap-error none)))
+      (err (host-failure/lasting (failed-command-of command outcome))))))
