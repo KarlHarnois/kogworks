@@ -1,5 +1,5 @@
 (module
-  "Reads a build's pull request state before a review starts: a merged one opens on its merged head, a closed one goes to the manager, and a conflicting one goes back to its worker unless main holds it.")
+  "Reads a build's pull request state before a review starts: a merged one opens on its merged head, a closed one goes to the manager, an open one whose worker still owes its fix prompt goes back to fixing, and a conflicting one goes back to its worker unless main holds it.")
 
 (use controller/failure/failure controller-error)
 
@@ -26,6 +26,10 @@
                                         review-path)
 
 (use controller/review/gate/review-checkout review-checkout)
+
+(use controller/review/gate/unprompted-fix owes-fix-prompt?
+                                           return-to-fixing)
+
 (use controller/rmap/program/rmap-access rmap-access)
 
 (use controller/worker/revived revived revived-map
@@ -42,6 +46,7 @@
   open
   (merged review-checkout)
   (closed closed-notice)
+  unprompted
   (conflicted conflict-resolution)
   pending)
 
@@ -79,21 +84,23 @@
 
 (defn read-review-gate (rmap repo route host guard item)
   (match (read-pull-request rmap host repo item)
-    ((ok read) (gated-in-state repo route host guard item read))
+    ((ok read)
+     (gated-in-state rmap repo route host guard item read))
     ((err failure) (unrevived (err failure)))))
 
-(defn gated-in-state (repo route host guard item read)
-  (revived-map (gate-for-state repo route host guard item
-                               (ref (:target read))
-                               (ref (:view read)))
-               (fn (gate)
-                 (map-ok gate
-                   (fn (found)
-                     (->gated-review :gate found
-                                     :target (clone (:target read))))))))
+(defn gated-in-state (rmap repo route host guard item read)
+  (revived-map
+    (gate-for-state rmap repo route host guard item
+                    (ref (:target read))
+                    (ref (:view read)))
+    (fn (gate)
+      (map-ok gate
+        (fn (found)
+          (->gated-review :gate found :target (clone (:target read))))))))
 
 (type gate-for-state
-  (fn ((ref str)
+  (fn ((ref rmap-access)
+       (ref str)
        (ref hand-back-route)
        (ref code-host)
        (ref main-guard)
@@ -102,7 +109,7 @@
        (ref pull-request-view))
     (revived (result review-gate controller-error))))
 
-(defn gate-for-state (repo route host guard item target view)
+(defn gate-for-state (rmap repo route host guard item target view)
   (match (pull-request-state->review-path (:state view))
     (review-path/merged-head
       (unrevived (map-ok (before-change "review"
@@ -111,7 +118,16 @@
                                           (ref (:pull-request target))))
                          (fn (checkout) (review-gate/merged checkout)))))
     (review-path/closed (unrevived (ok (closed-gate target))))
-    (review-path/build-branch (open-gate repo route host guard target view))))
+    (review-path/build-branch
+      (branch-gate rmap repo route host guard item target view))))
+
+(defn branch-gate (rmap repo route host guard item target view)
+  (match (owes-fix-prompt? rmap repo item)
+    ((err failure) (unrevived (err failure)))
+    ((ok true)
+     (unrevived (map-ok (return-to-fixing rmap repo item)
+                  (fn (_) review-gate/unprompted))))
+    ((ok false) (open-gate repo route host guard target view))))
 
 (defn closed-gate (target)
   (review-gate/closed

@@ -1,5 +1,5 @@
 (module
-  "Starts the review, verify or design review that rmap next asks of the controller, or carries an approval past a clean merge of the base branch.")
+  "Starts the review, verify or design review that rmap next asks of the controller once the review gate opens, or carries an approval past a clean merge of the base branch.")
 
 (use controller/failure/failure-report failure-report)
 (use controller/log/log-mark last-line)
@@ -8,10 +8,6 @@
 
 (use controller/merge/check/approval-carry carry-approval
                                            carry-outcome)
-
-(use controller/item/detail/item-detail item-detail)
-(use controller/review/review-detail read-review-detail)
-(use controller/review/review-mode review-mode)
 
 (use controller/review/review-launch launch-on-branch
                                      launch-on-checkout
@@ -23,10 +19,7 @@
 
 (use controller/review/gate/closed-pr-notice tell-closed-pr)
 (use controller/rmap/controller-actions item-action)
-
-(use controller/worker/revived revived revived-map
-                               unrevived)
-
+(use controller/worker/revived revived revived-map)
 (use controller/failure/waiting-failures no-waiting)
 
 (use controller/pass/context/action-route action-route
@@ -39,20 +32,7 @@
                                      held-progress
                                      pass-outcome)
 
-(export carry-or-review gated-review-report)
-
-(type carry-or-review
-  (fn ((ref action-route) (ref item-action))
-    (revived (result action-progress failure-report))))
-
-(defn carry-or-review (route action)
-  (match (read-review-detail (:rmap (:settings (:context route)))
-                             (as-str (:repo (:context route)))
-                             review-mode/review
-                             (:item action))
-    ((ok detail) (carry-or-review-detail route action detail))
-    ((err failure)
-     (unrevived (err (route-failure route failure))))))
+(export gated-review-report)
 
 (type gated-review-report
   (fn ((ref action-route) (ref item-action) review-start)
@@ -73,25 +53,15 @@
      (gated-review-progress route action start gated))
     ((err failure) (err (route-failure route failure)))))
 
-(type carry-or-review-detail
-  (fn ((ref action-route) (ref item-action) item-detail)
-    (revived (result action-progress failure-report))))
-
-(defn carry-or-review-detail (route action detail)
-  (match (carry-approval (:rmap (:settings (:context route)))
-                         (as-str (:repo (:context route)))
-                         (:item action)
-                         (ref detail))
-    (carry-outcome/carried (unrevived (ok (carried-progress))))
-    (carry-outcome/not-carried (gated-review-report
-                                 route action
-                                 (review-start/review detail)))))
-
 (defn gated-review-progress (route action start gated)
   (match (:gate gated)
-    (review-gate/open (launch-on-branch route action start))
+    (review-gate/open (carry-or-launch route action start
+                        (fn () (launch-on-branch route action start))))
     ((review-gate/merged checkout)
-     (launch-on-checkout route action start (clone checkout)))
+     (carry-or-launch route action start
+       (fn ()
+         (launch-on-checkout route action start (clone checkout)))))
+    (review-gate/unprompted (ok (held-progress last-line/silent)))
     ((review-gate/closed notice)
      (ok (held-progress (closed-line route notice (:target gated)))))
     ((review-gate/conflicted resolution)
@@ -99,6 +69,20 @@
                             (:target gated)
                             resolution)))
     (review-gate/pending (ok (held-progress last-line/silent)))))
+
+(defn carry-or-launch (route action start launch)
+  (match (start-carry route action start)
+    (carry-outcome/carried (ok (carried-progress)))
+    (carry-outcome/not-carried (launch))))
+
+(defn start-carry (route action start)
+  (match start
+    ((review-start/review detail)
+     (carry-approval (:rmap (:settings (:context route)))
+                     (as-str (:repo (:context route)))
+                     (:item action)
+                     detail))
+    (_ carry-outcome/not-carried)))
 
 (defn closed-line (route notice target)
   (match notice
