@@ -12,21 +12,23 @@ The factory definition is `.kogworks/factory.knv`. It holds the line `(use kogwo
 
 Run every command before you push. If a command fails, fix the cause and rerun the command, at most twice. If the command still fails, stop and ask the user.
 
-**`knave test` needs `rmap` on the `PATH`.** If `rmap` is not on the `PATH`, the tests that run the real rmap fail. Only the generated `Knave` workflow skips those tests. The `factory` job of `.github/workflows/kogworks.yml` installs rmap from `KarlHarnois/rmap` `main` and runs them.
+**Run every `knave` command and every `kog` command from the root of your checkout through `nix develop -c`.** The flake of the checkout puts the Knave version of `project.knv` first on the `PATH`. The installed `knave` MAY have another version. NEVER update the installed `knave` for the gate.
+
+**`knave test` needs the `rmap` of `KarlHarnois/rmap` `main` first on the `PATH`.** The gate takes that `rmap` from the flake of `KarlHarnois/rmap`, because the installed `rmap` MAY be older. Without a current `rmap`, the tests that run the real rmap fail. Only the generated `Knave` workflow skips those tests. The `factory` job of `.github/workflows/kogworks.yml` builds the same `rmap` and runs them.
 
 ```sh
-knave check
-knave fmt --check
-knave lint
-knave build
-knave task sync-readme-help
-knave task ledelint
-knave task check-file-lengths
-knave task check-folder-sizes
-knave task check-imports
-knave task check-parameter-counts
-./target/knave/kogworks/kogworks check .kogworks
-knave test
+nix develop -c knave check
+nix develop -c knave fmt --check
+nix develop -c knave lint
+nix develop -c knave build
+nix develop -c knave task sync-readme-help
+nix develop -c knave task ledelint
+nix develop -c knave task check-file-lengths
+nix develop -c knave task check-folder-sizes
+nix develop -c knave task check-imports
+nix develop -c knave task check-parameter-counts
+nix develop -c ./target/knave/kogworks/kogworks check .kogworks
+nix develop -c nix shell --refresh github:KarlHarnois/rmap -c knave test
 ```
 
 `knave check`, `knave fmt` and `knave lint` do not reach `.kogworks` on their own. `kog check .kogworks` runs `knave check`, `knave lint` and `knave fmt --check` on `.kogworks/factory.knv`. `kog check .kogworks` then evaluates the factory and fails when the committed `.kogworks/factory.json` is stale. It changes no file in `.kogworks`.
