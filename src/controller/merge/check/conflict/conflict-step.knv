@@ -1,0 +1,69 @@
+(module
+  "Chooses each next step of a conflict from the result of the step before it, and says how the conflict ended.")
+
+(use code-host/branch-update branch-update refused-update)
+(use code-host/host-failure host-failure)
+(use code-host/pull-request-view pull-request-view)
+(use controller/failure/failure controller-error)
+
+(use controller/merge/check/viewed-build ->viewed-build
+                                         head-moved?
+                                         viewed-build)
+
+(use controller/merge/check/merge-target-record merge-target)
+(use controller/merge/merge-outcome conflict-resolution)
+(use controller/outage/host-failure-translation after-change)
+(use controller/worker/hand-back-record hand-back-outcome)
+
+(export conflict-step resolution-after-hand-back
+        resolution-after-record step-after-update
+        step-after-view)
+
+(defenum conflict-step
+  read-head
+  (record-head viewed-build)
+  (send-back refused-update)
+  leave-for-next-pass)
+
+(type step-after-update
+  (fn ((ref merge-target) (result branch-update host-failure))
+    (result conflict-step controller-error)))
+
+(defn step-after-update (target updated)
+  (map-ok (after-change "merge" (:id target) updated)
+          update->step))
+
+(type step-after-view
+  (fn ((ref merge-target) (result pull-request-view host-failure))
+    (result conflict-step controller-error)))
+
+(defn step-after-view (target viewed)
+  (map-ok (after-change "merge" (:id target) viewed)
+    (fn (view)
+      (head-step (->viewed-build :target (clone target) :view view)))))
+
+(type resolution-after-record
+  (fn ((result unit controller-error))
+    (result conflict-resolution controller-error)))
+
+(defn resolution-after-record (recorded)
+  (map-ok recorded (fn (_) conflict-resolution/updated)))
+
+(type resolution-after-hand-back
+  (fn ((result hand-back-outcome controller-error))
+    (result conflict-resolution controller-error)))
+
+(defn resolution-after-hand-back (sent)
+  (map-ok sent
+    (fn (outcome) (conflict-resolution/handed-back outcome))))
+
+(defn update->step (update)
+  (match update
+    ((branch-update/requested _) conflict-step/read-head)
+    ((branch-update/refused refused)
+     (conflict-step/send-back refused))))
+
+(defn head-step (build)
+  (if (head-moved? (ref build))
+    (conflict-step/record-head build)
+    conflict-step/leave-for-next-pass))
