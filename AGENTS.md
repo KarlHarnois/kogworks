@@ -1,6 +1,6 @@
 # Kogworks
 
-Kogworks is a Knave 0.23.1 project. Read `.agents/skills/writing-knave/SKILL.md` before you write Knave.
+Kogworks is a Knave 0.24.0 project. Read `.agents/skills/writing-knave/SKILL.md` before you write Knave.
 
 ## Factory
 
@@ -12,20 +12,23 @@ The factory definition is `.kogworks/factory.knv`. It holds the line `(use kogwo
 
 Run every command before you push. If a command fails, fix the cause and rerun the command, at most twice. If the command still fails, stop and ask the user.
 
-**`knave test` needs `rmap` on the `PATH`.** If `rmap` is not on the `PATH`, the tests that run the real rmap fail. Only the generated `Knave` workflow skips those tests. The `factory` job of `.github/workflows/kogworks.yml` installs rmap from `KarlHarnois/rmap` `main` and runs them.
+**Run every `knave` command and every `kog` command from the root of your checkout through `nix develop -c`.** The flake of the checkout puts the Knave version of `project.knv` first on the `PATH`. The installed `knave` MAY have another version. NEVER update the installed `knave` for the gate.
+
+**`knave test` needs the `rmap` of `KarlHarnois/rmap` `main` first on the `PATH`.** The gate takes that `rmap` from the flake of `KarlHarnois/rmap`, because the installed `rmap` MAY be older. Without a current `rmap`, the tests that run the real rmap fail. Only the generated `Knave` workflow skips those tests. The `factory` job of `.github/workflows/kogworks.yml` builds the same `rmap` and runs them.
 
 ```sh
-knave check
-knave fmt --check
-knave lint
-knave build
-knave task sync-readme-help
-knave task ledelint
-knave task check-file-lengths
-knave task check-folder-sizes
-knave task check-imports
-./target/knave/kogworks/kogworks check .kogworks
-knave test
+nix develop -c knave check
+nix develop -c knave fmt --check
+nix develop -c knave lint
+nix develop -c knave build
+nix develop -c knave task sync-readme-help
+nix develop -c knave task ledelint
+nix develop -c knave task check-file-lengths
+nix develop -c knave task check-folder-sizes
+nix develop -c knave task check-imports
+nix develop -c knave task check-parameter-counts
+nix develop -c ./target/knave/kogworks/kogworks check .kogworks
+nix develop -c nix shell --refresh github:KarlHarnois/rmap -c knave test
 ```
 
 `knave check`, `knave fmt` and `knave lint` do not reach `.kogworks` on their own. `kog check .kogworks` runs `knave check`, `knave lint` and `knave fmt --check` on `.kogworks/factory.knv`. `kog check .kogworks` then evaluates the factory and fails when the committed `.kogworks/factory.json` is stale. It changes no file in `.kogworks`.
@@ -33,6 +36,8 @@ knave test
 `knave task check-file-lengths` fails when a `.knv` file under `src/` passes 150 lines, unless `tasks/file-lengths-baseline.txt` lists the file with a count it does not pass. NEVER add a file to the baseline or raise its count. When you split a listed file to 150 lines or fewer, delete its line from the baseline. When you delete or rename a listed file, delete its line from the baseline. When you shorten a listed file that still passes 150 lines, lower its count to the new line count.
 
 **`knave task check-folder-sizes` fails when a folder holds more than 15 `.knv` files directly.** When a folder would pass 15 files, split it into subfolders by concept. NEVER add a folder to `tasks/folder-size-exceptions.txt` without the owner's decision.
+
+**`knave task check-parameter-counts` fails when a function in `src/` takes more than four parameters.** When a function would take a fifth parameter, group the values that belong together into a struct named after what they mean, or split the function. NEVER add a function to `tasks/parameter-count-exceptions.txt` without the owner's decision.
 
 **A file that reaches 150 lines has more than one responsibility or leaks its internal details to its callers, so treat it as a design problem, not a space problem.** Step back, then extract each responsibility that does not belong into its own module, or hide the leaked details behind its interface.
 
@@ -62,7 +67,9 @@ knave test
 - reads or writes a file
 - reads the clock
 
-**`knave task check-imports` fails on an import cycle.** No command checks that a pure module imports no module with effects. Review enforces that rule.
+**`knave task check-imports` fails on an import cycle.** The task also fails when a module outside `src/controller` other than `main` imports a module under `src/controller`. If another module needs a module under `src/controller`, move the needed module out of `src/controller`.
+
+No command checks that a pure module imports no module with effects. Review enforces that rule.
 
 ## Controller actions
 

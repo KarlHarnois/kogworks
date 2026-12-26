@@ -1,0 +1,147 @@
+(module
+  "Counts the parameters of each function in a Knave file and judges them against the parameter limit and the functions the owner exempts. Names a function by the path of its file and the definition that holds it.")
+
+(use factory-workspace/project-declaration knave-tokens)
+
+(export ->parameter-count ->parameter-settings over-limit
+        parameter-count parameter-count->message
+        parameter-counts parameter-settings)
+
+(defstruct parameter-settings
+  :parameter-limit int
+  :exceptions-path string)
+
+(defstruct form-walk
+  :path string
+  :open-forms (vec open-form)
+  :counts (vec parameter-count))
+
+(defstruct open-form
+  :head string
+  :function string
+  :size int)
+
+(defstruct parameter-count
+  :function string
+  :parameters int)
+
+(type parameter-counts
+  (fn ((ref str) (ref str))
+    (vec parameter-count)))
+
+(defn parameter-counts (path text)
+  (let (walk (->form-walk :path (str path)
+                          :open-forms (vec (opened-form path))
+                          :counts (vec)))
+    (clone (:counts (reduce (knave-tokens text) walk with-token)))))
+
+(type over-limit
+  (fn ((ref (vec parameter-count))
+       (ref (vec string))
+       (ref parameter-settings))
+    (vec parameter-count)))
+
+(defn over-limit (counts exceptions settings)
+  (-> (iter counts)
+      (filter (fn (count)
+                (and (> (:parameters count) (:parameter-limit settings))
+                     (not (contains? exceptions (clone (:function count)))))))
+      (map clone)
+      collect))
+
+(type parameter-count->message
+  (fn ((ref parameter-count) (ref parameter-settings))
+    string))
+
+(defn parameter-count->message (count settings)
+  (str (:function count)
+       ": "
+       (:parameters count)
+       " parameters, limit "
+       (:parameter-limit settings)))
+
+(type with-token
+  (fn (form-walk (ref string)) form-walk))
+
+(defn with-token (walk token)
+  (cond
+    ((= token "(") (with-form-opened walk))
+    ((= token ")") (with-form-closed walk))
+    (else (with-atom walk token))))
+
+(type with-form-opened (fn (form-walk) form-walk))
+
+(defn with-form-opened (walk)
+  (let (next walk
+        form (innermost-form! next))
+    (push! (:open-forms next) (clone form))
+    (push! (:open-forms next)
+           (opened-form (as-str (:function form))))
+    next))
+
+(type with-form-closed (fn (form-walk) form-walk))
+
+(defn with-form-closed (walk)
+  (let (next walk
+        closed (innermost-form! next)
+        outer (innermost-form! next)
+        count (->parameter-count :function (clone (:function outer))
+                                 :parameters (:size closed)))
+    (when (and (parameter-list-next? (ref outer))
+               (not (contains? (:counts next) (clone count))))
+      (push! (:counts next) count))
+    (push! (:open-forms next)
+           (assoc (clone outer)
+                  :size (inc (:size outer))))
+    next))
+
+(type with-atom
+  (fn (form-walk (ref str)) form-walk))
+
+(defn with-atom (walk token)
+  (let (next walk
+        form (innermost-form! next)
+        path (clone (:path next)))
+    (push! (:open-forms next)
+           (form-with-atom form (as-str path) token))
+    next))
+
+(defn innermost-form! (walk)
+  (unwrap-or (pop! (:open-forms walk))
+             (opened-form "")))
+
+(type opened-form
+  (fn ((ref str)) open-form))
+
+(defn opened-form (function)
+  (->open-form :head (str) :function (str function) :size 0))
+
+(type parameter-list-next?
+  (fn ((ref open-form)) bool))
+
+(defn parameter-list-next? (form)
+  (or (and (= (:head form) "defn")
+           (= (:size form) 2))
+      (and (= (:head form) "fn")
+           (= (:size form) 1))))
+
+(type form-with-atom
+  (fn (open-form (ref str) (ref str))
+    open-form))
+
+(defn form-with-atom (form path token)
+  (let (size (inc (:size form)))
+    (cond
+      ((= (:size form) 0)
+       (assoc form :head (str token) :size size))
+      ((and (= (:size form) 1)
+            (names-definition? (ref form)))
+       (assoc form :function (str path " " token) :size size))
+      (else (assoc form :size size)))))
+
+(type names-definition?
+  (fn ((ref open-form)) bool))
+
+(defn names-definition? (form)
+  (or (= (:head form) "type")
+      (starts-with? (as-str (:head form)) "def")))
