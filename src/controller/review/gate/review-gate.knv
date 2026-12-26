@@ -1,10 +1,12 @@
 (module
-  "Opens the review gate of a build before a review starts: a merged pull request opens on its merged head, a closed one goes to the manager, an open one whose worker is owed its fix prompt goes back to fixing, and a conflicting one goes back to its worker unless main holds it.")
+  "Opens the review gate of a build before a review starts: a merged pull request opens on its merged head, a closed one goes to the manager, an open one whose head moved waits until rmap holds its new head, an open one whose worker is owed its fix prompt goes back to fixing, and a conflicting one goes back to its worker unless main holds it.")
 
 (use controller/failure/failure controller-error)
 (use controller/review/gate/review-failure review-failure)
 (use controller/worker/hand-back-route hand-back-route)
+(use controller/session/session-route session-route)
 (use controller/merge/check/merge-conflict resolve-conflict)
+(use controller/merge/check/merge-moved record-viewed-head)
 (use controller/review/gate/gate-step gate-step)
 
 (use controller/review/gate/gated-review ->gated-review
@@ -26,12 +28,27 @@
 (defn open-review-gate (route step)
   (match step
     ((found gated) (unrevived (ok gated)))
+    ((record-head build)
+     (unrevived (map-err (record-before-review (:session route) (ref build))
+                         review-failure)))
     ((return-to-fixing build)
      (unrevived (map-err (return-before-review route (ref build))
                          review-failure)))
     ((resolve-conflict build)
      (revived-map (resolve-before-review route (ref build))
        (fn (gated) (map-err gated review-failure))))))
+
+(type record-before-review
+  (fn ((ref session-route) (ref viewed-build))
+    (result gated-review controller-error)))
+
+(defn record-before-review (session build)
+  (map-ok (record-viewed-head (:rmap session)
+                              (as-str (:repo session))
+                              build)
+          (fn (_)
+            (->gated-review :gate review-gate/pending
+                            :target (clone (:target build))))))
 
 (type return-before-review
   (fn ((ref hand-back-route) (ref viewed-build))
