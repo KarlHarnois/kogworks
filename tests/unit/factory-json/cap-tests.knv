@@ -13,13 +13,18 @@
                                     roadmap-max-active)
 
 (use factory-json/cap ->roadmap-cap ->roadmap-settings
-                      design-review-gate settings-command
-                      settings-from-document)
+                      design-review-gate read-cap
+                      settings-command settings-from-config)
 
-(use factory-json/factory-error factory-error)
+(use factory-json/factory read-factory)
+(use support/factories/file-accesses a-file-access)
+
+(use factory-json/factory-error factory-error
+                                factory-error->message)
+
 (use factory/types design-round-limit)
 (use json/fields field-error)
-(use json json json-array json-field json-text parse-json)
+(use json json json-array json-field json-text)
 
 (use support/fixtures/controller-fixture default-settings
                                          exit-code
@@ -64,12 +69,28 @@
        "\"brief\":\".kogworks/briefs/reviewer.md\"}"
        design-reviewer-json "}}"))
 
-(defn settings-label (text)
-  (clone (rmap-command->label (ref (settings-command (ref (unwrap-ok (settings-of
-                                                                       text))))))))
+(defn settings-label (name text)
+  (clone (rmap-command->label
+           (ref (settings-command (ref (unwrap-ok (settings-of name text))))))))
 
-(defn settings-of (text)
-  (settings-from-document (ref (unwrap-ok (parse-json (as-str text))))))
+(defn settings-of (name text)
+  (let-try (cap (cap-of name text)
+            config (read-factory (a-file-access)
+                                 (as-str (str (cap-root name) "/repo"))))
+    (ok (settings-from-config cap (ref config)))))
+
+(defn cap-refusal (name text)
+  (factory-error->message (unwrap-err (cap-of name (str text)))))
+
+(defn cap-of (name text)
+  (let (root (cap-root name))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-factory (as-str root) text))
+    (read-cap (a-file-access)
+              (as-str (str root "/repo")))))
+
+(defn cap-root (name)
+  (str "target/knave/controller-tests/cap-of-" name))
 
 (defn roadmap-field (document name key)
   (-> (json-field document "roadmaps")
@@ -260,21 +281,24 @@
                               (some (json/number (str "2")))))))))))
 
 (deftest turns-the-design-review-off-without-a-design-reviewer
-  (assert (= (settings-label (design-factory (str)))
+  (assert (= (settings-label "no-design-reviewer" (design-factory (str)))
              (str "rmap roadmap set fake-roadmap --max-active 3 --design-review off"))))
 
 (deftest requires-the-design-review-with-the-max-rounds-of-the-design-reviewer
-  (assert (= (settings-label (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
+  (assert (= (settings-label "max-rounds"
+                             (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
                                                   "\"brief\":\"b\",\"max_rounds\":3}")))
              (str "rmap roadmap set fake-roadmap --max-active 3 --design-review required --max-design-rounds 3"))))
 
 (deftest clears-the-design-round-limit-without-max-rounds
-  (assert (= (settings-label (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
+  (assert (= (settings-label "no-max-rounds"
+                             (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
                                                   "\"brief\":\"b\"}")))
              (str "rmap roadmap set fake-roadmap --max-active 3 --design-review required --no-max-design-rounds"))))
 
 (deftest reads-the-design-review-settings-of-the-factory
-  (assert (= (settings-of (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
+  (assert (= (settings-of "design-settings"
+                          (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
                                                "\"brief\":\"b\",\"max_rounds\":4}")))
              (ok (->roadmap-settings :cap (->roadmap-cap :roadmap (str "fake-roadmap")
                                                          :max-active 3)
@@ -283,6 +307,38 @@
                                                         4)))))))
 
 (deftest rejects-max-rounds-that-are-not-a-number
-  (assert (= (settings-of (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
+  (assert (= (settings-of "text-max-rounds"
+                          (design-factory (str ",\"design_reviewer\":{\"agent\":\"a\","
                                                "\"brief\":\"b\",\"max_rounds\":\"3\"}")))
              (err (factory-error/field (field-error/non-number-field (str "roles.design_reviewer.max_rounds")))))))
+
+(deftest reads-the-roadmap-and-max-active-of-the-factory
+  (assert (= (cap-of "read"
+                     (str "{\"roadmap\": \"factory-mvp\", \"max_active\": 3}"))
+             (ok (->roadmap-cap :roadmap (str "factory-mvp") :max-active 3)))))
+
+(deftest names-a-fractional-max-active
+  (assert (= (cap-refusal "fractional-max-active"
+                          "{\"roadmap\": \"factory-mvp\", \"max_active\": 3.5}")
+             (str "the factory field `max_active` is not a whole number: "
+                  "invalid digit found in string"))))
+
+(deftest names-a-missing-roadmap
+  (assert (= (cap-refusal "missing-roadmap" "{\"max_active\": 3}")
+             (str "the factory field `roadmap` is missing"))))
+
+(deftest names-a-missing-max-active
+  (assert (= (cap-refusal "missing-max-active"
+                          "{\"roadmap\": \"factory-mvp\"}")
+             (str "the factory field `max_active` is missing"))))
+
+(deftest names-a-text-max-active
+  (assert (= (cap-refusal
+               "text-max-active"
+               "{\"roadmap\": \"factory-mvp\", \"max_active\": \"3\"}")
+             (str "the factory field `max_active` is not a number"))))
+
+(deftest names-a-roadmap-that-is-not-text
+  (assert (= (cap-refusal "number-roadmap"
+                          "{\"roadmap\": 7, \"max_active\": 3}")
+             (str "the factory field `roadmap` is not text"))))
