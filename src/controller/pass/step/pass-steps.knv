@@ -1,7 +1,8 @@
 (module
   "Takes the steps of one controller pass in order: the item list, main's verdict, the fix of a red main, merges, rmap next, sessions, notices, then actions, settling the failures of each part against the merge failure limit.")
 
-(use controller/pass/action-progress after-held
+(use controller/pass/action-progress action-progress
+                                     after-held
                                      items-output)
 
 (use controller/pass/context/action-route pass-route)
@@ -12,9 +13,10 @@
                                          settle-failures)
 
 (use controller/merge/pass/merge-pass merge-pass)
-(use controller/merge/merge-refusal lines-unless-refused)
 (use controller/pass/step/pass-actions take-pass-actions)
-(use controller/pass/pass-failures waiting->failures)
+
+(use controller/pass/pass-failures pass-stop
+                                   waiting->failures)
 
 (use controller/pass/pass-halt ->pass-carry pass-carry
                                restarted-carry)
@@ -22,13 +24,14 @@
 (use controller/pass/step/pass-list list-step
                                     with-logged-rows)
 
-(use controller/main-branch/main-guard main-guard
-                                       main-guard-of)
-
+(use controller/main-branch/main-guard main-guard-of)
+(use controller/manager/reach/told-manager told-manager)
+(use controller/worker/revived revived)
 (use controller/pass/step/pass-main main-step)
 (use controller/pass/step/pass-main-fix main-fix-step)
 
 (use controller/pass/step/pass-merges carry-after-merges
+                                      lines-after-merges
                                       merge-step)
 
 (use controller/pass/step/pass-notices send-pass-notices)
@@ -39,10 +42,8 @@
                                  report->stop)
 
 (use controller/pass/pass-signal checked-step)
-(use controller/rmap/next-line next-line)
 (use controller/run/run-state run-state)
 (use controller/pass/step/pass-sessions watch-sessions)
-(use controller/review/repeat/next-read read-next-lines)
 (use controller/session/session-watch with-notices-told)
 
 (export run-pass-steps)
@@ -98,49 +99,40 @@
     (result pass-progress pass-break)))
 
 (defn steps-after-merges (context state merged carry)
-  (let (config (:config context))
-    (let-try (polled (checked-step config
-                                   (read-next-lines (:rmap (:settings context))
-                                                    (as-str (:repo context))
-                                                    config)
-                                   carry)
-              lines (lines-unless-refused polled (:refused merged) (ref carry))
-              checked (checked-step
-                        config
-                        (watch-sessions context (:watch state) (ref lines))
-                        carry))
-      (steps-after-sessions context
-                            (ref (main-guard-of (:main state)
-                                                (:main-fix state)))
-                            lines merged
-                            (assoc carry :watch (clone (:watch checked)))
-                            checked))))
+  (let-try (lines (lines-after-merges context merged carry)
+            checked (checked-step
+                      (:config context)
+                      (watch-sessions context (:watch state) (ref lines))
+                      carry)
+            checked-carry (ok (assoc carry :watch (clone (:watch checked))))
+            told (map-err (send-pass-notices context (ref lines) (ref checked))
+                   (fn (report)
+                     (pass-break/stopped (report->stop report)
+                                         (clone checked-carry))))
+            taken (ok (take-pass-actions (ref (pass-route context
+                                                          (ref checked)
+                                                          (main-guard-of (:main state)
+                                                                         (:main-fix
+                                                                           state))))
+                                         (ref lines)
+                                         (clone (:skip-ids merged)))))
+    (progress-after-actions checked-carry taken
+                            (ref checked)
+                            (ref told))))
 
-(type steps-after-sessions
-  (fn ((ref pass-context)
-       (ref main-guard)
-       (ref (vec next-line))
-       (ref merge-pass)
-       pass-carry checked-sessions)
+(type progress-after-actions
+  (fn (pass-carry (revived (result action-progress pass-stop))
+                  (ref checked-sessions)
+                  (ref told-manager))
     (result pass-progress pass-break)))
 
-(defn steps-after-sessions (context guard lines merged carry checked)
-  (let (earlier (items-output (clone (:items carry))))
-    (let-try (told (map-err (send-pass-notices context lines (ref checked))
-                     (fn (report)
-                       (pass-break/stopped (report->stop report)
-                                           (clone carry))))
-              taken (ok (take-pass-actions
-                          (pass-route context (ref checked) (clone guard))
-                          lines
-                          (clone (:skip-ids merged))))
-              acted (ok (restarted-carry (clone carry)
-                                         (ref (:restarted taken))))
-              actions (map-err (clone (:value taken))
+(defn progress-after-actions (carry taken checked told)
+  (let (earlier (items-output (clone (:items carry)))
+        acted (restarted-carry carry (ref (:restarted taken))))
+    (let-try (actions (map-err (clone (:value taken))
                         (fn (stop)
                           (pass-break/stopped stop (clone acted)))))
       (ok (pass-progress-of (after-held (ref earlier) actions)
-                            (with-notices-told (clone (:watch acted))
-                                               (ref told))
+                            (with-notices-told (clone (:watch acted)) told)
                             (clone (:last-line checked))
                             (clone (:last-line told)))))))

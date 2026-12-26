@@ -1,5 +1,5 @@
 (module
-  "Restarts or nudges a worker or reviewer session that is stuck on its turn, prompts it to continue, and reports the outcome of each step on a session.")
+  "Restarts or nudges a worker or reviewer session that is stuck on its turn, prompts it to continue, and settles the outcome of each message to a session.")
 
 (use controller/log/log-mark last-line)
 
@@ -9,15 +9,15 @@
 
 (use controller/session/refusal/refused-outcome record-after-outcome)
 (use controller/session/step-taken ->step-taken step-taken)
-(use controller/session/step/watched-session watched-session)
+
+(use controller/session/revival/session-outcome fault->notice
+                                                session-fault
+                                                timed-outcome)
 
 (use controller/session/revival/restart-commands restart-and-prompt
                                                  send-session)
 
 (use controller/session/session-route session-route)
-
-(use controller/session/revival/session-outcome fault->notice
-                                                session-fault)
 
 (use controller/session/revival/session-success session-success
                                                 success->line)
@@ -33,43 +33,40 @@
 (export nudge-session restart-session settle-outcome)
 
 (type restart-session
-  (fn ((ref session-route)
-       (ref stuck-turn)
-       watched-session int
-       (vec string))
-    step-taken))
+  (fn ((ref session-route) (ref stuck-turn))
+    (result session-success session-fault)))
 
-(defn restart-session (route stuck record now unsent)
-  (settle-outcome route stuck record now
-                  (restart-and-prompt route
-                                      (:session (turn-of stuck))
-                                      (restart-prompt (turn-of stuck)
-                                                      (:state stuck)))
-                  unsent))
+(defn restart-session (route stuck)
+  (restart-and-prompt route
+                      (:session (turn-of stuck))
+                      (restart-prompt (turn-of stuck) (:state stuck))))
 
 (type nudge-session
-  (fn ((ref session-route)
-       (ref stuck-turn)
-       int watched-session int
-       (vec string))
-    step-taken))
+  (fn ((ref session-route) (ref stuck-turn) int)
+    (result session-success session-fault)))
 
-(defn nudge-session (route stuck idle record now unsent)
-  (settle-outcome route stuck record now
-                  (nudge route stuck idle)
-                  unsent))
+(defn nudge-session (route stuck idle)
+  (let (minutes (seconds->whole-minutes idle))
+    (match (send-session route
+                         (:session (turn-of stuck))
+                         (nudge-prompt (turn-of stuck) minutes))
+      ((ok _) (ok (session-success/nudged minutes)))
+      ((err failure)
+       (err (session-fault/nudge-failed minutes failure))))))
 
 (type settle-outcome
   (fn ((ref session-route)
        (ref stuck-turn)
-       watched-session int
-       (result session-success session-fault)
+       timed-outcome
        (vec string))
     step-taken))
 
-(defn settle-outcome (route stuck record now outcome unsent)
-  (->step-taken :record (record-after-outcome record (ref outcome) now)
-                :report (report-outcome route stuck outcome unsent)))
+(defn settle-outcome (route stuck outcome unsent)
+  (->step-taken :record (record-after-outcome (clone (:record stuck))
+                                              (ref outcome))
+                :report (report-outcome route stuck
+                                        (clone (:result outcome))
+                                        unsent)))
 
 (type report-outcome
   (fn ((ref session-route)
@@ -90,19 +87,6 @@
                                            (:state stuck)
                                            (ref fault))
                             unsent))))
-
-(type nudge
-  (fn ((ref session-route) (ref stuck-turn) int)
-    (result session-success session-fault)))
-
-(defn nudge (route stuck idle)
-  (let (minutes (seconds->whole-minutes idle))
-    (match (send-session route
-                         (:session (turn-of stuck))
-                         (nudge-prompt (turn-of stuck) minutes))
-      ((ok _) (ok (session-success/nudged minutes)))
-      ((err failure)
-       (err (session-fault/nudge-failed minutes failure))))))
 
 (type print-success
   (fn ((ref session-route) (ref stuck-turn) session-success)

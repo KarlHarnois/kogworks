@@ -1,0 +1,103 @@
+(module
+  "One item of the roadmap's item list, as `rmap item list --json` prints it, with the time a closed item closed.")
+
+(use json/fields field-error required-number required-text)
+(use json json json-field)
+(use timestamp timestamp-seconds)
+(use item/item-status item-status text->item-status)
+(use item/item-kind item-kind item-kind-of)
+
+(export ->listed-item ids-where listed-item listed-item-of
+        required-status)
+
+(def closed-at-path "items[].closed_at")
+
+(defstruct listed-item
+  :id string
+  :status item-status
+  :kind item-kind
+  :title string
+  :priority int
+  :closed-at (option int))
+
+(defn ids-where (items wanted?)
+  (collect (map (filter (iter items) wanted?)
+             (fn (item) (clone (:id item))))))
+
+(type listed-item-of
+  (fn ((ref json))
+    (result listed-item field-error)))
+
+(defn listed-item-of (item)
+  (let-try (id (required-text item "id" "items[].id")
+            status (required-status item "items[].status")
+            kind (map-ok (required-text item "kind" "items[].kind")
+                         item-kind-of)
+            title (required-text item "title" "items[].title")
+            priority (required-priority item)
+            closed-at (closed-at-of item (ref status) (ref kind)))
+    (ok (->listed-item :id id
+                       :status status
+                       :kind kind
+                       :title title
+                       :priority priority
+                       :closed-at closed-at))))
+
+(type required-status
+  (fn ((ref json) (ref str))
+    (result item-status field-error)))
+
+(defn required-status (value path)
+  (let-try (text (required-text value "status" path))
+    (ok (text->item-status text))))
+
+(type required-priority
+  (fn ((ref json))
+    (result int field-error)))
+
+(defn required-priority (item)
+  (let-try (text (required-number item "priority" "items[].priority"))
+    (map-err (parse (as-str text))
+      (fn (cause)
+        (field-error/non-whole-number-field (str "items[].priority")
+                                            cause)))))
+
+(type closed-at-of
+  (fn ((ref json)
+       (ref item-status)
+       (ref item-kind))
+    (result (option int) field-error)))
+
+(defn closed-at-of (item status kind)
+  (let-try (closed-at (optional-closed-at item))
+    (if (and (none? closed-at) (close-time-recorded? status kind))
+      (err (field-error/missing-field (str closed-at-path)))
+      (ok closed-at))))
+
+(type close-time-recorded?
+  (fn ((ref item-status) (ref item-kind))
+    bool))
+
+(defn close-time-recorded? (status kind)
+  (and (= status (ref item-status/merged))
+       (not= kind (ref item-kind/epic))))
+
+(type optional-closed-at
+  (fn ((ref json))
+    (result (option int) field-error)))
+
+(defn optional-closed-at (item)
+  (match (json-field item "closed_at")
+    ((some value) (closed-at-value value))
+    (none (ok none))))
+
+(defn closed-at-value (value)
+  (match value
+    ((text text) (closed-at-seconds text))
+    (null (ok none))
+    (_ (err (field-error/non-text-field (str closed-at-path))))))
+
+(defn closed-at-seconds (text)
+  (match (timestamp-seconds (as-str text))
+    ((some seconds) (ok (some seconds)))
+    (none (err (field-error/non-timestamp-field (str closed-at-path))))))
