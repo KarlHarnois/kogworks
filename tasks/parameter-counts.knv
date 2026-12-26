@@ -1,0 +1,95 @@
+(module
+  "Fails when a function in src/ takes more than four parameters, so values that belong together share a struct.")
+
+(use files/knave-files knave-files-under)
+(use folder-size text->exceptions)
+
+(use parameter-counts/parameter-count ->parameter-settings
+                                      over-limit
+                                      parameter-count
+                                      parameter-count->message
+                                      parameter-counts
+                                      parameter-settings)
+
+(def source-directory "src")
+
+(deftask check-parameter-counts ()
+  "Fails when a function in src/ takes more than four parameters, outside the functions that tasks/parameter-count-exceptions.txt lists."
+  (let (settings (->parameter-settings :parameter-limit 4
+                                       :exceptions-path (str "tasks/parameter-count-exceptions.txt")))
+    (match (judge-functions (ref settings))
+      ((ok found) (report (ref found) (ref settings)))
+      ((err failure) (eprintln failure) (exit 1)))))
+
+(type judge-functions
+  (fn ((ref parameter-settings))
+    (result (vec parameter-count) string)))
+
+(defn judge-functions (settings)
+  (let-try (paths (source-files)
+            exceptions-text (read-file (as-str (:exceptions-path settings)))
+            counts (count-in-files (ref paths)))
+    (ok (over-limit (ref counts)
+                    (ref (text->exceptions (as-str exceptions-text)))
+                    settings))))
+
+(type source-files
+  (fn () (result (vec string) string)))
+
+(defn source-files ()
+  (map-err (knave-files-under source-directory)
+    (fn (cause)
+      (str "cannot list the files under " source-directory
+           ": " cause))))
+
+(type count-in-files
+  (fn ((ref (vec string)))
+    (result (vec parameter-count) string)))
+
+(defn count-in-files (paths)
+  (reduce paths (ok (vec))
+    (fn (read path)
+      (then-ok read
+        (fn (found)
+          (map-ok (read-file (as-str path))
+            (fn (text)
+              (let (all found)
+                (for-each (parameter-counts (as-str path) (as-str text))
+                  (fn (count) (push! all (clone count))))
+                all))))))))
+
+(type read-file
+  (fn ((ref str)) (result string string)))
+
+(defn read-file (path)
+  (map-err (slurp path)
+    (fn (cause) (str "cannot read " path ": " cause))))
+
+(type report
+  (fn ((ref (vec parameter-count))
+       (ref parameter-settings))
+    unit))
+
+(defn report (found settings)
+  (if (empty? found)
+    (println "Each function in " source-directory
+             "/ takes at most "
+             (:parameter-limit settings)
+             " parameters, outside the functions in "
+             (:exceptions-path settings)
+             ".")
+    (fail-with found settings)))
+
+(type fail-with
+  (fn ((ref (vec parameter-count))
+       (ref parameter-settings))
+    unit))
+
+(defn fail-with (found settings)
+  (eprintln "These functions take more than "
+            (:parameter-limit settings)
+            " parameters. Group the values that belong together into a struct, or split the function:")
+  (for-each (iter found)
+    (fn (count)
+      (eprintln "  " (parameter-count->message count settings))))
+  (exit 1))
