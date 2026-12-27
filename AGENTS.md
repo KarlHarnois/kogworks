@@ -72,8 +72,8 @@ nix develop -c nix shell --refresh github:KarlHarnois/rmap -c knave test
 **`nix develop -c knave task check-imports` enforces the rule that a pure module NEVER imports a module with effects.** The task derives the modules with effects from the code under `src/` and names both modules of each forbidden import. The task also counts a module that sleeps as a module with effects. The task allows the import in these places:
 
 - `main`
-- a function that `main` holds in a port, and each function that this function calls
-- a function that `main` calls to build a port, such as `local-clock`
+- a port builder, which is a function that `main` calls to build a port, such as `local-clock`
+- a function that `main` or a port builder holds in a port, and each function that the held function calls
 
 If the task reports an import, take the function through a port instead.
 
