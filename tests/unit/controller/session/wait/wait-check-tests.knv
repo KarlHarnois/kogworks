@@ -1,0 +1,151 @@
+(use controller/session/refusal/refusal-standing refusal-standing)
+
+(use controller/session/step/watched-session fresh-record
+                                             nudge-standing)
+
+(use controller/session/wait/pull-request-standing pull-request-standing)
+(use controller/session/wait/turn-wait question-standing)
+
+(use controller/session/wait/wait-cause told-standing
+                                        wait-cause)
+
+(use controller/session/wait/wait-check wait-check
+                                        wait-check-of)
+
+(use support/factories/idle-clocks an-idle-clock)
+(use support/factories/refusal-standings a-refused-run)
+(use support/factories/session-turns a-session-turn)
+
+(use support/factories/turn-waits a-branch-conflict
+                                  a-given-answer
+                                  a-told-cause a-turn-wait)
+
+(defn check-at (record wait now)
+  (wait-check-of (ref record)
+                 (ref wait)
+                 (ref (assoc (an-idle-clock) :now now :stall 900 :stuck 600))))
+
+(defn record-told (standing)
+  (assoc (waiting-record)
+         :causes (vec (assoc (a-told-cause)
+                             :cause (conflict-cause)
+                             :standing standing))))
+
+(defn waiting-record ()
+  (assoc (fresh-record (a-session-turn))
+         :idle-since (some 0)))
+
+(defn left-record ()
+  (assoc (waiting-record)
+         :nudges nudge-standing/given-up
+         :messaged-at (some 1000)))
+
+(defn conflict-cause ()
+  (wait-cause/conflict (a-branch-conflict)))
+
+(defn conflicting ()
+  (pull-request-on (pull-request-standing/conflicting (a-branch-conflict))))
+
+(defn pull-request-on (standing)
+  (assoc (a-turn-wait) :pull-request standing))
+
+(defn answered-ago (age)
+  (assoc (a-turn-wait)
+         :question (question-standing/answered
+                     (assoc (a-given-answer) :report 5 :age age))))
+
+(deftest messages-a-conflict-once-the-stall-time-has-passed
+  (assert (= (check-at (waiting-record) (conflicting) 900)
+             (wait-check/message (vec (conflict-cause)))))
+  (assert (= (check-at (waiting-record) (conflicting) 899)
+             wait-check/unaffected)))
+
+(deftest messages-an-answer-once-the-stall-time-has-passed-since-it
+  (assert (= (check-at (waiting-record) (answered-ago 900) 900)
+             (wait-check/message (vec (wait-cause/answer 5)))))
+  (assert (= (check-at (waiting-record) (answered-ago 899) 900)
+             wait-check/undecided)))
+
+(deftest expects-an-answer-that-the-manager-owes-despite-a-conflict
+  (assert (= (check-at (waiting-record)
+                       (assoc (conflicting) :question question-standing/awaited)
+                       900)
+             wait-check/expected)))
+
+(deftest expects-the-end-of-an-unfinished-run-despite-an-answer
+  (assert (= (check-at (waiting-record)
+                       (assoc
+                         (answered-ago 900)
+                         :pull-request pull-request-standing/runs-unfinished)
+                       900)
+             wait-check/expected)))
+
+(deftest leaves-a-pull-request-without-a-verdict-for-the-next-check
+  (assert (= (check-at (waiting-record)
+                       (pull-request-on pull-request-standing/undecided)
+                       900)
+             wait-check/undecided)))
+
+(deftest gives-up-on-a-worker-that-still-waits-after-its-message
+  (assert (= (check-at (record-told told-standing/worker-told)
+                       (conflicting)
+                       900)
+             (wait-check/give-up (vec (conflict-cause))))))
+
+(deftest messages-again-a-cause-that-the-worker-refused
+  (assert (= (check-at (record-told told-standing/refused)
+                       (conflicting)
+                       900)
+             (wait-check/message (vec (conflict-cause))))))
+
+(deftest stays-out-once-the-worker-acted-on-its-message
+  (assert (= (check-at (record-told told-standing/heeded)
+                       (conflicting)
+                       900)
+             wait-check/unaffected)))
+
+(deftest stays-out-once-the-manager-was-told
+  (assert (= (check-at (record-told told-standing/manager-told)
+                       (conflicting)
+                       900)
+             wait-check/unaffected)))
+
+(deftest leaves-a-session-that-refuses-messages-to-the-refusal-steps
+  (assert (= (check-at (assoc (waiting-record)
+                              :refusals (refusal-standing/refused (a-refused-run)))
+                       (conflicting)
+                       900)
+             wait-check/unaffected)))
+
+(deftest stays-out-without-a-cause
+  (assert (= (check-at (waiting-record)
+                       (pull-request-on pull-request-standing/clear)
+                       900)
+             wait-check/unaffected)))
+
+(deftest messages-a-left-worker-of-a-cause-when-its-next-stuck-message-is-due
+  (assert (= (check-at (left-record) (conflicting) 1600)
+             (wait-check/message (vec (conflict-cause)))))
+  (assert (= (check-at (left-record) (answered-ago 900) 1600)
+             (wait-check/message (vec (wait-cause/answer 5)))))
+  (assert (= (check-at (left-record) (conflicting) 1599)
+             wait-check/unaffected)))
+
+(deftest holds-the-stuck-message-back-while-a-left-worker-may-wait
+  (assert (= (check-at (left-record)
+                       (assoc (conflicting) :question question-standing/awaited)
+                       1600)
+             wait-check/expected))
+  (assert (= (check-at (left-record)
+                       (pull-request-on pull-request-standing/runs-unfinished)
+                       1600)
+             wait-check/expected)))
+
+(deftest counts-the-wait-for-the-notice-from-the-cause-and-not-from-a-later-message
+  (let (told (assoc (record-told told-standing/worker-told)
+                    :nudges nudge-standing/given-up
+                    :messaged-at (some 600)))
+    (assert (= (check-at (clone told) (conflicting) 899)
+               wait-check/unaffected))
+    (assert (= (check-at told (conflicting) 900)
+               (wait-check/give-up (vec (conflict-cause)))))))
