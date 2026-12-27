@@ -3,7 +3,8 @@
 
 (export ->slow-replies exit-code logged-calls
         prepare-slow-status-repo prepare-status-repo
-        run-status status-scenario stderr-text stdout-text)
+        run-status run-status-in-terminal status-scenario
+        stderr-text stdout-text)
 
 (def reset-dir
   (rust "{{
@@ -59,6 +60,75 @@
   }}"
     (fn ((ref str) (ref (vec string)))
       (result process-output string))))
+
+(def run-status-in-terminal-process
+  (rust "{{
+    use std::io::Read;
+    use std::os::fd::{{AsRawFd, FromRawFd, OwnedFd}};
+    use std::os::raw::{{c_char, c_int, c_ulong, c_void}};
+    #[repr(C)]
+    struct WinSize {{ rows: u16, columns: u16, x_pixels: u16, y_pixels: u16 }}
+    #[cfg_attr(target_os = \"linux\", link(name = \"util\"))]
+    unsafe extern \"C\" {{
+      fn openpty(controller: *mut c_int, terminal: *mut c_int, name: *mut c_char,
+                 settings: *const c_void, size: *mut c_void) -> c_int;
+      fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+      fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
+    }}
+    #[cfg(target_os = \"linux\")]
+    const TIOCSWINSZ: c_ulong = 0x5414;
+    #[cfg(not(target_os = \"linux\"))]
+    const TIOCSWINSZ: c_ulong = 0x8008_7467;
+
+    let failure = || std::io::Error::last_os_error().to_string();
+    let (mut controller, mut terminal) = (0, 0);
+    let opened = unsafe {{
+      openpty(&mut controller, &mut terminal, std::ptr::null_mut(),
+              std::ptr::null(), std::ptr::null_mut())
+    }};
+    if opened != 0 {{ return Err(failure()); }}
+    let (controller, terminal) = unsafe {{
+      (OwnedFd::from_raw_fd(controller), OwnedFd::from_raw_fd(terminal))
+    }};
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+    for descriptor in [controller.as_raw_fd(), terminal.as_raw_fd()] {{
+      if unsafe {{ fcntl(descriptor, F_SETFD, FD_CLOEXEC) }} != 0 {{
+        return Err(failure());
+      }}
+    }}
+    let columns = u16::try_from({2}).map_err(|error| error.to_string())?;
+    let size = WinSize {{ rows: 24, columns, x_pixels: 0, y_pixels: 0 }};
+    let resized = unsafe {{
+      ioctl(terminal.as_raw_fd(), TIOCSWINSZ, &size as *const WinSize)
+    }};
+    if resized != 0 {{ return Err(failure()); }}
+
+    let bin = std::fs::canonicalize({0}).map_err(|error| error.to_string())?;
+    let path = format!(\"{{}}:{{}}\",
+                       bin.display(),
+                       std::env::var(\"PATH\").unwrap_or_default());
+    let mut child = std::process::Command::new(\"./target/knave/kogworks/kogworks\")
+      .arg(\"status\")
+      .args({1}.iter().map(|argument| argument.as_str()))
+      .env(\"PATH\", path)
+      .stdin(std::process::Stdio::null())
+      .stdout(terminal)
+      .spawn()
+      .map_err(|error| error.to_string())?;
+    let mut screen = std::fs::File::from(controller);
+    let mut printed = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(size) = screen.read(&mut chunk) {{
+      if size == 0 {{ break; }}
+      printed.extend_from_slice(&chunk[..size]);
+    }}
+    let status = child.wait().map_err(|error| error.to_string())?;
+    if !status.success() {{ return Err(status.to_string()); }}
+    Ok(String::from_utf8_lossy(&printed).replace(\"\\r\\n\", \"\\n\"))
+  }}"
+    (fn ((ref str) (ref (vec string)) int)
+      (result string string))))
 
 (def exit-code
   (rust "{0}.status.code().map(i64::from).unwrap_or(-1)"
@@ -151,6 +221,11 @@
 (defn run-status (root args)
   (run-status-process (as-str (str root "/bin"))
                       (ref args)))
+
+(defn run-status-in-terminal (root args columns)
+  (run-status-in-terminal-process (as-str (str root "/bin"))
+                                  (ref args)
+                                  columns))
 
 (type logged-calls
   (fn ((ref str)) (vec string)))
