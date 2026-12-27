@@ -1,0 +1,94 @@
+(use controller/failure/failure controller-error
+                                error->message)
+
+(use controller/worker/claim/claim-start-point start-point)
+(use controller/worker/claim/start-point-read fetched-start-point)
+(use git/git-command git-command git-command->label)
+(use process/outcome ending outcome)
+(use support/factories/claimed-works a-claimed-work)
+(use support/factories/git-accesses a-git-access)
+(use support/factories/outcomes an-outcome)
+
+(def listing "git ls-remote --heads origin build-rm-5a92")
+
+(type start-point-told-by
+  (fn ((fn ((ref str) (ref git-command))
+         outcome))
+    (result start-point controller-error)))
+
+(defn start-point-told-by (run-git)
+  (fetched-start-point (ref (assoc (a-git-access) :run-git run-git))
+                       "/repo"
+                       (ref (str "rm-5a92"))
+                       (ref (assoc (a-claimed-work)
+                                   :branch (str "build-rm-5a92")
+                                   :base (str "release")))))
+
+(type hold-the-branch
+  (fn ((ref str) (ref git-command))
+    outcome))
+
+(defn hold-the-branch (_repo command)
+  (if (= (git-command->label command) listing)
+    (remote-head)
+    (succeeded (str))))
+
+(type lack-the-branch
+  (fn ((ref str) (ref git-command))
+    outcome))
+
+(defn lack-the-branch (_repo command)
+  (if (= (git-command->label command) listing)
+    (succeeded (str))
+    (failed "fatal: couldn't find remote ref build-rm-5a92")))
+
+(type list-but-fail-to-fetch
+  (fn ((ref str) (ref git-command))
+    outcome))
+
+(defn list-but-fail-to-fetch (_repo command)
+  (if (= (git-command->label command) listing)
+    (remote-head)
+    (failed "fatal: Could not read from remote repository.")))
+
+(type fail-to-list
+  (fn ((ref str) (ref git-command))
+    outcome))
+
+(defn fail-to-list (_repo _command)
+  (failed "fatal: Could not read from remote repository."))
+
+(defn remote-head ()
+  (succeeded (unwrap-ok (slurp "tests/fixtures/git/remote-head.txt"))))
+
+(type succeeded (fn (string) outcome))
+
+(defn succeeded (stdout)
+  (assoc (an-outcome)
+         :ending (ending/exited 0)
+         :stdout stdout))
+
+(type failed (fn ((ref str)) outcome))
+
+(defn failed (stderr)
+  (assoc (an-outcome)
+         :ending (ending/exited 128)
+         :stderr (str stderr)))
+
+(deftest starts-from-the-fetched-branch-when-origin-has-it
+  (assert (= (unwrap-ok (start-point-told-by hold-the-branch))
+             (start-point/origin-branch (str "build-rm-5a92")))))
+
+(deftest starts-from-the-session-base-without-a-fetch-when-origin-lacks-the-branch
+  (assert (= (unwrap-ok (start-point-told-by lack-the-branch))
+             (start-point/session-base (str "release")))))
+
+(deftest a-failed-listing-names-its-command
+  (assert (contains? (error->message (unwrap-err (start-point-told-by
+                                                   fail-to-list)))
+                     listing)))
+
+(deftest a-failed-fetch-names-its-command
+  (assert (contains? (error->message (unwrap-err (start-point-told-by
+                                                   list-but-fail-to-fetch)))
+                     "git fetch --quiet origin build-rm-5a92")))
