@@ -1,3 +1,4 @@
+(use commit-sha commit-sha)
 (use code-host/code-host code-host)
 (use code-host/commit-check commit-check)
 (use code-host/required-checks required-checks)
@@ -23,6 +24,7 @@
 
 (use support/main-branch/state-table-host check-in-state
                                           guarded-host
+                                          state-commit
                                           table-host)
 
 (def states
@@ -52,7 +54,7 @@
         (fn (oldest)
           (let (commits (str candidate " " oldest)
                 known (settled-in (as-str commits)))
-            (if (knows? (ref known) candidate)
+            (if (knows? (ref known) (as-str candidate))
               (test (ref commits) (ref known))
               (do))))))))
 
@@ -69,12 +71,11 @@
     commits))
 
 (type knows?
-  (fn ((ref (option known-commit))
-       (ref string))
+  (fn ((ref (option known-commit)) (ref str))
     bool))
 
 (defn knows? (known commit)
-  (some? (known-at known commit)))
+  (some? (known-at known (ref (state-commit commit)))))
 
 (type history-of
   (fn ((ref str) (ref (option known-commit)))
@@ -84,12 +85,13 @@
   (unwrap-ok (read-history (ref (table-host)) commits known)))
 
 (type fail-every-check-for-good
-  (fn ((ref str) (ref string))
+  (fn ((ref str) (ref commit-sha))
     (result (vec commit-check) host-failure)))
 
 (defn fail-every-check-for-good (repo _commit)
   (map-ok (check-in-state repo
-                          (ref (str "failed-for-good+failed-for-good")))
+                          (ref (state-commit
+                                 "failed-for-good+failed-for-good")))
           (fn (checks)
             (collect (map checks
                        (fn (check)
@@ -97,7 +99,7 @@
 
 (type red-head
   (fn ((ref main-finding))
-    (option string)))
+    (option commit-sha)))
 
 (defn red-head (finding)
   (match (finding->state finding)
@@ -107,13 +109,13 @@
        none))
     (none none)))
 
-(type settled-name
-  (fn ((ref str)) string))
+(type settled-commit-in
+  (fn ((ref str)) (option commit-sha)))
 
-(defn settled-name (commits)
-  (match (settled-in commits)
-    ((some known) (clone (:commit (:settled known))))
-    (none (str "none"))))
+(defn settled-commit-in (commits)
+  (map-some (settled-in commits)
+    (fn (known)
+      (clone (:commit (:settled known))))))
 
 (type settled-in
   (fn ((ref str)) (option known-commit)))
@@ -135,7 +137,7 @@
 
 (defn red-main-at (commit broken)
   (main-finding/settled (assoc (a-main-state)
-                               :head (str commit)
+                               :head (state-commit commit)
                                :verdict (main-verdict/red broken))))
 
 (deftest a-walk-from-a-known-commit-finds-what-a-full-walk-finds
@@ -174,12 +176,13 @@
                      (ref known)))
     (match (clone (:known next))
       ((some settled)
-       (assert (= (:commit (:settled settled)) "passed+unreported#new")))
+       (assert (= (:commit (:settled settled))
+                  (state-commit "passed+unreported#new"))))
       (none (assert false)))))
 
 (deftest knows-a-green-commit-below-a-red-one
-  (assert (= (settled-name "failed-for-good+unreported passed+unreported passed+unreported#1")
-             "passed+unreported")))
+  (assert (= (settled-commit-in "failed-for-good+unreported passed+unreported passed+unreported#1")
+             (some (state-commit "passed+unreported")))))
 
 (deftest keeps-the-known-commit-while-a-newer-one-runs
   (let (known (settled-in "passed+passed#old")
@@ -194,9 +197,9 @@
                        "flaked-again-running"
                        "recovered-again-running"))
             (fn (state)
-              (assert (= (settled-name (as-str (str "passed+unreported passed+"
-                                                    state)))
-                         "none")
+              (assert (= (settled-commit-in (as-str (str "passed+unreported passed+"
+                                                         state)))
+                         none)
                       state))))
 
 (deftest reads-a-known-commit-again-when-the-required-checks-change
@@ -231,8 +234,8 @@
                        "flaked-again-running"
                        "recovered-again-running"))
             (fn (state)
-              (assert (= (settled-name (as-str (str state "+passed")))
-                         "none")
+              (assert (= (settled-commit-in (as-str (str state "+passed")))
+                         none)
                       state))))
 
 (deftest reads-no-check-of-a-known-commit-whose-runs-stay-the-same
@@ -256,11 +259,12 @@
         known (settled-in "passed+passed#old"))
     (assert (= (:found (walked (clone host) "passed+passed#old" (ref known)))
                (main-finding/settled (assoc (a-main-state)
-                                            :head (str "passed+passed#old")))))
+                                            :head (state-commit
+                                                    "passed+passed#old")))))
     (assert (= (red-head (:found (walked host
                                          "passed+passed#new passed+passed#old"
                                          (ref known))))
-               (some (str "passed+passed#new"))))))
+               (some (state-commit "passed+passed#new"))))))
 
 (deftest keeps-the-broken-checks-of-older-commits-through-two-known-commits
   (let (older "passed+unreported#old unreported+recovered#old"
@@ -271,7 +275,7 @@
                      (ref first-known))
         commits (str "failed-for-good+unreported " both))
     (assert (some? (known-at (:known next)
-                             (ref (str "passed+unreported#new")))))
+                             (ref (state-commit "passed+unreported#new")))))
     (assert (= (:found (walked (guarded-host)
                                (as-str commits)
                                (:known next)))

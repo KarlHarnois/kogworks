@@ -1,6 +1,9 @@
 (module
   "Reads from an item's rmap log the pull request head that rmap recorded last, when rmap recorded it, and whether a notice of a given kind followed.")
 
+(use commit-sha commit-sha text->commit-sha)
+(use json/fields field-error field-error->message)
+
 (use controller/event/log/event-log-document event-error
                                              event-error->message
                                              events-array)
@@ -20,7 +23,7 @@
         latest-recorded-head recorded-head)
 
 (defstruct recorded-head
-  :head string
+  :head commit-sha
   :recorded-at int
   :notice head-notice)
 
@@ -30,13 +33,16 @@
 
 (defenum head-log-error
   (invalid-log event-error)
-  (unreadable-time string))
+  (invalid-head field-error)
+  (unreadable-time commit-sha))
 
 (defn head-log-error->message (failure)
   (match failure
     ((invalid-log cause) (event-error->message cause))
+    ((invalid-head cause) (field-error->message cause))
     ((unreadable-time head)
-     (str "the event that recorded head " head
+     (str "the event that recorded head "
+          (:text head)
           " has no readable time"))))
 
 (type latest-recorded-head
@@ -58,12 +64,13 @@
     (result (option recorded-head) head-log-error)))
 
 (defn head-after (latest event kind)
-  (match (event-head event)
-    ((some head) (head-after-record latest event head))
-    (none (ok (head-after-notice latest event kind)))))
+  (let-try (recorded (event-head event))
+    (match recorded
+      ((some head) (head-after-record latest event head))
+      (none (ok (head-after-notice latest event kind))))))
 
 (type head-after-record
-  (fn ((option recorded-head) (ref json) string)
+  (fn ((option recorded-head) (ref json) commit-sha)
     (result (option recorded-head) head-log-error)))
 
 (defn head-after-record (latest event head)
@@ -73,7 +80,7 @@
 
 (type same-head?
   (fn ((ref (option recorded-head))
-       (ref string))
+       (ref commit-sha))
     bool))
 
 (defn same-head? (latest head)
@@ -103,7 +110,23 @@
       (fn (found) (assoc found :notice head-notice/sent)))
     latest))
 
+(type event-head
+  (fn ((ref json))
+    (result (option commit-sha) head-log-error)))
+
 (defn event-head (event)
+  (match (event-head-text event)
+    ((some text) (map-ok (text->head text) some))
+    (none (ok none))))
+
+(type text->head
+  (fn (string) (result commit-sha head-log-error)))
+
+(defn text->head (text)
+  (ok-or (text->commit-sha (as-str text))
+         (head-log-error/invalid-head (field-error/non-commit-field (str "payload.changes.head_sha.new")))))
+
+(defn event-head-text (event)
   (if (records-head? event)
     (then-some (event-changes event)
       (fn (changes) (changed-text changes "head_sha")))
