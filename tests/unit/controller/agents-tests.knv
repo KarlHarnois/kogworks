@@ -1,0 +1,67 @@
+(use controller/agents check-agents)
+
+(use controller/failure/failure controller-error
+                                error->message)
+
+(use factory/factory-config factory-config)
+(use process/command command)
+(use process/outcome ending outcome)
+
+(use support/factories/factory-configs a-config-role
+                                       a-factory-config)
+
+(use support/factories/outcomes an-outcome)
+(use support/factories/process-accesses a-process-access)
+
+(type agents-checked-with
+  (fn ((fn ((ref str) (ref command)) outcome)
+       (ref str))
+    (result unit controller-error)))
+
+(defn agents-checked-with (execute worker-agent)
+  (check-agents (assoc (a-process-access) :execute execute)
+                "/repo"
+                (ref (config-with-worker-agent worker-agent))))
+
+(type config-with-worker-agent
+  (fn ((ref str)) factory-config))
+
+(defn config-with-worker-agent (agent)
+  (let (known (assoc (a-config-role) :agent (str "claude-personal")))
+    (assoc (a-factory-config)
+           :manager-role (clone known)
+           :worker (assoc (a-config-role) :agent (str agent))
+           :reviewer known
+           :design-reviewer none)))
+
+(type list-the-captured-agents
+  (fn ((ref str) (ref command)) outcome))
+
+(defn list-the-captured-agents (_repo _command)
+  (assoc (an-outcome)
+         :ending (ending/exited 0)
+         :stdout (unwrap-ok (slurp "tests/fixtures/convergence/ringleader/agent-list.json"))))
+
+(type refuse-the-command
+  (fn ((ref str) (ref command)) outcome))
+
+(defn refuse-the-command (repo command)
+  (assoc (an-outcome)
+         :ending (ending/exited 3)
+         :stderr (str repo " refused " (:label command) "\n")))
+
+(deftest accepts-roles-whose-agents-the-runner-lists
+  (assert (ok? (agents-checked-with list-the-captured-agents "opencode"))))
+
+(deftest rejects-a-role-whose-agent-the-runner-does-not-list
+  (assert
+    (= (error->message (unwrap-err (agents-checked-with list-the-captured-agents
+                                                        "unlisted-agent")))
+       (str "controller: the worker role names the agent `unlisted-agent`, but the session runner knows "
+            "`claude-personal`, `claude-glossier`, `opencode`, `gemini`"))))
+
+(deftest a-failed-agent-listing-names-the-command-that-ran-in-the-repository
+  (assert (= (error->message (unwrap-err (agents-checked-with refuse-the-command
+                                                              "opencode")))
+             (str "agents: -: `ringleader agent list --json` exited 3: "
+                  "/repo refused ringleader agent list --json"))))
