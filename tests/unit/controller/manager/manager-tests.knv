@@ -1,3 +1,15 @@
+(use controller/failure/failure controller-error
+                                error->message)
+
+(use controller/manager/manager ensure-manager)
+(use process/command command)
+(use process/outcome ending outcome)
+
+(use support/factories/factory-configs a-config-role
+                                       a-factory-config)
+
+(use support/factories/outcomes an-outcome)
+(use support/factories/process-accesses a-process-access)
 (use support/recorded-commands records-command?)
 (use support/runner/session-starts session-start-line)
 (use support/factories/file-accesses a-file-access)
@@ -81,6 +93,73 @@
     (write-text (as-str (str root "/repo/.kogworks/factory.json"))
                 (as-str (factory->json (assoc (clone fake-factory)
                                               :roles (vec)))))))
+
+(type ensured-with
+  (fn ((fn ((ref str) (ref command)) outcome))
+    (result unit controller-error)))
+
+(defn ensured-with (execute)
+  (ensure-manager (assoc (a-process-access) :execute execute)
+                  (assoc (a-file-access) :read-text-file read-a-short-brief)
+                  "/repo"
+                  (ref (assoc (a-factory-config)
+                              :manager (str "fake-manager")
+                              :manager-role (assoc (a-config-role)
+                                                   :agent (str "fake-manager-agent"))))))
+
+(type read-a-short-brief
+  (fn ((ref str)) (result string string)))
+
+(defn read-a-short-brief (_path)
+  (ok (str "manage as {{session}}")))
+
+(type list-the-manager-and-refuse-the-rest
+  (fn ((ref str) (ref command)) outcome))
+
+(defn list-the-manager-and-refuse-the-rest (repo command)
+  (if (lists-sessions? command)
+    (printed (ref listed-manager))
+    (refused repo command)))
+
+(type list-no-manager-and-start-the-briefed-one
+  (fn ((ref str) (ref command)) outcome))
+
+(defn list-no-manager-and-start-the-briefed-one (repo command)
+  (cond
+    ((lists-sessions? command) (printed (ref other-session)))
+    ((contains? (:args command) (str "manage as fake-manager"))
+     (printed (ref (str))))
+    (else (refused repo command))))
+
+(type list-no-manager-and-refuse-the-start
+  (fn ((ref str) (ref command)) outcome))
+
+(defn list-no-manager-and-refuse-the-start (repo command)
+  (if (lists-sessions? command)
+    (printed (ref other-session))
+    (refused repo command)))
+
+(type lists-sessions?
+  (fn ((ref command)) bool))
+
+(defn lists-sessions? (command)
+  (= (:label command) (str "ringleader list --json")))
+
+(type printed
+  (fn ((ref string)) outcome))
+
+(defn printed (text)
+  (assoc (an-outcome)
+         :ending (ending/exited 0)
+         :stdout (clone text)))
+
+(type refused
+  (fn ((ref str) (ref command)) outcome))
+
+(defn refused (repo command)
+  (assoc (an-outcome)
+         :ending (ending/exited 4)
+         :stderr (str repo " refused " (:label command) "\n")))
 
 (deftest roles-builds-a-manager-role
   (assert (= (roles (manager :agent "claude"
@@ -200,3 +279,19 @@
       (assert (contains? (stderr-text output) "manager"))
       (assert (contains? (stderr-text output) "fake-manager-agent"))
       (assert (not (records-command? (sequence-text root) "ringleader new"))))))
+
+(deftest ensure-manager-starts-nothing-when-the-runner-lists-the-manager
+  (assert (ok? (ensured-with list-the-manager-and-refuse-the-rest))))
+
+(deftest ensure-manager-starts-a-missing-manager-with-its-filled-brief
+  (assert (ok? (ensured-with list-no-manager-and-start-the-briefed-one))))
+
+(deftest ensure-manager-fails-when-the-sessions-cannot-be-listed
+  (assert (= (error->message (unwrap-err (ensured-with refused)))
+             (str "start manager: -: `ringleader list --json` exited 4: "
+                  "/repo refused ringleader list --json"))))
+
+(deftest ensure-manager-fails-when-the-manager-cannot-start
+  (let (message (error->message (unwrap-err (ensured-with list-no-manager-and-refuse-the-start))))
+    (assert (contains? message "start manager: -: `ringleader new"))
+    (assert (contains? message "exited 4: /repo refused ringleader new"))))

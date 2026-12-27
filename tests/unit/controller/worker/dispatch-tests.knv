@@ -1,0 +1,127 @@
+(use controller/failure/failure controller-error
+                                error->message)
+
+(use controller/worker/dispatch dispatch)
+(use git/git-command git-command)
+(use item/item-kind item-kind)
+(use process/command command)
+(use process/outcome ending outcome)
+
+(use rmap/program/rmap-command rmap-command
+                               rmap-command->label)
+
+(use rmap/program/rmap-failure rmap-failure)
+(use support/factories/file-accesses a-file-access)
+(use support/factories/git-accesses a-git-access)
+(use support/factories/outcomes an-outcome)
+(use support/factories/process-accesses a-process-access)
+(use support/factories/ready-items a-ready-item)
+(use support/factories/rmap-accesses an-rmap-access)
+(use support/factories/rmap-failures an-rmap-failure)
+(use support/factories/session-routes a-session-route)
+
+(type dispatched-with
+  (fn ((fn ((ref str) (ref rmap-command))
+         (result string rmap-failure))
+       (fn ((ref str) (ref command)) outcome))
+    (result string controller-error)))
+
+(defn dispatched-with (run-rmap execute)
+  (dispatch (ref (assoc (a-session-route)
+                        :repo (str "/repo")
+                        :files (assoc (a-file-access)
+                                      :read-text-file read-a-short-brief)
+                        :git (assoc (a-git-access)
+                                    :run-git print-the-default-branch)
+                        :rmap (assoc (an-rmap-access) :run-rmap run-rmap)
+                        :processes (assoc (a-process-access) :execute execute)))
+            (ref (assoc (a-ready-item)
+                        :id (str "rm-0001")
+                        :kind item-kind/build))))
+
+(type read-a-short-brief
+  (fn ((ref str)) (result string string)))
+
+(defn read-a-short-brief (_path)
+  (ok (str "work on {{item}} from {{base}}\n")))
+
+(type print-the-default-branch
+  (fn ((ref str) (ref git-command))
+    outcome))
+
+(defn print-the-default-branch (_repo _command)
+  (assoc (an-outcome)
+         :ending (ending/exited 0)
+         :stdout (str "origin/main\n")))
+
+(type accept-the-rmap-command
+  (fn ((ref str) (ref rmap-command))
+    (result string rmap-failure)))
+
+(defn accept-the-rmap-command (_repo _command)
+  (ok (str)))
+
+(type refuse-to-end-the-session
+  (fn ((ref str) (ref rmap-command))
+    (result string rmap-failure)))
+
+(defn refuse-to-end-the-session (repo command)
+  (if (starts-with? (rmap-command->label command)
+                    "rmap session end")
+    (refuse-the-rmap-command repo command)
+    (ok (str))))
+
+(type refuse-the-rmap-command
+  (fn ((ref str) (ref rmap-command))
+    (result string rmap-failure)))
+
+(defn refuse-the-rmap-command (repo command)
+  (err (assoc (an-rmap-failure)
+              :command (rmap-command->label command)
+              :code 5
+              :detail (str repo " refused"))))
+
+(type start-the-briefed-worker
+  (fn ((ref str) (ref command)) outcome))
+
+(defn start-the-briefed-worker (repo command)
+  (assert (= (str repo) (str "/repo")))
+  (assert (contains? (:args command)
+                     (str "work on rm-0001 from main\n")))
+  (assoc (an-outcome) :ending (ending/exited 0)))
+
+(type refuse-the-start
+  (fn ((ref str) (ref command)) outcome))
+
+(defn refuse-the-start (repo _command)
+  (assoc (an-outcome)
+         :ending (ending/exited 4)
+         :stderr (str repo " has no such agent\n")))
+
+(deftest starts-the-claimed-worker-in-the-repository-with-its-filled-brief
+  (assert (= (unwrap-ok (dispatched-with accept-the-rmap-command
+                                         start-the-briefed-worker))
+             (str "build-rm-0001"))))
+
+(deftest a-refused-claim-names-the-rmap-command
+  (let (message (error->message (unwrap-err (dispatched-with
+                                              refuse-the-rmap-command
+                                              start-the-briefed-worker))))
+    (assert (contains? message "rmap item claim rm-0001"))
+    (assert (contains? message "exited 5: /repo refused"))))
+
+(deftest a-failed-start-names-the-runner-command-and-its-detail
+  (let (message (error->message (unwrap-err (dispatched-with
+                                              accept-the-rmap-command
+                                              refuse-the-start))))
+    (assert (contains? message "ringleader new"))
+    (assert (contains? message "exited 4: /repo has no such agent"))
+    (assert (not (contains? message "session end")))))
+
+(deftest a-failed-start-tells-that-the-session-did-not-end
+  (let (message (error->message (unwrap-err (dispatched-with
+                                              refuse-to-end-the-session
+                                              refuse-the-start))))
+    (assert (contains?
+              message
+              "/repo has no such agent; session end exited 5: /repo refused"))))

@@ -19,7 +19,8 @@
 (use process/outcome command-detail outcome-code
                      successful?)
 
-(use process/process execute)
+(use process/process-access execute)
+(use factory/factory-config factory-config)
 
 (use runner/runner ->main-checkout-request command-for
                    message-command runner-error->message
@@ -29,18 +30,18 @@
 
 (def start-action (str "start manager"))
 
-(defn ensure-manager (files repo config)
-  (start-when-missing files repo config
-                      (:manager-role config)))
+(defn ensure-manager (processes files repo config)
+  (let-try (sessions (read-sessions processes repo config))
+    (if (session-listed? sessions (:manager config))
+      (ok (do))
+      (start-manager processes files repo config))))
 
-(defn start-manager (files repo config role)
-  (let-try (prompt (fill-manager-brief files repo config role)
-            command (runner-command config
-                                    (runner-request/start-in-main-checkout
-                                      (manager-start-request
-                                        repo config role
-                                        (as-str prompt)))))
-    (let (outcome (execute repo command))
+(defn start-manager (processes files repo config)
+  (let-try (prompt (fill-manager-brief files repo config)
+            command (runner-command
+                      config
+                      (manager-start-request repo config (as-str prompt))))
+    (let (outcome (execute processes repo command))
       (if (successful? outcome)
         (ok (do))
         (err (controller-error/start-failed
@@ -51,8 +52,9 @@
                  :session (clone (:manager config))
                  :cleanup session-cleanup/not-opened)))))))
 
-(defn fill-manager-brief (files repo config role)
-  (let (path (join-path repo (as-str (:brief role)))
+(defn fill-manager-brief (files repo config)
+  (let (path (join-path repo
+                        (as-str (:brief (:manager-role config))))
         values (->manager-values :roadmap (clone (:roadmap config))
                                  :session (clone (:manager config))
                                  :message-session (message-command (:runner
@@ -60,26 +62,27 @@
                                                                    (str "<build session>"))))
     (fill-brief files (as-str path) (manager-brief values))))
 
-(defn manager-start-request (repo config role prompt)
-  (->main-checkout-request :session (clone (:manager config))
-                           :agent (clone (:agent role))
-                           :repo (str repo)
-                           :prompt (str prompt)))
+(type manager-start-request
+  (fn ((ref str)
+       (ref factory-config)
+       (ref str))
+    runner-request))
 
-(defn start-when-missing (files repo config role)
-  (let-try (sessions (read-sessions repo config))
-    (if (session-listed? sessions (:manager config))
-      (ok (do))
-      (start-manager files repo config role))))
+(defn manager-start-request (repo config prompt)
+  (runner-request/start-in-main-checkout
+    (->main-checkout-request :session (clone (:manager config))
+                             :agent (clone (:agent (:manager-role config)))
+                             :repo (str repo)
+                             :prompt (str prompt))))
 
 (defn session-listed? (sessions name)
   (any? (iter sessions)
     (fn (session)
       (= (:name session) (str name)))))
 
-(defn read-sessions (repo config)
+(defn read-sessions (processes repo config)
   (let-try (command (runner-command config runner-request/list-sessions))
-    (let (outcome (execute repo command))
+    (let (outcome (execute processes repo command))
       (if (successful? outcome)
         (sessions-from command (:stdout outcome))
         (err (controller-error/command-failed (manager-failure
