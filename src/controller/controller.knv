@@ -7,39 +7,26 @@
 
 (use controller/controller-settings ->run-start
                                     build-controller-settings
-                                    controller-flags
-                                    controller-settings)
+                                    controller-flags)
 
 (use controller/outside-systems outside-systems)
 
 (use controller/run/start-retry controller-start
                                 start-controller)
 
-(use controller/failure/failure controller-error
-                                error->message)
-
-(use controller/failure/kept-failure alert-manager)
-(use controller/log/failure/told-failure ->told-failure)
-(use controller/log/item/item-printer print-failure)
-(use controller/run/run-printer print-stop)
-(use controller/failure/logged-failure logged-failure)
+(use controller/failure/failure controller-error)
 (use files/file-access canonical-path)
 (use controller/log/remote read-remote)
 
-(use controller/run/end/run-end failed-run
-                                outage-waiting-exit-code
+(use controller/run/end/run-exit exit-before-start
+                                 exit-failed exit-signalled)
+
+(use controller/run/end/run-end outage-waiting-exit-code
                                 run-end)
-
-(use controller/run/end/run-stop failed-stop signalled-stop
-                                 unopened-stop)
-
-(use controller/run/end/stop-load-read read-stop-load
-                                       unread-load)
 
 (use controller/run/signal install-stop-handlers
                            restore-stop-handlers)
 
-(use controller/run/end/stop-signal stop-signal->exit-code)
 (use controller/log/time/clock-time local-time->minute-text)
 (use controller/log/time/local-time local-time)
 
@@ -57,7 +44,7 @@
     ((ok absolute)
      (start-in-repo systems (as-str absolute) flags rerun))
     ((err failure)
-     (stop-before-start (:rmap systems) repo failure rerun))))
+     (exit-before-start systems repo failure rerun))))
 
 (defn start-in-repo (systems repo flags rerun)
   (let (remote (read-remote (:code-host systems) (:git systems) repo))
@@ -72,16 +59,6 @@
   (->run-start :started (now)
                :start-time (local-time->minute-text (local-time))))
 
-(defn stop-before-start (rmap repo failure rerun)
-  (do
-    (print-failure rmap repo none
-                   (ref (->told-failure :failure (logged-failure/stopped
-                                                   failure)
-                                        :alert none)))
-    (print-stop none
-                (ref (unopened-stop (clone unread-load) rerun)))
-    (exit 1)))
-
 (defn canonical-repo (files repo)
   (map-err (canonical-path files repo)
     (fn (reason)
@@ -91,8 +68,8 @@
   (match (run-guarded-controller repo settings)
     (finished (do))
     (outage-waiting (exit outage-waiting-exit-code))
-    ((signalled run) (signal-stop repo run rerun settings))
-    ((failed run) (fail-stop repo run rerun settings))))
+    ((signalled run) (exit-signalled repo run rerun settings))
+    ((failed run) (exit-failed repo run rerun settings))))
 
 (defn run-guarded-controller (repo settings)
   (do
@@ -110,38 +87,3 @@
                                          :start-config (clone (:config run)))
                           (clone (:state run))))
     ((ended end) end)))
-
-(defn signal-stop (repo run rerun settings)
-  (let (code (stop-signal->exit-code (:signal run)))
-    (print-stop (:remote (:merge settings))
-                (ref (signalled-stop
-                       run
-                       (read-stop-load (:rmap settings) repo (:roadmap run))
-                       rerun)))
-    (exit code)))
-
-(type fail-stop
-  (fn ((ref str)
-       (ref failed-run)
-       (ref string)
-       (ref controller-settings))
-    unit))
-
-(defn fail-stop (repo failed rerun settings)
-  (let (report (:report failed)
-        alert (alert-manager (:processes settings)
-                             repo
-                             (:manager report)
-                             (error->message (:error report))))
-    (print-failure (:rmap settings)
-                   repo
-                   (:remote (:merge settings))
-                   (ref (->told-failure :failure (logged-failure/stopped
-                                                   (clone (:error report)))
-                                        :alert alert)))
-    (print-stop (:remote (:merge settings))
-                (ref (failed-stop
-                       failed
-                       (read-stop-load (:rmap settings) repo (:roadmap failed))
-                       rerun)))
-    (exit 1)))
