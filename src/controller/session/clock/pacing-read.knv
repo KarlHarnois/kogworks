@@ -1,0 +1,124 @@
+(module
+  "Builds what paces the session steps of one check, with a read of what each waiting worker may wait for.")
+
+(use controller/failure/failure controller-error)
+(use controller/rmap/next-line next-line)
+
+(use controller/session/clock/idle-clock ->step-pacing
+                                         idle-clock
+                                         step-pacing)
+
+(use controller/session/fresh-fix/prompted-turn records-on-current-turns)
+
+(use controller/session/session-notice prompt-notices-of
+                                       with-round-notices)
+
+(use controller/session/session-route session-route)
+(use controller/session/session-watch session-watch)
+
+(use controller/session/step/watched-session record-or-fresh
+                                             watched-session)
+
+(use controller/session/turn/started-turn started-turn
+                                          turns-of)
+
+(use controller/session/wait/pull-request-read read-pull-request-standing)
+(use controller/session/wait/pull-request-standing pull-request-standing)
+(use controller/session/wait/turn-question turn-question)
+
+(use controller/session/wait/turn-wait ->turn-wait
+                                       question-standing
+                                       turn-wait)
+
+(use controller/session/wait/wait-need needs-pull-request?
+                                       waiting-worker?)
+
+(use runner/runner session-view)
+
+(export ->check-reads check-reads read-step-pacing)
+
+(defstruct check-reads
+  :view session-view
+  :lines (vec next-line)
+  :started (vec started-turn)
+  :wall-seconds int)
+
+(type read-step-pacing
+  (fn ((ref session-route)
+       (ref session-watch)
+       (ref check-reads)
+       (ref idle-clock))
+    (result step-pacing controller-error)))
+
+(defn read-step-pacing (route watch reads clock)
+  (let (now (:wall-seconds reads)
+        notices (with-round-notices (prompt-notices-of (:lines reads) now)
+                                    (:started reads)
+                                    now))
+    (let-try (waits (read-turn-waits route watch reads clock))
+      (ok (->step-pacing :clock (clone clock)
+                         :restarts (clone (:delivery-restarts watch))
+                         :notices notices
+                         :waits waits)))))
+
+(type read-turn-waits
+  (fn ((ref session-route)
+       (ref session-watch)
+       (ref check-reads)
+       (ref idle-clock))
+    (result (vec turn-wait) controller-error)))
+
+(defn read-turn-waits (route watch reads clock)
+  (let (watched (records-on-current-turns (:watched watch)
+                                          (ref (turns-of (:started reads)))))
+    (reduce (filter (:started reads)
+              (fn (started)
+                (waiting-worker? (:turn started) (:view reads))))
+            (ok (vec))
+            (fn (read started)
+              (with-turn-wait
+                read
+                (read-turn-wait
+                  route
+                  (ref (record-of (ref watched) started))
+                  (turn-question (:lines reads) started (:wall-seconds reads))
+                  clock))))))
+
+(type with-turn-wait
+  (fn ((result (vec turn-wait) controller-error)
+       (result turn-wait controller-error))
+    (result (vec turn-wait) controller-error)))
+
+(defn with-turn-wait (read next)
+  (let-try (waits read
+            wait next)
+    (do (push! waits wait) (ok waits))))
+
+(type read-turn-wait
+  (fn ((ref session-route)
+       (ref watched-session)
+       question-standing
+       (ref idle-clock))
+    (result turn-wait controller-error)))
+
+(defn read-turn-wait (route record question clock)
+  (let-try (pull-request (if (and (not= question question-standing/awaited)
+                                  (needs-pull-request? record clock))
+                           (read-pull-request-standing route
+                                                       (:item (:turn record)))
+                           (ok pull-request-standing/unknown)))
+    (ok (->turn-wait :session (clone (:session (:turn record)))
+                     :question question
+                     :pull-request pull-request))))
+
+(type record-of
+  (fn ((ref (vec watched-session))
+       (ref started-turn))
+    watched-session))
+
+(defn record-of (watched started)
+  (record-or-fresh (map-some (find watched
+                               (fn (record)
+                                 (= (:turn record) (:turn started))))
+                             clone)
+                   (:turn started)))

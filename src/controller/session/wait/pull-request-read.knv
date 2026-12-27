@@ -1,0 +1,81 @@
+(module
+  "Reads how the pull request of a fix round stands: its number from rmap, its state and the runs on its head from the code host. A read that the code host may answer later leaves the pull request undecided.")
+
+(use code-host/code-host view-pull-request)
+(use code-host/commits/commit-reads read-commit-runs)
+(use commit-sha commit-sha)
+(use code-host/host-failure host-failure)
+(use code-host/pull-request-view pull-request-view)
+(use controller/failure/failure controller-error)
+
+(use controller/item/item-document ->document-request
+                                   ->item-read document-kind
+                                   read-json)
+
+(use controller/session/session-route session-route)
+
+(use controller/session/wait/pull-request-standing pull-request-standing
+                                                   runs-standing
+                                                   view-standing)
+
+(use controller/session/wait/recorded-pull-request recorded-pull-request)
+
+(export read-pull-request-standing)
+
+(def session-check-action "session check")
+
+(type read-pull-request-standing
+  (fn ((ref session-route) (ref string))
+    (result pull-request-standing controller-error)))
+
+(defn read-pull-request-standing (route item)
+  (let-try (document (read-json (:rmap route)
+                                (as-str (:repo route))
+                                (ref (->document-request
+                                       :read (->item-read :action (str session-check-action)
+                                                          :item (clone item))
+                                       :kind document-kind/show))))
+    (ok (match (recorded-pull-request (ref document))
+          ((some number) (hosted-standing route (ref number)))
+          (none pull-request-standing/unknown)))))
+
+(type hosted-standing
+  (fn ((ref session-route) (ref string))
+    pull-request-standing))
+
+(defn hosted-standing (route number)
+  (match (view-pull-request (:code-host route)
+                            (as-str (:repo route))
+                            number)
+    ((ok view) (standing-in-view route number (ref view)))
+    ((err failure) (failed-standing (ref failure)))))
+
+(type standing-in-view
+  (fn ((ref session-route)
+       (ref string)
+       (ref pull-request-view))
+    pull-request-standing))
+
+(defn standing-in-view (route number view)
+  (match (view-standing number view)
+    (pull-request-standing/clear (head-standing route (:head view)))
+    (standing standing)))
+
+(type head-standing
+  (fn ((ref session-route) (ref commit-sha))
+    pull-request-standing))
+
+(defn head-standing (route head)
+  (match (read-commit-runs (:code-host route)
+                           (as-str (:repo route))
+                           head)
+    ((ok runs) (runs-standing (ref runs)))
+    ((err failure) (failed-standing (ref failure)))))
+
+(type failed-standing
+  (fn ((ref host-failure)) pull-request-standing))
+
+(defn failed-standing (failure)
+  (match failure
+    ((retryable _ _) pull-request-standing/undecided)
+    (_ pull-request-standing/unknown)))

@@ -1,0 +1,319 @@
+(use support/factories/rmap-items ready-list->json)
+
+(use support/fixtures/controller-fixture default-settings
+                                         prepare-repo
+                                         read-text
+                                         run-controller
+                                         stderr-text
+                                         write-fakes
+                                         write-text)
+
+(def century-seconds 3153600000)
+
+(def mergeable-head
+  "0c904bfafde4c4ed24416190ea224ee25cdcf738")
+
+(def worker-send "ringleader send build-b ")
+
+(def nudge-line "nudged build-b")
+
+(def conflict-line
+  "told build-b · PR 12 conflicts with main")
+
+(def conflict-reason
+  "pull request 12 conflicts with `main`. Stop waiting for a CI run on the old head 93d09f2512cc7cc3f94ef22b04e9b6fa035b8acf")
+
+(def stuck-reason
+  "still waited at its prompt after a nudge")
+
+(def manager-line
+  "build-b still stuck · message sent to fake-manager")
+
+(def merge-step
+  "Merge the base branch `main` into your branch")
+
+(def conflict-notice
+  "after a message that pull request 12 conflicts with `main`")
+
+(def answer-line "told build-b · report 2 answered")
+
+(def answer-reason "the manager answered question report 2")
+
+(def answer-step
+  "read the rulings of the item with `rmap ruling list --item rm-5a92` and continue")
+
+(def answer-notice
+  "after a message that the manager answered question report 2")
+
+(defn setup-conflict (name)
+  (let (root (setup name "next-fix.json" "log-fixing.json"))
+    (write-root-file root "view-12.json"
+                     (gh-fixture "pr-view-53-conflicting.json"))
+    root))
+
+(defn setup-mergeable (name runs)
+  (let (root (setup name "next-fix.json" "log-fixing.json"))
+    (write-mergeable-view root runs)
+    root))
+
+(defn setup-question (name next log)
+  (let (root (setup name next log))
+    (write-mergeable-view root (str "[]"))
+    root))
+
+(defn setup-refused-nudge ()
+  (let (root (setup-until "refused-nudge"
+                          "next-answered.json"
+                          "log-answered.json" 10))
+    (write-mergeable-view root (str "[]"))
+    (write-root-file root "sessions-3.json"
+                     (listing-in "working"))
+    (write-root-file root "sessions-6.json"
+                     (listing-in "working"))
+    (write-root-file root "send-refusal"
+                     (fixture "ringleader/send-away-from-prompt.txt"))
+    (write-root-file root "accepted-sends-build-b" (str 1))
+    (write-root-file root "refused-sends-build-b" (str 1))
+    root))
+
+(defn setup-left (name log)
+  (let (root (setup-until name "next-fix.json" log 18))
+    (write-mergeable-view root (str "[]"))
+    root))
+
+(defn write-mergeable-view (root runs)
+  (write-root-file root "view-12.json"
+                   (gh-fixture "pr-view-113-mergeable.json"))
+  (write-root-file root
+                   (as-str (str "ci-runs-" mergeable-head ".json"))
+                   runs))
+
+(defn setup (name next log) (setup-until name next log 5))
+
+(defn setup-until (name next log stop-after)
+  (let (root (str "target/knave/controller-tests/waiting-worker-" name))
+    (unwrap-ok (prepare-repo (as-str root)))
+    (unwrap-ok (write-fakes (as-str root)
+                            (assoc (default-settings (waiting-fixture next)
+                                                     (ready-list->json (vec)))
+                                   :stop-after stop-after)))
+    (write-root-file root "sessions.json" (waiting-listing))
+    (write-root-file root "item-rm-5a92.json"
+                     (waiting-fixture "item-fixing.json"))
+    (write-root-file root "log-rm-5a92.json"
+                     (waiting-fixture log))
+    root))
+
+(defn waiting-listing () (listing-in "waiting"))
+
+(defn listing-in (state)
+  (join (collect (split (as-str (fixture "ringleader/list.json"))
+                        "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\"stopped\""))
+        (as-str (str "\"name\":\"build-b\",\"repo\":\"kogworks\",\"state\":\""
+                     state "\""))))
+
+(defn waiting-fixture (name)
+  (fixture (as-str (str "rmap/waiting-worker/" name))))
+
+(defn gh-fixture (name)
+  (fixture (as-str (str "gh/" name))))
+
+(defn fixture (name)
+  (unwrap-ok (read-text (as-str (str "tests/fixtures/" name)))))
+
+(defn write-root-file (root name text)
+  (unwrap-ok (write-text (as-str (str root "/" name))
+                         (as-str text))))
+
+(defn run-waiting (root stall stuck)
+  (run-polling root 0 stall stuck))
+
+(defn run-polling (root poll stall stuck)
+  (stderr-text (unwrap-ok (run-controller (as-str (str root "/bin"))
+                                          (as-str (str root "/repo"))
+                                          (vec (str "--poll")
+                                               (str poll)
+                                               (str "--session-check")
+                                               (str "0")
+                                               (str "--stall")
+                                               (str stall)
+                                               (str "--stuck")
+                                               (str stuck))))))
+
+(defn run-with-stuck-below-stall (root)
+  (run-polling root 1 4 1))
+
+(defn sequence-text (root)
+  (match (read-text (as-str (str root "/sequence")))
+    ((ok text) text)
+    ((err _) (str))))
+
+(defn count-of (text part)
+  (dec (len (collect (split (as-str text) part)))))
+
+(defn before (text part) (part-at text part 0))
+
+(defn after (text part) (part-at text part 1))
+
+(defn part-at (text part index)
+  (str (at (collect (split (as-str text) part))
+           index)))
+
+(deftest tells-a-worker-once-that-its-pull-request-conflicts-then-the-manager-once
+  (let (root (setup-conflict "conflict")
+        log (run-waiting root 0 century-seconds)
+        sent (sequence-text root))
+    (assert (contains? log "poll limit"))
+    (assert (= (count-of sent worker-send) 1))
+    (assert (contains? sent conflict-reason))
+    (assert (contains? sent merge-step))
+    (assert (= (count-of sent conflict-notice) 1))
+    (assert (= (count-of log conflict-line) 1))
+    (assert (= (count-of log
+                         "build-b still stuck · message sent to fake-manager")
+               1))))
+
+(deftest tells-a-worker-once-that-its-question-is-answered-then-the-manager-once
+  (let (root (setup-question "answer" "next-answered.json"
+                             "log-answered.json")
+        log (run-waiting root 0 century-seconds)
+        sent (sequence-text root))
+    (assert (= (count-of sent worker-send) 1))
+    (assert (contains? sent answer-reason))
+    (assert (contains? sent answer-step))
+    (assert (= (count-of sent answer-notice) 1))
+    (assert (= (count-of log answer-line) 1))
+    (assert (= (count-of log
+                         "build-b still stuck · message sent to fake-manager")
+               1))))
+
+(deftest sends-nothing-before-the-stall-time
+  (let (root (setup-conflict "early"))
+    (run-waiting root century-seconds century-seconds)
+    (assert (= (count-of (sequence-text root) worker-send) 0))))
+
+(deftest sends-nothing-while-the-manager-owes-an-answer
+  (let (root (setup-question "asked" "next-answer.json" "log-asked.json")
+        log (run-waiting root 0 0))
+    (assert (contains? log "poll limit"))
+    (assert (= (count-of (sequence-text root) worker-send) 0))))
+
+(deftest tells-a-worker-of-a-conflict-after-an-earlier-nudge
+  (let (root (setup-mergeable "nudged" (str "[]")))
+    (write-root-file root "view-12-from-read-3.json"
+                     (gh-fixture "pr-view-53-conflicting.json"))
+    (let (log (run-waiting root 0 century-seconds)
+          sent (sequence-text root))
+      (assert (= (count-of log nudge-line) 1))
+      (assert (= (count-of log conflict-line) 1))
+      (assert (= (count-of sent worker-send) 2))
+      (assert (contains? sent conflict-reason)))))
+
+(deftest tells-a-worker-of-an-answer-after-an-earlier-nudge
+  (let (root (setup-question "nudged-answer" "next-fix.json"
+                             "log-answered.json"))
+    (write-root-file root "log-rm-5a92-1.json"
+                     (waiting-fixture "log-fixing.json"))
+    (write-root-file root "log-rm-5a92-2.json"
+                     (waiting-fixture "log-fixing.json"))
+    (let (log (run-waiting root 0 century-seconds))
+      (assert (= (count-of log nudge-line) 1))
+      (assert (= (count-of log answer-line) 1)))))
+
+(deftest repeats-the-conflict-to-a-session-whose-background-shell-refused-the-first-message
+  (let (root (setup-conflict "background-shell"))
+    (write-root-file root "send-refusal"
+                     (fixture "ringleader/send-away-from-prompt.txt"))
+    (write-root-file root "refused-sends-build-b" (str 1))
+    (let (log (run-waiting root 0 0)
+          sent (sequence-text root))
+      (assert (contains? log
+                         "told build-b · PR 12 conflicts with main, prompt failed · message sent to fake-manager"))
+      (assert (>= (count-of sent merge-step) 2))
+      (assert (= (count-of log conflict-line) 2)))))
+
+(deftest sends-nothing-while-a-ci-run-on-the-head-is-in-progress
+  (let (root (setup-mergeable "ci"
+                              (gh-fixture "ci-runs-in-progress.json"))
+        log (run-waiting root 0 0))
+    (assert (contains? log "poll limit"))
+    (assert (= (count-of (sequence-text root) worker-send) 0))))
+
+(deftest sends-nothing-while-a-mutants-run-on-the-head-is-pending
+  (let (root (setup-mergeable "mutants"
+                              (gh-fixture "ci-runs-mutants-pending.json"))
+        log (run-waiting root 0 0))
+    (assert (contains? log "poll limit"))
+    (assert (= (count-of (sequence-text root) worker-send) 0))))
+
+(deftest nudges-a-worker-that-waits-again-after-it-worked-on-the-answer
+  (let (root (setup-question "worked" "next-answered.json"
+                             "log-answered.json"))
+    (write-root-file root "sessions-3.json"
+                     (listing-in "working"))
+    (let (log (run-waiting root 0 century-seconds))
+      (assert (= (count-of log answer-line) 1))
+      (assert (= (count-of log nudge-line) 1))
+      (assert (= (count-of (sequence-text root) answer-notice) 0)))))
+
+(deftest tells-a-worker-of-an-answer-only-once-although-it-refuses-a-later-nudge
+  (let (root (setup-refused-nudge)
+        log (run-waiting root 0 century-seconds)
+        sent (sequence-text root))
+    (assert (= (count-of log "nudged build-b · idle 0m, prompt failed")
+               1))
+    (assert (= (count-of log answer-line) 1))
+    (assert (= (count-of sent answer-step) 1))
+    (assert (= (count-of sent answer-notice) 0))))
+
+(deftest tells-a-new-worker-of-no-answer-to-its-predecessor
+  (let (root (setup-question "claimed" "next-answered.json"
+                             "log-answered-then-claimed.json")
+        log (run-waiting root 0 century-seconds))
+    (assert (= (count-of log nudge-line) 1))
+    (assert (= (count-of log answer-line) 0))
+    (assert (= (count-of (sequence-text root) answer-reason) 0))))
+
+(deftest sends-nothing-on-a-pull-request-read-that-a-retry-can-pass
+  (let (root (setup-conflict "retryable"))
+    (write-root-file root "view-12-error"
+                     (gh-fixture "server-502-error.txt"))
+    (let (log (run-waiting root 0 century-seconds))
+      (assert (contains? log "poll limit"))
+      (assert (= (count-of (sequence-text root) worker-send) 0)))))
+
+(deftest nudges-a-worker-whose-pull-request-the-host-does-not-find
+  (let (root (setup-conflict "lasting"))
+    (write-root-file root "view-12-error"
+                     (gh-fixture "pr-view-not-found-error.txt"))
+    (assert (= (count-of (run-waiting root 0 century-seconds) nudge-line)
+               1))))
+
+(deftest tells-a-left-worker-of-a-later-conflict-with-the-stuck-time-below-the-stall-time
+  (let (root (setup-left "left-conflict" "log-fixing.json"))
+    (write-root-file root "view-12-from-read-4.json"
+                     (gh-fixture "pr-view-53-conflicting.json"))
+    (let (log (run-with-stuck-below-stall root)
+          sent (sequence-text root))
+      (assert (contains? (before log conflict-line) manager-line))
+      (assert (= (count-of log conflict-line) 1))
+      (assert (= (count-of sent conflict-reason) 1))
+      (assert (contains? (before (after sent conflict-reason) conflict-notice)
+                         stuck-reason))
+      (assert (= (count-of sent conflict-notice) 1)))))
+
+(deftest tells-a-left-worker-of-a-later-answer-with-the-stuck-time-below-the-stall-time
+  (let (root (setup-left "left-answer" "log-answered.json"))
+    (for-each (range 1 11)
+      (fn (read)
+        (write-root-file root
+                         (as-str (str "log-rm-5a92-" read ".json"))
+                         (waiting-fixture "log-fixing.json"))))
+    (let (log (run-with-stuck-below-stall root)
+          sent (sequence-text root))
+      (assert (contains? (before log answer-line) manager-line))
+      (assert (= (count-of log answer-line) 1))
+      (assert (= (count-of sent answer-step) 1))
+      (assert (contains? (before (after sent answer-step) answer-notice)
+                         stuck-reason))
+      (assert (= (count-of sent answer-notice) 1)))))

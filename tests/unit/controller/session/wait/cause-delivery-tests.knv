@@ -1,0 +1,104 @@
+(use controller/session/refusal/refusal-standing refusal-standing)
+(use controller/session/step/watched-session fresh-record)
+
+(use controller/session/turn/session-turn turn-context
+                                          turn-kind)
+
+(use controller/session/wait/cause-delivery causes-in-state
+                                            untaken-causes
+                                            with-causes-refused
+                                            with-untaken-causes-taken)
+
+(use controller/session/wait/wait-cause told-standing
+                                        wait-cause)
+
+(use runner/runner session-state)
+(use support/factories/refusal-standings a-refused-run)
+(use support/factories/session-turns a-session-turn)
+
+(use support/factories/turn-waits a-branch-conflict
+                                  a-told-cause)
+
+(defn causes-at (cause standing state)
+  (causes-in-state (ref (told-record cause standing))
+                   (ref state)))
+
+(defn told-record (cause standing)
+  (assoc (fresh-record (fix-turn (turn-context/unread 1)))
+         :refusals (refused)
+         :causes (vec (told cause standing))))
+
+(defn refused ()
+  (refusal-standing/refused (a-refused-run)))
+
+(defn record-told (causes)
+  (assoc (told-record (conflict-cause) told-standing/refused)
+         :causes causes))
+
+(defn conflict-cause ()
+  (wait-cause/conflict (a-branch-conflict)))
+
+(defn told (cause standing)
+  (assoc (a-told-cause) :cause cause :standing standing))
+
+(defn fix-turn (context)
+  (assoc (a-session-turn) :kind (turn-kind/fix context)))
+
+(deftest a-worker-that-works-after-the-message-heeds-the-answer
+  (assert (= (causes-at (wait-cause/answer 5)
+                        told-standing/worker-told
+                        session-state/working)
+             (vec (told (wait-cause/answer 5) told-standing/heeded)))))
+
+(deftest a-worker-that-works-again-keeps-an-answer-the-manager-was-told-of
+  (assert (= (causes-at (wait-cause/answer 5)
+                        told-standing/manager-told
+                        session-state/working)
+             (vec (told (wait-cause/answer 5) told-standing/manager-told)))))
+
+(deftest a-conflict-stays-told-while-the-worker-works
+  (assert (= (causes-at (conflict-cause)
+                        told-standing/worker-told
+                        session-state/working)
+             (vec (told (conflict-cause) told-standing/worker-told)))))
+
+(deftest an-answer-in-a-refused-message-stays-untaken-while-the-worker-works
+  (assert (= (causes-at (wait-cause/answer 5)
+                        told-standing/refused
+                        session-state/working)
+             (vec (told (wait-cause/answer 5) told-standing/refused)))))
+
+(deftest a-waiting-worker-keeps-its-causes
+  (assert (= (causes-at (wait-cause/answer 5)
+                        told-standing/worker-told
+                        session-state/waiting)
+             (vec (told (wait-cause/answer 5) told-standing/worker-told)))))
+
+(deftest only-a-cause-in-a-refused-message-is-untaken
+  (assert (= (untaken-causes (ref (told-record (conflict-cause)
+                                               told-standing/refused)))
+             (vec (conflict-cause))))
+  (for-each (vec told-standing/worker-told
+                 told-standing/heeded
+                 told-standing/manager-told)
+            (fn (standing)
+              (assert (empty? (untaken-causes (ref (told-record (conflict-cause)
+                                                                standing))))))))
+
+(deftest a-refused-message-leaves-the-causes-of-earlier-messages-alone
+  (assert (= (:causes (with-causes-refused (record-told (vec (told (wait-cause/answer
+                                                                     5)
+                                                                   told-standing/heeded)
+                                                             (told (conflict-cause)
+                                                                   told-standing/worker-told)))
+                                           (ref (vec (conflict-cause)))))
+             (vec (told (wait-cause/answer 5) told-standing/heeded)
+                  (told (conflict-cause) told-standing/refused)))))
+
+(deftest a-taken-message-leaves-an-answer-that-the-worker-acted-on-alone
+  (assert (= (:causes (with-untaken-causes-taken
+                        (record-told
+                          (vec (told (wait-cause/answer 5) told-standing/heeded)
+                               (told (conflict-cause) told-standing/refused)))))
+             (vec (told (wait-cause/answer 5) told-standing/heeded)
+                  (told (conflict-cause) told-standing/worker-told)))))
