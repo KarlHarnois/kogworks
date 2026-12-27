@@ -1,0 +1,112 @@
+(module
+  "Plans the step for a worker that waits on its turn from what it may wait for: keep it, message it, or leave it to the manager after that message.")
+
+(use runner/runner session-state)
+
+(use controller/session/clock/idle-clock idle-clock
+                                         step-pacing)
+
+(use controller/session/step/session-step ->stuck-turn
+                                          give-up-cause
+                                          session-step)
+
+(use controller/session/step/watched-session idle-from-first-wait
+                                             idle-seconds
+                                             nudge-standing
+                                             record-or-fresh
+                                             watched-session)
+
+(use controller/session/turn/session-turn session-turn)
+(use controller/session/wait/turn-wait turn-wait wait-on)
+
+(use controller/session/wait/wait-cause ->told-cause
+                                        told-cause
+                                        told-standing
+                                        wait-cause)
+
+(use controller/session/wait/wait-check wait-check
+                                        wait-check-of)
+
+(export wait-step)
+
+(type wait-step
+  (fn ((ref (option watched-session))
+       (ref session-turn)
+       (ref session-state)
+       (ref step-pacing))
+    (option session-step)))
+
+(defn wait-step (record turn state pacing)
+  (match state
+    (waiting (then-some (wait-on (:waits pacing) (:session turn))
+               (fn (wait)
+                 (step-in-wait (record-or-fresh (clone record) turn)
+                               (ref wait)
+                               (:clock pacing)))))
+    (_ none)))
+
+(type step-in-wait
+  (fn (watched-session (ref turn-wait) (ref idle-clock))
+    (option session-step)))
+
+(defn step-in-wait (found wait clock)
+  (let (record (idle-from-first-wait found (:now clock)))
+    (match (wait-check-of (ref record) wait clock)
+      (unaffected none)
+      (undecided (some (session-step/keep record)))
+      (expected (some (session-step/keep (idle-from-now record clock))))
+      ((message causes) (some (message-step record causes clock)))
+      ((give-up causes) (some (give-up-step record causes))))))
+
+(type message-step
+  (fn (watched-session (vec wait-cause) (ref idle-clock))
+    session-step))
+
+(defn message-step (record causes clock)
+  (let (idle (idle-seconds (ref record) (:now clock))
+        told (with-worker-told (clone (:causes record))
+                               (ref causes)))
+    (session-step/tell-causes (waiting-turn (assoc (idle-from-now record clock)
+                                                   :causes told))
+                              idle causes)))
+
+(type give-up-step
+  (fn (watched-session (vec wait-cause)) session-step))
+
+(defn give-up-step (record causes)
+  (let (told (all-manager-told (:causes record)))
+    (session-step/give-up
+      (waiting-turn (assoc record :causes told :nudges nudge-standing/given-up))
+      (give-up-cause/causes-unheeded causes))))
+
+(defn waiting-turn (record)
+  (->stuck-turn :record record :state session-state/waiting))
+
+(type with-worker-told
+  (fn ((vec told-cause)
+       (ref (vec wait-cause)))
+    (vec told-cause)))
+
+(defn with-worker-told (told causes)
+  (reduce causes told
+    (fn (known cause)
+      (do
+        (push! known
+               (->told-cause :cause (clone cause)
+                             :standing told-standing/worker-told))
+        known))))
+
+(type all-manager-told
+  (fn ((ref (vec told-cause)))
+    (vec told-cause)))
+
+(defn all-manager-told (told)
+  (collect (map told
+             (fn (known)
+               (assoc (clone known) :standing told-standing/manager-told)))))
+
+(type idle-from-now
+  (fn (watched-session (ref idle-clock)) watched-session))
+
+(defn idle-from-now (record clock)
+  (assoc record :idle-since (some (:now clock))))

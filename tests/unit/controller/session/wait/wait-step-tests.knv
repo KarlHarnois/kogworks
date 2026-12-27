@@ -1,0 +1,90 @@
+(use controller/session/step/session-step give-up-cause
+                                          session-step)
+
+(use controller/session/step/watched-session fresh-record
+                                             nudge-standing)
+
+(use controller/session/wait/pull-request-standing pull-request-standing)
+
+(use controller/session/wait/wait-cause told-standing
+                                        wait-cause)
+
+(use controller/session/wait/wait-step wait-step)
+(use runner/runner session-state)
+
+(use support/factories/idle-clocks a-step-pacing
+                                   an-idle-clock)
+
+(use support/factories/session-turns a-session-turn)
+(use support/factories/stuck-turns a-stuck-turn)
+
+(use support/factories/turn-waits a-branch-conflict
+                                  a-told-cause a-turn-wait)
+
+(defn waiting-step-on (record standing)
+  (step-in record session-state/waiting standing))
+
+(defn step-in (record state standing)
+  (wait-step (ref (some record))
+             (ref (a-session-turn))
+             (ref state)
+             (ref (assoc (a-step-pacing)
+                         :clock (assoc (an-idle-clock) :now 960 :stall 900)
+                         :waits (vec (assoc (a-turn-wait)
+                                            :session (str "build-a")
+                                            :pull-request standing))))))
+
+(defn nudged-record ()
+  (assoc (fresh-record (a-session-turn))
+         :nudges (nudge-standing/nudged 1)
+         :idle-since (some 60)))
+
+(defn conflicting ()
+  (pull-request-standing/conflicting (a-branch-conflict)))
+
+(defn told (standing)
+  (vec (assoc (a-told-cause)
+              :cause (wait-cause/conflict (a-branch-conflict))
+              :standing standing)))
+
+(defn waiting-turn (record)
+  (assoc (a-stuck-turn)
+         :record record
+         :state session-state/waiting))
+
+(deftest messages-a-nudged-worker-without-using-a-nudge
+  (assert (= (waiting-step-on (nudged-record) (conflicting))
+             (some (session-step/tell-causes (waiting-turn (assoc (nudged-record)
+                                                                  :idle-since (some
+                                                                                960)
+                                                                  :causes (told told-standing/worker-told)))
+                                             900
+                                             (vec (wait-cause/conflict (a-branch-conflict))))))))
+
+(deftest gives-up-once-and-leaves-no-nudge-behind
+  (assert (= (waiting-step-on (assoc (nudged-record)
+                                     :nudges (nudge-standing/nudged 0)
+                                     :causes (told told-standing/worker-told))
+                              (conflicting))
+             (some (session-step/give-up
+                     (waiting-turn (assoc (nudged-record)
+                                          :nudges nudge-standing/given-up
+                                          :causes (told told-standing/manager-told)))
+                     (give-up-cause/causes-unheeded (vec (wait-cause/conflict (a-branch-conflict)))))))))
+
+(deftest starts-the-idle-time-over-while-a-run-is-unfinished
+  (assert (= (waiting-step-on (nudged-record)
+                              pull-request-standing/runs-unfinished)
+             (some (session-step/keep (assoc (nudged-record)
+                                             :idle-since (some 960)))))))
+
+(deftest keeps-the-idle-time-while-the-pull-request-is-undecided
+  (assert (= (waiting-step-on (nudged-record)
+                              pull-request-standing/undecided)
+             (some (session-step/keep (nudged-record))))))
+
+(deftest plans-nothing-for-a-worker-that-works
+  (assert (= (step-in (nudged-record)
+                      session-state/working
+                      (conflicting))
+             none)))

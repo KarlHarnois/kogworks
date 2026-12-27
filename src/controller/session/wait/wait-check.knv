@@ -1,0 +1,121 @@
+(module
+  "Decides what a waiting worker needs: nothing while an answer or an unfinished run is due, one message for each cause to go on, or a notice to the manager once it still waits after that message.")
+
+(use controller/session/clock/idle-clock idle-clock)
+(use controller/session/refusal/refusal-standing refusal-standing)
+
+(use controller/session/step/watched-session idle-seconds
+                                             watched-session)
+
+(use controller/session/wait/pull-request-standing pull-request-standing)
+
+(use controller/session/wait/turn-wait current-causes
+                                       question-standing
+                                       turn-wait)
+
+(use controller/session/wait/wait-cause told-cause
+                                        told-standing
+                                        wait-cause)
+
+(export wait-check wait-check-of)
+
+(defenum wait-check
+  unaffected
+  undecided
+  expected
+  (message (vec wait-cause))
+  (give-up (vec wait-cause)))
+
+(type wait-check-of
+  (fn ((ref watched-session)
+       (ref turn-wait)
+       (ref idle-clock))
+    wait-check))
+
+(defn wait-check-of (record wait clock)
+  (match (:question wait)
+    (question-standing/awaited wait-check/expected)
+    (_ (check-on-pull-request record wait clock))))
+
+(type check-on-pull-request
+  (fn ((ref watched-session)
+       (ref turn-wait)
+       (ref idle-clock))
+    wait-check))
+
+(defn check-on-pull-request (record wait clock)
+  (match (:pull-request wait)
+    (pull-request-standing/runs-unfinished wait-check/expected)
+    (pull-request-standing/undecided wait-check/undecided)
+    (_ (check-on-causes record wait clock))))
+
+(type check-on-causes
+  (fn ((ref watched-session)
+       (ref turn-wait)
+       (ref idle-clock))
+    wait-check))
+
+(defn check-on-causes (record wait clock)
+  (if (and (>= (idle-seconds record (:now clock))
+               (:stall clock))
+           (= (:refusals record) refusal-standing/quiet))
+    (causes-check (:causes record)
+                  (current-causes wait (:stall clock))
+                  (:question wait))
+    wait-check/unaffected))
+
+(type causes-check
+  (fn ((ref (vec told-cause))
+       (vec wait-cause)
+       (ref question-standing))
+    wait-check))
+
+(defn causes-check (told current question)
+  (let (unheeded (unheeded-causes told)
+        untold (untold-causes told (ref current)))
+    (cond
+      ((not (empty? unheeded)) (wait-check/give-up unheeded))
+      ((not (empty? untold)) (wait-check/message untold))
+      ((fresh-answer? told question) wait-check/undecided)
+      (else wait-check/unaffected))))
+
+(type unheeded-causes
+  (fn ((ref (vec told-cause)))
+    (vec wait-cause)))
+
+(defn unheeded-causes (told)
+  (collect (map (filter told
+                  (fn (known)
+                    (= (:standing known) told-standing/worker-told)))
+                (fn (known) (clone (:cause known))))))
+
+(type untold-causes
+  (fn ((ref (vec told-cause))
+       (ref (vec wait-cause)))
+    (vec wait-cause)))
+
+(defn untold-causes (told current)
+  (collect (map (filter current
+                  (fn (cause) (not (told? told cause))))
+                clone)))
+
+(type fresh-answer?
+  (fn ((ref (vec told-cause))
+       (ref question-standing))
+    bool))
+
+(defn fresh-answer? (told question)
+  (match question
+    ((answered answer)
+     (not (told? told
+                 (ref (wait-cause/answer (:report answer))))))
+    (_ false)))
+
+(type told?
+  (fn ((ref (vec told-cause))
+       (ref wait-cause))
+    bool))
+
+(defn told? (told cause)
+  (any? told
+    (fn (known) (= (:cause known) cause))))

@@ -1,0 +1,72 @@
+(use controller/session/refusal/refusal-standing refusal-standing)
+(use controller/session/step/watched-session fresh-record)
+
+(use controller/session/turn/session-turn session-claim
+                                          turn-context
+                                          turn-kind)
+
+(use controller/session/wait/wait-need needs-pull-request?
+                                       waiting-worker?)
+
+(use controller/rmap/action-kind action-kind)
+(use runner/runner session-state)
+(use support/factories/idle-clocks an-idle-clock)
+(use support/factories/refusal-standings a-refused-run)
+(use support/factories/runner-sessions a-runner-session)
+(use support/factories/session-turns a-session-turn)
+(use support/factories/session-views a-session-view)
+
+(defn waits? (turn state)
+  (waiting-worker? (ref turn)
+                   (ref (assoc (a-session-view)
+                               :repo (str "kogworks")
+                               :listed (vec (assoc (a-runner-session)
+                                                   :name (str "build-a")
+                                                   :repo (str "kogworks")
+                                                   :state state))))))
+
+(defn prompted-fix () (turn-kind/fix turn-context/prompted))
+
+(defn record-idle (kind idle-since)
+  (assoc (fresh-record (turn-in kind)) :idle-since idle-since))
+
+(defn turn-in (kind)
+  (assoc (a-session-turn) :session (str "build-a") :kind kind))
+
+(defn needs? (record now)
+  (needs-pull-request?
+    (ref record)
+    (ref (assoc (an-idle-clock) :now now :stall 900 :stuck 600))))
+
+(deftest a-worker-at-its-prompt-waits
+  (assert (waits? (turn-in turn-kind/work) session-state/waiting))
+  (assert (waits? (turn-in (prompted-fix)) session-state/waiting)))
+
+(deftest a-working-session-a-reviewer-or-a-round-that-has-to-start-does-not-wait
+  (assert (not (waits? (turn-in (prompted-fix)) session-state/working)))
+  (assert (not (waits? (turn-in turn-kind/review) session-state/waiting)))
+  (assert (not (waits? (turn-in (turn-kind/fix turn-context/fresh))
+                       session-state/waiting))))
+
+(deftest a-worker-whose-round-the-manager-still-has-to-send-does-not-wait
+  (assert (not (waits? (assoc (turn-in (prompted-fix))
+                              :claim (session-claim/waiting-on-manager
+                                       action-kind/send-fixes))
+                       session-state/waiting))))
+
+(deftest a-fix-round-needs-its-pull-request-before-the-first-message-may-go
+  (assert (needs? (record-idle (prompted-fix) (some 0))
+                  600))
+  (assert (not (needs? (record-idle (prompted-fix) (some 0))
+                       599)))
+  (assert (not (needs? (record-idle (prompted-fix) none) 5000))))
+
+(deftest a-work-turn-needs-no-pull-request
+  (assert (not (needs? (record-idle turn-kind/work (some 0)) 5000))))
+
+(deftest a-refusing-session-or-an-unread-request-needs-its-pull-request-at-once
+  (assert (needs? (assoc (record-idle (prompted-fix) none)
+                         :refusals (refusal-standing/refused (a-refused-run)))
+                  0))
+  (assert (needs? (record-idle (turn-kind/fix (turn-context/unread 1)) none)
+                  0)))
