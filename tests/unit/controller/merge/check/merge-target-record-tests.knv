@@ -1,11 +1,21 @@
+(use support/factories/commit-shas a-commit-sha)
 (use item/item-status item-status)
 (use controller/item/notice-kind notice-kind)
+(use json/fields field-error->message)
 (use json parse-json)
 (use controller/merge/check/merge-target-record document->merge-target)
 
 (defn target (path)
   (unwrap-ok (document->merge-target (unwrap-ok (parse-json (as-str (unwrap-ok
                                                                       (slurp path))))))))
+
+(defn approval-failure (approval)
+  (let (text (str
+               "{\"item\":{\"id\":\"rm-1\",\"status\":\"merging\",\"title\":\"t\",\"kind\":\"build\"},"
+               "\"pull_request\":{\"number\":7,\"approved\":true,\"approval\":"
+               approval "}}")
+        document (unwrap-ok (parse-json (as-str text))))
+    (field-error->message (unwrap-err (document->merge-target document)))))
 
 (deftest reads-the-recorded-notice-kinds-of-a-merging-build
   (let (found (target "tests/fixtures/rmap/update/update-notified-item.json"))
@@ -24,6 +34,20 @@
 (deftest reads-the-earlier-heads-that-reviews-judged
   (let (found (target
                 "tests/fixtures/convergence/stages/fixed-unprompted/item.json"))
-    (assert (= (:head found) "bbcdef0123456789abcdef0123456789abcdef02"))
+    (assert (= (:head found)
+               (a-commit-sha "bbcdef0123456789abcdef0123456789abcdef02")))
     (assert (= (:reviewed-heads found)
-               (vec (str "abcdef0123456789abcdef0123456789abcdef01"))))))
+               (vec (a-commit-sha
+                      "abcdef0123456789abcdef0123456789abcdef01"))))))
+
+(deftest refuses-an-approval-of-a-short-head
+  (assert (= (approval-failure "{\"head\":\"abcdef0\"}")
+             (str "`pull_request.approval.head` is not a full commit SHA"))))
+
+(deftest refuses-an-earlier-reviewed-head-that-is-short
+  (assert (= (approval-failure "{\"head\":\"abcdef0123456789abcdef0123456789abcdef01\",\"stale_heads\":[\"abcdef0\"]}")
+             (str "`pull_request.approval.stale_heads[]` is not a full commit SHA"))))
+
+(deftest refuses-an-earlier-reviewed-head-that-is-not-text
+  (assert (= (approval-failure "{\"head\":\"abcdef0123456789abcdef0123456789abcdef01\",\"stale_heads\":[7]}")
+             (str "`pull_request.approval.stale_heads[]` is not text"))))
