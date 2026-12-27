@@ -1,12 +1,16 @@
 (module
-  "Checks the merges of a controller pass unless a stop signal came first, and reads rmap next after them.")
+  "Checks the merges of a controller pass unless a stop signal came first, logs the refusal notices they lost, and reads rmap next after them.")
 
 (use controller/pass/context/pass-context pass-context)
 (use controller/pass/context/action-route session-route-of)
 (use controller/worker/hand-back-route hand-back-route-of)
 (use controller/merge/merge-stop merge-stop)
-(use controller/merge/pass/merge-check check-merges)
+
+(use controller/merge/pass/merge-check check-merges
+                                       checked-merges)
+
 (use controller/merge/pass/merge-pass merge-pass)
+(use controller/pass/step/pass-lost-refusals log-lost-refusals)
 
 (use controller/pass/pass-halt pass-carry restarted-carry
                                sent-back-carry)
@@ -22,25 +26,26 @@
 (use controller/review/repeat/next-read read-next-lines)
 (use controller/rmap/next-line next-line)
 
-(export carry-after-merges lines-after-merges merge-step)
+(export carry-after-merges lines-after-merges merge-step
+        settled-merges)
+
+(defstruct settled-merges
+  :state run-state
+  :finished (result merge-pass pass-break))
 
 (type merge-step
   (fn ((ref pass-context)
        (ref run-state)
        (ref (vec listed-item)))
-    (result merge-pass pass-break)))
+    settled-merges))
 
 (defn merge-step (context state items)
   (match (read-stop-signal)
-    ((some signal) (err (pass-break/signalled signal (vec))))
-    (none (map-err (check-merges-now context state items)
-            (fn (stop)
-              (pass-break/stopped (clone (:stop stop))
-                                  (sent-back-carry (with-delivery-restarts
-                                                     (clone (:watch state))
-                                                     (ref (:restarted stop)))
-                                                   (ref (:sent-back
-                                                          stop)))))))))
+    ((some signal)
+     (->settled-merges :state (clone state)
+                       :finished (err (pass-break/signalled signal (vec)))))
+    (none (settled-merges-of context state
+                             (check-merges-now context state items)))))
 
 (type carry-after-merges
   (fn ((ref run-state) (ref merge-pass))
@@ -65,11 +70,34 @@
                                  carry))
     (lines-unless-refused polled (:refused merged) carry)))
 
+(type settled-merges-of
+  (fn ((ref pass-context) (ref run-state) checked-merges)
+    settled-merges))
+
+(defn settled-merges-of (context state checked)
+  (->settled-merges :state (log-lost-refusals context
+                                              (clone state)
+                                              (ref (:lost-refusals checked)))
+                    :finished (map-err (clone (:finished checked))
+                                (fn (stop)
+                                  (stopped-merges state (ref stop))))))
+
+(type stopped-merges
+  (fn ((ref run-state) (ref merge-stop))
+    pass-break))
+
+(defn stopped-merges (state stop)
+  (pass-break/stopped (clone (:stop stop))
+                      (sent-back-carry (with-delivery-restarts
+                                         (clone (:watch state))
+                                         (ref (:restarted stop)))
+                                       (ref (:sent-back stop)))))
+
 (type check-merges-now
   (fn ((ref pass-context)
        (ref run-state)
        (ref (vec listed-item)))
-    (result merge-pass merge-stop)))
+    checked-merges))
 
 (defn check-merges-now (context state items)
   (check-merges (ref (hand-back-route-of (session-route-of context)

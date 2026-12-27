@@ -64,6 +64,11 @@
                   (as-str (str root "/repo"))
                   (vec (str "--once"))))
 
+(defn run-polling (root)
+  (run-controller (as-str (str root "/bin"))
+                  (as-str (str root "/repo"))
+                  (vec (str "--poll") (str "0"))))
+
 (defn sequence-text (root)
   (unwrap-ok (read-text (as-str (str root "/sequence")))))
 
@@ -193,8 +198,52 @@
                      "\"notified_at\":\"2026-12-01T21:28:49.865Z\"}],"
                      "\"proposals\":")))
 
+(defn away-then-gone-files ()
+  (let (files (refused-files))
+    (push! files
+           (->value-file :name (str "refused-sends-fake-manager")
+                         :text (str "2")))
+    (push! files
+           (->value-file :name (str "send-refusal")
+                         :text (str "the manager is away\n")))
+    files))
+
 (defn refused-files ()
   (update-error-files (clone conflict-refusal)))
+
+(defn head-moving-files ()
+  (let (files (refused-files))
+    (push! files
+           (->value-file :name (str "on-manager-send")
+                         :text (move-head-after-second-send)))
+    files))
+
+(defn move-head-after-second-send ()
+  (str "cd \"$(dirname \"$0\")\"\n"
+       "if [ \"$(cat manager-send-count)\" = 2 ]; then\n"
+       "  sed -i 's/"
+       (approved-head "c")
+       "/" moved-head "/g' item-" behind-item
+       ".json view-103.json\n" "fi\n"))
+
+(defn polling-settings (manager-send-failures)
+  (assoc (behind-settings (unknown-view "a"))
+         :later-view-json (unknown-view "a")
+         :stop-after 4
+         :manager-send-failures manager-send-failures
+         :manager-send-error (str "the manager is gone")))
+
+(defn lost-notice-count (output reason)
+  (let (notice (str "message to fake-manager failed: "
+                    reason " · "
+                    (refusal-message)))
+    (dec (count (split (as-str (stderr-text output))
+                       (as-str notice))))))
+
+(defn notice-send-count (sequence)
+  (count-command sequence
+                 (as-str (str "ringleader send fake-manager merge: "
+                              behind-item ": "))))
 
 (defn missing-head-files ()
   (update-error-files (missing-head-text)))
@@ -355,3 +404,33 @@
                1))
     (assert (not (records-command? sequence "rmap item notify")))
     (assert (not (records-command? sequence "rmap item advance")))))
+
+(deftest logs-the-same-lost-refusal-notice-once-and-retries-on-each-pass
+  (let (root (unwrap-ok (setup-with "behind-refused-lost-each-pass"
+                                    (polling-settings 4)
+                                    (refused-files)))
+        output (unwrap-ok (run-polling root))
+        sequence (sequence-text root))
+    (assert (= (lost-notice-count output "the manager is gone") 1))
+    (assert (= (count-command sequence (as-str (update-line)))
+               4))
+    (assert (= (notice-send-count sequence) 4))))
+
+(deftest logs-a-lost-refusal-notice-again-when-the-send-fails-for-another-reason
+  (let (root (unwrap-ok (setup-with "behind-refused-lost-new-reason"
+                                    (polling-settings 2)
+                                    (away-then-gone-files)))
+        output (unwrap-ok (run-polling root))
+        sequence (sequence-text root))
+    (assert (= (lost-notice-count output "the manager is away") 1))
+    (assert (= (lost-notice-count output "the manager is gone") 1))
+    (assert (= (notice-send-count sequence) 4))))
+
+(deftest logs-a-lost-refusal-notice-again-when-the-head-moves
+  (let (root (unwrap-ok (setup-with "behind-refused-lost-new-head"
+                                    (polling-settings 4)
+                                    (head-moving-files)))
+        output (unwrap-ok (run-polling root))
+        sequence (sequence-text root))
+    (assert (= (lost-notice-count output "the manager is gone") 2))
+    (assert (= (notice-send-count sequence) 4))))
