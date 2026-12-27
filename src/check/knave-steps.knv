@@ -1,0 +1,67 @@
+(module
+  "Runs the `knave` steps that a factory's module must pass, and names the step that fails.")
+
+(use process/command ->command)
+(use process/outcome successful?)
+(use process/process-access execute process-access)
+
+(use factory-workspace/workspace-layout workspace
+                                        workspace-text)
+
+(export passed-steps step-failure step-failure->message)
+
+(defenum step-failure
+  (check-failed string)
+  (lint-failed string)
+  (format-failed string))
+
+(type step-failure->message
+  (fn ((ref step-failure)) string))
+
+(defn step-failure->message (failure)
+  (match failure
+    ((check-failed detail)
+     (str "`knave check` failed:\n" detail))
+    ((lint-failed detail) (str "`knave lint` failed:\n" detail))
+    ((format-failed detail)
+     (str "`knave fmt --check` failed:\n" detail))))
+
+(type passed-steps
+  (fn ((ref process-access)
+       (ref workspace)
+       (ref str))
+    (result unit step-failure)))
+
+(defn passed-steps (processes workspace factory-path)
+  (let-try (_ (map-err (command-step processes workspace
+                                     factory-path
+                                     (vec (str "check")))
+                       (fn (detail) (step-failure/check-failed detail)))
+            _ (map-err (command-step processes workspace
+                                     factory-path
+                                     (vec (str "lint")))
+                       (fn (detail) (step-failure/lint-failed detail))))
+    (map-err (command-step processes workspace factory-path
+                           (vec (str "fmt") (str "--check")))
+             (fn (detail) (step-failure/format-failed detail)))))
+
+(defn command-step (processes workspace factory-path args)
+  (let (module-file (str (:module-file workspace))
+        all-args (with-module-file args module-file)
+        label (str "knave " (join all-args " "))
+        outcome (execute processes
+                         (as-str (:root workspace))
+                         (->command :program (str "knave")
+                                    :args all-args
+                                    :label label)))
+    (if (successful? outcome)
+      (ok (do))
+      (err (workspace-text workspace
+                           (as-str (command-output outcome))
+                           factory-path)))))
+
+(defn with-module-file (args module-file)
+  (let (all-args args) (push! all-args module-file) all-args))
+
+(defn command-output (outcome)
+  (str (trim (as-str (str (:stderr outcome) (:stdout outcome))))))
