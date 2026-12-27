@@ -1,0 +1,96 @@
+(use code-host/branch-update branch-update)
+(use code-host/host-failure host-failure)
+(use code-host/pull-request-view pull-request-view)
+
+(use controller/failure/failure controller-error
+                                error->message)
+
+(use controller/merge/check/conflict/conflict-step conflict-step
+                                                   resolution-after-hand-back
+                                                   resolution-after-record
+                                                   step-after-update
+                                                   step-after-view)
+
+(use controller/merge/check/merge-target-record merge-target)
+(use controller/merge/merge-outcome conflict-resolution)
+(use controller/worker/hand-back-record hand-back-outcome)
+(use support/factories/failed-commands a-failed-command)
+(use support/factories/failures an-action-failure)
+(use support/factories/hand-backs a-hand-back)
+(use support/factories/merge-targets a-merge-target)
+(use support/factories/pull-request-views a-pull-request-view)
+(use support/factories/refused-updates a-refused-update)
+(use support/factories/viewed-builds a-viewed-build)
+
+(type recorded-target (fn () merge-target))
+
+(defn recorded-target ()
+  (assoc (a-merge-target)
+         :id (str "rm-0001")
+         :head (str "aaaa")))
+
+(type view-at
+  (fn ((ref str)) pull-request-view))
+
+(defn view-at (head)
+  (assoc (a-pull-request-view) :head (str head)))
+
+(defn lost-command ()
+  (host-failure/lasting (assoc (a-failed-command)
+                               :command (str "host call")
+                               :code 4
+                               :detail (str "not logged in"))))
+
+(defn lost-command-message ()
+  (str "merge: rm-0001: `host call` exited 4: not logged in"))
+
+(deftest an-accepted-update-leads-to-a-read-of-the-head
+  (assert (= (unwrap-ok (step-after-update (ref (recorded-target))
+                                           (ok (branch-update/requested (str "host update-branch 12")))))
+             conflict-step/read-head)))
+
+(deftest a-refused-update-sends-the-build-back-with-the-refusal
+  (assert (= (unwrap-ok (step-after-update (ref (recorded-target))
+                                           (ok (branch-update/refused (a-refused-update)))))
+             (conflict-step/send-back (a-refused-update)))))
+
+(deftest an-update-without-an-answer-fails-the-merge-of-the-item
+  (assert (= (error->message (unwrap-err (step-after-update (ref (recorded-target))
+                                                            (err (lost-command)))))
+             (lost-command-message))))
+
+(deftest a-moved-head-is-recorded-with-the-view-that-shows-it
+  (assert (= (unwrap-ok (step-after-view (ref (recorded-target))
+                                         (ok (view-at "bbbb"))))
+             (conflict-step/record-head (assoc (a-viewed-build)
+                                               :target (recorded-target)
+                                               :view (view-at "bbbb"))))))
+
+(deftest a-head-that-did-not-move-is-left-for-the-next-pass
+  (assert (= (unwrap-ok (step-after-view (ref (recorded-target))
+                                         (ok (view-at "aaaa"))))
+             conflict-step/leave-for-next-pass)))
+
+(deftest a-failed-read-of-the-head-fails-the-merge-of-the-item
+  (assert (= (error->message (unwrap-err (step-after-view (ref (recorded-target))
+                                                          (err (lost-command)))))
+             (lost-command-message))))
+
+(deftest a-recorded-head-resolves-the-conflict-as-updated
+  (assert (= (unwrap-ok (resolution-after-record (ok (do))))
+             conflict-resolution/updated)))
+
+(deftest a-head-that-was-not-recorded-keeps-its-failure
+  (let (failure (controller-error/command-failed (an-action-failure)))
+    (assert (= (unwrap-err (resolution-after-record (err (clone failure))))
+               failure))))
+
+(deftest a-hand-back-resolves-the-conflict-with-its-outcome
+  (let (outcome (hand-back-outcome/handed-back (a-hand-back)))
+    (assert (= (unwrap-ok (resolution-after-hand-back (ok (clone outcome))))
+               (conflict-resolution/handed-back outcome)))))
+
+(deftest a-failed-hand-back-keeps-its-failure
+  (let (failure (controller-error/command-failed (an-action-failure)))
+    (assert (= (unwrap-err (resolution-after-hand-back (err (clone failure))))
+               failure))))

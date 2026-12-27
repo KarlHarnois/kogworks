@@ -1,0 +1,121 @@
+(module
+  "Reads the pull request of a build in review and finds its next step: record a moved head, return a build whose worker is owed the fix prompt, resolve a conflict that main does not hold, or open the gate.")
+
+(use code-host/pull-request-view base-sync)
+(use controller/failure/failure controller-error)
+(use controller/main-branch/main-guard main-guard)
+(use controller/merge/hold/hold-read read-merge-hold)
+(use controller/review/gate/checkout-read merged-checkout)
+
+(use controller/review/gate/gate-step closed-step found-step
+                                      gate-step
+                                      step-under-hold)
+
+(use controller/review/gate/gated-review review-gate)
+
+(use controller/merge/check/viewed-build head-moved?
+                                         viewed-build)
+
+(use controller/review/gate/pull-request-read read-pull-request)
+(use controller/review/gate/review-failure review-failure)
+(use controller/review/gate/unprompted-fix owes-fix-prompt?)
+(use controller/session/session-route session-route)
+
+(use controller/review/gate/review-path pull-request-state->review-path
+                                        review-path)
+
+(export read-gate-step read-gated-pull-request)
+
+(type read-gated-pull-request
+  (fn ((ref session-route) (ref string))
+    (result viewed-build controller-error)))
+
+(defn read-gated-pull-request (session item)
+  (map-err (read-pull-request (:rmap session)
+                              (:code-host session)
+                              (as-str (:repo session))
+                              item)
+           review-failure))
+
+(type read-gate-step
+  (fn ((ref session-route)
+       (ref main-guard)
+       (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn read-gate-step (session guard build)
+  (map-err (step-in-state session guard build) review-failure))
+
+(type step-in-state
+  (fn ((ref session-route)
+       (ref main-guard)
+       (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn step-in-state (session guard build)
+  (match (pull-request-state->review-path (:state (:view build)))
+    (review-path/merged-head (merged-step session build))
+    (review-path/closed (ok (closed-step build)))
+    (review-path/build-branch (step-on-head session guard build))))
+
+(type merged-step
+  (fn ((ref session-route) (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn merged-step (session build)
+  (map-ok (merged-checkout (:code-host session)
+                           (as-str (:repo session))
+                           (ref (:target build)))
+          (fn (checkout)
+            (found-step build (review-gate/merged checkout)))))
+
+(type step-on-head
+  (fn ((ref session-route)
+       (ref main-guard)
+       (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn step-on-head (session guard build)
+  (if (head-moved? build)
+    (ok (gate-step/record-head (clone build)))
+    (step-on-branch session guard build)))
+
+(type step-on-branch
+  (fn ((ref session-route)
+       (ref main-guard)
+       (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn step-on-branch (session guard build)
+  (let-try (owed (owes-fix-prompt? (:rmap session)
+                                   (as-str (:repo session))
+                                   (:id (:target build))))
+    (if owed
+      (ok (gate-step/return-to-fixing (clone build)))
+      (step-on-base session guard build))))
+
+(type step-on-base
+  (fn ((ref session-route)
+       (ref main-guard)
+       (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn step-on-base (session guard build)
+  (match (:base-sync (:view build))
+    (conflicting (step-on-conflict session guard build))
+    (unknown (ok (found-step build review-gate/pending)))
+    (current (ok (found-step build review-gate/open)))
+    (behind (ok (found-step build review-gate/open)))))
+
+(type step-on-conflict
+  (fn ((ref session-route)
+       (ref main-guard)
+       (ref viewed-build))
+    (result gate-step controller-error)))
+
+(defn step-on-conflict (session guard build)
+  (map-ok (read-merge-hold (:code-host session)
+                           (as-str (:repo session))
+                           guard build)
+          (fn (hold)
+            (step-under-hold (ref hold) build))))
