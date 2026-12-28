@@ -1,5 +1,4 @@
 (use support/factories/item-ids item-named)
-(use support/factories/subjects item-subject)
 (use support/factories/commit-shas commit-starting)
 (use support/factories/criterion-ids a-criterion-id)
 (use support/factories/hand-backs a-hand-back)
@@ -18,6 +17,10 @@
 (use controller/review/recorded-review review-verdict)
 (use controller/review/review-kind review-kind)
 (use controller/event/lifecycle-report report-events)
+(use controller/event/item-event item-event)
+(use controller/event/lifecycle-event lifecycle-event)
+(use controller/event/log/logged-change decision-outcome)
+(use support/factories/lifecycle-events a-decision-event)
 (use controller/log/item/log-progress item-record)
 (use controller/item/running-status running-status)
 (use controller/log/line/sub-line sub-line)
@@ -32,7 +35,7 @@
 
 (defn build-item (approval)
   (assoc (a-log-item)
-         :subject (item-subject "rm-0001")
+         :id (item-named "rm-0001")
          :hand-back none
          :kind item-kind/build
          :title (str "Build the thing")
@@ -42,6 +45,15 @@
                                     :number 12
                                     :branch (str "build-rm-0001")
                                     :head (some (commit-starting "abcdef0"))))))
+
+(type lifecycle-events-of
+  (fn ((ref (vec item-event)))
+    (vec lifecycle-event)))
+
+(defn lifecycle-events-of (events)
+  (collect (map events
+             (fn (event)
+               (lifecycle-event/item (clone event))))))
 
 (deftest a-recorded-head-is-new-only-while-a-review-runs
   (let (item (build-item merge-approval/not-approved)
@@ -60,7 +72,9 @@
                     (event (lifecycle-change/reviewed review-verdict/changes
                                                       (a-review-mark)))
                     (event lifecycle-change/head-recorded))
-        report (report-events (a-roadmap-progress) events "14:00:00")
+        report (report-events (a-roadmap-progress)
+                              (ref (lifecycle-events-of (ref events)))
+                              "14:00:00")
         statuses (collect (map (:lines report)
                             (fn (line) (clone (:status line))))))
     (assert (= statuses
@@ -101,7 +115,8 @@
                                                         :id (item-named
                                                               "rm-0001")
                                                         :fixing-count 0)))
-                              events "14:00:00")
+                              (ref (lifecycle-events-of (ref events)))
+                              "14:00:00")
         statuses (collect (map (:lines report)
                             (fn (line) (clone (:status line))))))
     (assert (= statuses (vec log-status/building (log-status/fixing 2))))
@@ -127,7 +142,9 @@
                     (event (lifecycle-change/reviewed review-verdict/approve
                                                       (a-review-mark)))
                     (event lifecycle-change/head-recorded))
-        report (report-events (a-roadmap-progress) events "14:00:00")
+        report (report-events (a-roadmap-progress)
+                              (ref (lifecycle-events-of (ref events)))
+                              "14:00:00")
         statuses (collect (map (:lines report)
                             (fn (line) (clone (:status line))))))
     (assert (= statuses
@@ -154,7 +171,9 @@
                                                           :criterion-ids (vec (a-criterion-id))
                                                           :verdicts (vec)
                                                           :reviews (vec)))))
-        report (report-events (a-roadmap-progress) events "14:00:00"))
+        report (report-events (a-roadmap-progress)
+                              (ref (lifecycle-events-of (ref events)))
+                              "14:00:00"))
     (assert (= (:sub-lines (at (:lines report) 0))
                (vec (sub-line/error (str "conflicts with main"))
                     (sub-line/worker (str "message sent to build-rm-0001"))
@@ -168,5 +187,34 @@
                            :item (build-item merge-approval/not-approved)
                            :read-error none
                            :evidence review-evidence-read/not-read))
-        report (report-events (a-roadmap-progress) events "14:00:00"))
+        report (report-events (a-roadmap-progress)
+                              (ref (lifecycle-events-of (ref events)))
+                              "14:00:00"))
     (assert (empty? (:sub-lines (at (:lines report) 0))))))
+
+(deftest a-settled-decision-adds-its-line-and-keeps-the-progress
+  (let (event (lifecycle-event/decision (assoc
+                                          (a-decision-event)
+                                          :outcome decision-outcome/accepted))
+        report (report-events (a-roadmap-progress)
+                              (ref (vec event))
+                              "14:00:00")
+        statuses (collect (map (:lines report)
+                            (fn (line) (clone (:status line))))))
+    (assert (= statuses (vec log-status/accepted)))
+    (assert (= (:progress report) (a-roadmap-progress)))))
+
+(deftest a-ruling-shows-the-track-of-its-running-item
+  (let (event (assoc (an-item-event)
+                     :item (build-item merge-approval/not-approved))
+        events (vec (assoc (clone event) :change lifecycle-change/claimed)
+                    (assoc event
+                           :change (lifecycle-change/ruled (str
+                                                             "keep the flag"))))
+        report (report-events (a-roadmap-progress)
+                              (ref (lifecycle-events-of (ref events)))
+                              "14:00:00")
+        ruling (at (:lines report) 1))
+    (assert (= (:status ruling) log-status/ruling))
+    (assert (= (:track ruling)
+               (:track (at (:lines report) 0))))))
