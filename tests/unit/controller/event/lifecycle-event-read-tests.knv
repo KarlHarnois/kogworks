@@ -1,0 +1,100 @@
+(use controller/event/item/item-event item-event)
+(use controller/event/lifecycle-event lifecycle-event)
+(use controller/event/lifecycle-event-read lifecycle-event-of)
+(use controller/event/log/event-log-document parse-event-log)
+(use controller/event/log/item-entry item-entry)
+
+(use controller/event/log/logged-change decision-outcome
+                                        logged-change)
+
+(use controller/event/lifecycle-change lifecycle-change)
+(use controller/item/item-read-error item-read-error)
+(use controller/item/log-subject log-subject)
+(use json json parse-json)
+(use rmap/program/rmap-access rmap-access)
+(use support/factories/item-ids item-named)
+
+(use support/factories/lifecycle-events a-decision-event
+                                        a-log-decision)
+
+(use support/factories/log-items a-log-item an-item-event)
+
+(use support/event-log judgment-log-text parse-events
+                       status-event)
+
+(use support/item-shows failed-show failing-reads
+                        showing-reads)
+
+(type show-decision
+  (fn ((ref rmap-access)
+       (ref str)
+       (ref log-subject))
+    (result json item-read-error)))
+
+(defn show-decision (_rmap _repo _subject)
+  (let (text (unwrap-ok (slurp "tests/fixtures/rmap/judgment/decision-rm-fa61.json")))
+    (ok (unwrap-ok (parse-json (as-str text))))))
+
+(defn accepted-decision-entry ()
+  (let (log (unwrap-ok (parse-event-log (judgment-log-text))))
+    (clone (unwrap (find (:entries log)
+                     (fn (entry)
+                       (= (:change entry)
+                          (logged-change/decision
+                            (str "rm-fa61")
+                            decision-outcome/accepted))))))))
+
+(defn claim-entry ()
+  (let (log (unwrap-ok (parse-events (vec (status-event
+                                            "rm-fake" 4
+                                            "item-claimed"
+                                            "rm-0001" "open"
+                                            "dispatched")))))
+    (clone (at (:entries log) 0))))
+
+(type event-of-item-entry
+  (fn ((ref item-entry)) item-event))
+
+(defn event-of-item-entry (entry)
+  (assoc (an-item-event)
+         :id (clone (:id entry))
+         :change (clone (:change entry))
+         :item (assoc (a-log-item)
+                      :id (clone (:item entry)))))
+
+(deftest gives-the-item-entry-to-the-item-event-builder
+  (let (entry (claim-entry))
+    (assert (= (lifecycle-event-of (ref (failing-reads))
+                                   (ref entry)
+                                   event-of-item-entry)
+               (lifecycle-event/item (assoc (an-item-event)
+                                            :id (clone (:id entry))
+                                            :change lifecycle-change/claimed
+                                            :item (assoc (a-log-item)
+                                                         :id (item-named
+                                                               "rm-0001"))))))))
+
+(deftest keeps-the-id-and-the-read-error-of-an-unreadable-decision
+  (assert (= (lifecycle-event-of (ref (failing-reads))
+                                 (ref (accepted-decision-entry))
+                                 event-of-item-entry)
+             (lifecycle-event/decision (assoc (a-decision-event)
+                                              :outcome decision-outcome/accepted
+                                              :decision (assoc (a-log-decision)
+                                                               :id (str
+                                                                     "rm-fa61")
+                                                               :title (str "rm-fa61"))
+                                              :read-error (some (failed-show)))))))
+
+(deftest shows-the-title-of-a-settled-decision
+  (let (reads (assoc (showing-reads) :show show-decision))
+    (assert (= (lifecycle-event-of (ref reads)
+                                   (ref (accepted-decision-entry))
+                                   event-of-item-entry)
+               (lifecycle-event/decision (assoc
+                                           (a-decision-event)
+                                           :outcome decision-outcome/accepted
+                                           :decision (assoc (a-log-decision)
+                                                            :id (str "rm-fa61")
+                                                            :title (str "Nitpicks never block a review"))
+                                           :read-error none))))))

@@ -1,19 +1,31 @@
 (use controller/item/log-subject log-subject)
-(use support/factories/subjects item-subject line-about)
+(use controller/log/line/line-subject line-subject)
+(use support/factories/subjects line-about)
 (use support/factories/log-lines an-item-line)
 
 (use support/factories/rmap-events an-event-document
                                    event-list->json
                                    text-change)
 
-(use controller/event/lifecycle-change ->item-change
-                                       item-change judged?
-                                       lifecycle-change)
+(use controller/event/lifecycle-change lifecycle-change)
 
-(use controller/event/log/event-entry event-entry)
+(use controller/event/log/logged-change decision-outcome
+                                        logged-change)
+
+(use controller/log/item/line/judgment-line decision-line
+                                            ruling-line)
+
+(use controller/item/running-status running-status)
+(use support/event-log judgment-log-text)
+(use support/factories/item-ids item-named)
+
+(use support/factories/lifecycle-events a-decision-event
+                                        a-log-decision)
+
+(use support/factories/log-items a-log-item)
+(use support/item-shows failed-show failed-show-message)
 (use controller/event/log/event-log-document parse-event-log)
 (use controller/event/log/skipped-event skipped-event->message)
-(use controller/event/judgment judgment)
 (use controller/log/item-state/item-track stage-state track)
 (use controller/log/line/sub-line sub-line)
 (use controller/log/render/log-item-line render-item)
@@ -38,35 +50,17 @@
                 :at (some (str "2026-12-01T04:11:51.207Z"))
                 :changes (vec (text-change "status" "proposed" "rejected"))))))
 
-(defn fixture-log ()
-  (let (events (unwrap-ok (slurp "tests/fixtures/rmap/judgment/events.log")))
-    (str "{\"events\":["
-         (join (collect (filter (split (as-str events) "\n")
-                          (fn (line) (not (empty? (trim line))))))
-               ",")
-         "]}")))
+(defn fixture-judgments ()
+  (let (log (unwrap-ok (parse-event-log (judgment-log-text))))
+    (collect (map (filter (:entries log)
+                    (fn (entry) (judgment? (:change entry))))
+                  (fn (entry) (clone (:change entry)))))))
 
-(type judged-changes-of
-  (fn ((ref string)) (vec item-change)))
-
-(defn judged-changes-of (text)
-  (let (log (unwrap-ok (parse-event-log (clone text))))
-    (judged-changes (:entries log))))
-
-(type judged-changes
-  (fn ((ref (vec event-entry)))
-    (vec item-change)))
-
-(defn judged-changes (entries)
-  (collect (map (filter entries
-                  (fn (entry)
-                    (judged? (:change (:item-change entry)))))
-                (fn (entry)
-                  (clone (:item-change entry))))))
-
-(defn judged-item (subject judgment)
-  (->item-change :subject subject
-                 :change (lifecycle-change/judged judgment)))
+(defn judgment? (change)
+  (match change
+    ((logged-change/item _ (lifecycle-change/ruled _)) true)
+    ((logged-change/item _ _) false)
+    ((decision _ _) true)))
 
 (defn status-line (track status sub-lines)
   (assoc (an-item-line)
@@ -81,13 +75,13 @@
   (join (render-item (settings-truecolor) line) "\n"))
 
 (deftest reads-the-settled-decisions-and-the-ruling-of-a-real-log
-  (assert (= (judged-changes-of (fixture-log))
-             (vec (judged-item (item-subject "rm-0740")
-                               (judgment/ruling (str "The merge poll flag is removed, since no merge sleeps anymore")))
-                  (judged-item (log-subject/decision (str "rm-fa61"))
-                               judgment/decision-accepted)
-                  (judged-item (log-subject/decision (str "rm-3325"))
-                               judgment/decision-rejected)))))
+  (assert (= (fixture-judgments)
+             (vec (logged-change/item (item-named "rm-0740")
+                                      (lifecycle-change/ruled (str "The merge poll flag is removed, since no merge sleeps anymore")))
+                  (logged-change/decision (str "rm-fa61")
+                                          decision-outcome/accepted)
+                  (logged-change/decision (str "rm-3325")
+                                          decision-outcome/rejected)))))
 
 (deftest skips-a-settled-decision-without-a-decision-id
   (let (log (unwrap-ok (parse-event-log (missing-decision-id))))
@@ -119,3 +113,42 @@
     (assert (contains? text
                        (as-str (str secondary "ruling" reset
                                     "  keep the flag"))))))
+
+(deftest a-rejected-decision-shows-its-id-title-and-sent-back-track
+  (assert (= (decision-line "14:00:00"
+                            (ref (assoc (a-decision-event)
+                                        :outcome decision-outcome/rejected
+                                        :decision (assoc (a-log-decision)
+                                                         :id (str "rm-d1")
+                                                         :title (str "Pick one")))))
+             (assoc (an-item-line)
+                    :time (str "14:00:00")
+                    :subject (line-subject/logged (log-subject/decision (str "rm-d1")))
+                    :track (track/raise-decide-track stage-state/done
+                                                     stage-state/sent-back)
+                    :status log-status/rejected
+                    :title (str "Pick one")
+                    :sub-lines (vec)))))
+
+(deftest a-decision-whose-read-failed-shows-the-error-and-no-track
+  (let (line (decision-line "14:00:00"
+                            (ref (assoc (a-decision-event)
+                                        :outcome decision-outcome/accepted
+                                        :read-error (some (failed-show))))))
+    (assert (= (:status line) log-status/accepted))
+    (assert (= (:track line) track/unknown-track))
+    (assert (= (:sub-lines line)
+               (vec (sub-line/error (failed-show-message)))))))
+
+(deftest a-ruling-shows-its-choice-on-the-track-of-the-running-status
+  (let (line (ruling-line "14:00:00"
+                          (ref (str "keep the flag"))
+                          (ref (a-log-item))
+                          (some running-status/building)))
+    (assert (= (:status line) log-status/ruling))
+    (assert (= (:track line)
+               (track/build-track stage-state/active
+                                  stage-state/waiting
+                                  stage-state/waiting)))
+    (assert (= (:sub-lines line)
+               (vec (sub-line/ruling (str "keep the flag")))))))
