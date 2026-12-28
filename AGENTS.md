@@ -69,7 +69,15 @@ nix develop -c nix shell --refresh github:KarlHarnois/rmap -c knave test
 
 **`knave task check-imports` fails on an import cycle.** The task also fails when a module outside `src/controller` other than `main` imports a module under `src/controller`. If another module needs a module under `src/controller`, move the needed module out of `src/controller`.
 
-No command checks that a pure module imports no module with effects. Review enforces that rule.
+**`nix develop -c knave task check-imports` enforces the rule that a pure module NEVER imports a module with effects.** The task derives the modules with effects from the code under `src/` and names both modules of each forbidden import. The task also counts a module that sleeps as a module with effects. The task allows the import in these places:
+
+- `main`
+- a port builder, such as `local-clock`
+- a function that `main` or a port builder holds in a port, and each function that the held function calls
+
+**A port builder is a function that `main` calls and whose whole body is the constructor call of a port.** Only `main` MAY call a port builder.
+
+If the task reports an import, take the function through a port instead.
 
 ## Controller actions
 
