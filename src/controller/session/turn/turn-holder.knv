@@ -1,0 +1,70 @@
+(module
+  "Finds the session that holds the turn of an rmap next action, and whether rmap still holds that session, waits on the manager for it, or needs a fresh session to claim the turn.")
+
+(use session-name session-name)
+(use controller/rmap/action-kind action-kind)
+
+(use controller/rmap/next-action next-action worker-action?
+                                 worker-session)
+
+(use controller/session/turn/session-turn session-claim
+                                          turn-kind)
+
+(export ->turn-holder turn-holder turn-holder-of)
+
+(defstruct turn-holder
+  :session session-name
+  :claim session-claim)
+
+(type turn-holder-of
+  (fn ((ref session-name)
+       (ref turn-kind)
+       (ref next-action))
+    (option turn-holder)))
+
+(defn turn-holder-of (fresh kind action)
+  (match (:kind action)
+    (action-kind/send-fixes (manager-holder action))
+    (action-kind/request-fixes (manager-holder action))
+    ((action-kind/deliver-fixes _)
+     (named-holder action session-claim/held))
+    (_ (worker-holder fresh kind action))))
+
+(defn manager-holder (action)
+  (named-holder action
+                (session-claim/waiting-on-manager (clone (:kind action)))))
+
+(type named-holder
+  (fn ((ref next-action) session-claim)
+    (option turn-holder)))
+
+(defn named-holder (action claim)
+  (map-some (clone (:session action))
+    (fn (name) (->turn-holder :session name :claim claim))))
+
+(type worker-holder
+  (fn ((ref session-name)
+       (ref turn-kind)
+       (ref next-action))
+    (option turn-holder)))
+
+(defn worker-holder (fresh kind action)
+  (match (worker-session action)
+    ((some name)
+     (some (->turn-holder :session name :claim session-claim/held)))
+    (none (ended-holder fresh kind action))))
+
+(type ended-holder
+  (fn ((ref session-name)
+       (ref turn-kind)
+       (ref next-action))
+    (option turn-holder)))
+
+(defn ended-holder (fresh kind action)
+  (if (and (worker-action? action) (claimable? kind))
+    (some (->turn-holder :session (clone fresh)
+                         :claim session-claim/ended))
+    none))
+
+(defn claimable? (kind)
+  (match kind (turn-kind/review false) (_ true)))
